@@ -16,9 +16,9 @@ The `scan` and `pause` kinds are exactly the runtime scanner's rule (`proto/src/
 prefix) rdpid; and F3 90, `pause`, which must start the instruction.
 
 arm64 files (e_machine 183): every aligned word of each executable section (SHF_EXECINSTR)
-that matches a kind: `rndr` (RNDR, RNDRRS), `pause` (yield, wfe, wfi, isb) and `pacga`, the
-runtime's rule (`proto/src/insn/aarch64.rs`), and `counter` (mrs of the counter-timer
-registers, trapped, not patched). Each match is classified as data (`fp`) when a literal load
+that matches a kind: `rndr` (RNDR, RNDRRS), `pause` (yield, wfe, wfi, isb), `pacga`, and
+`set_tls` (`msr TPIDR_EL0, Xt`), the runtime's rule (`proto/src/insn/aarch64.rs`), and
+`counter` (mrs of the counter-timer registers, trapped, not patched). Each match is classified as data (`fp`) when a literal load
 (LDR/LDRSW/SIMD LDR by pc-relative offset) anywhere in the executable sections reads it or a
 `$d` mapping symbol (the marker objdump uses; unstripped files only) covers it, else `real`.
 --summary adds up every arm64 ELF file under the given paths: the words searched, the words
@@ -120,6 +120,7 @@ A64 = {
     "rndr": [(0xFFFFFFE0, 0xD53B2400), (0xFFFFFFE0, 0xD53B2420)],
     "pause": [(0xFFFFFFFF, 0xD503203F), (0xFFFFFFFF, 0xD503205F), (0xFFFFFFFF, 0xD503207F), (0xFFFFFFFF, 0xD5033FDF)],
     "pacga": [(0xFFE0FC00, 0x9AC03000)],
+    "set_tls": [(0xFFFFFFE0, 0xD51BD040)],
     # CNTVCT, CNTVCTSS, CNTFRQ, CNTPCT, CNTPCTSS
     "counter": [(0xFFFFFFE0, v) for v in (0xD53BE040, 0xD53BE0C0, 0xD53BE000, 0xD53BE020, 0xD53BE0A0)],
 }
