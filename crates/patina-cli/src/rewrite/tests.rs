@@ -10,7 +10,13 @@ use super::verify::verify;
 
 /// The plan of the file `f` on one thread.
 fn make_plan(f: &[u8], build: &str) -> crate::cli::Res<Plan> {
-    super::x86::make_plan(&super::elf::Elf::parse(f)?, build, false, &Par::one())
+    super::x86::make_plan(
+        &super::elf::Elf::parse(f)?,
+        build,
+        false,
+        false,
+        &Par::one(),
+    )
 }
 
 const BASE: u64 = 0x40_1000;
@@ -619,8 +625,8 @@ fn coverage_plan_emits_verifies_and_round_trips() {
     use proto::plan::{is_cov_only_kind, KIND_COV_JUMP, NO_TRAP};
     let f = elf(&program());
     let e = super::elf::Elf::parse(&f).unwrap();
-    let plain = super::x86::make_plan(&e, "test", false, &Par::one()).unwrap();
-    let cov = super::x86::make_plan(&e, "test", true, &Par::one()).unwrap();
+    let plain = super::x86::make_plan(&e, "test", false, false, &Par::one()).unwrap();
+    let cov = super::x86::make_plan(&e, "test", true, false, &Par::one()).unwrap();
     assert!(!plain.coverage);
     assert!(cov.coverage);
     assert!(!cov.sites.is_empty());

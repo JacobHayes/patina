@@ -70,10 +70,7 @@ pub enum Outcome {
 
 pub struct Choice {
     pub class: Class,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tests find sites by address")
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub addr: u64,
     pub outcome: Outcome,
 }
@@ -451,8 +448,11 @@ impl<'c, 'a> Select<'c, 'a> {
 /// nothing below the end of every patch the parts before it placed, would choose the same and
 /// is taken as it is; any other is chosen again on the whole order's patches (and once one
 /// such places otherwise, the rest of its part too).
+/// Map from patch start address to `(form, byte_len, is_coverage_only)`.
+pub type PatchMap = BTreeMap<u64, (Form, u8, bool)>;
+
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn select(code: &Code, par: &Par) -> (Vec<Choice>, BTreeMap<u64, (Form, u8, bool)>) {
+pub fn select(code: &Code, par: &Par) -> (Vec<Choice>, PatchMap) {
     select_with(code, false, &[], par)
 }
 
@@ -461,7 +461,7 @@ pub fn select_with(
     coverage: bool,
     sdk_ranges: &[(u64, u64)],
     par: &Par,
-) -> (Vec<Choice>, BTreeMap<u64, (Form, u8, bool)>) {
+) -> (Vec<Choice>, PatchMap) {
     // Pass 1: compute switch sites (identical whether `coverage` is on or off because
     // `inc; jnz +7; dec` preserves CF just like `dec qword [CELL]`).
     let sites = code.starts_with(par, |d, a| {

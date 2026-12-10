@@ -1057,8 +1057,10 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     };
     // Each run's program, by its case.
     let mut program_of: std::collections::BTreeMap<Option<usize>, String> = Default::default();
-    // The programs run with load-time points: planned here once before the runs start.
-    let mut planned: std::collections::BTreeSet<String> = Default::default();
+    // The programs run with load-time points: planned here once before the runs start,
+    // keyed with their coverage/cmplog/filter settings so the cache keys match the child runs.
+    let mut planned: std::collections::BTreeSet<(String, bool, bool, Option<String>)> =
+        Default::default();
     let mut first_cfg = None;
     for &i in &list {
         let at = |e: String| {
@@ -1096,7 +1098,12 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             programs.insert(key.clone(), p);
         }
         if ccfg.preempt.points() {
-            planned.insert(key.clone());
+            planned.insert((
+                key.clone(),
+                ccfg.coverage,
+                ccfg.cmplog,
+                ccfg.coverage_filter.clone(),
+            ));
         }
         if first_cfg.is_none() {
             first_cfg = Some((ccfg, key.clone()));
@@ -1399,11 +1406,16 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     // in the plan cache (a run that meets a file not planned yet waits for the one that plans
     // it: `rewrite::cache`).
     if todo > 0 && !planned.is_empty() {
-        let p = crate::rewrite::cache::Planner::new(
-            crate::result::build().map_err(error)?,
-            width.min(crate::rewrite::default_threads()),
-        );
-        for key in &planned {
+        let build = crate::result::build().map_err(error)?;
+        let threads = width.min(crate::rewrite::default_threads());
+        for (key, coverage, cmplog, filter_spec) in &planned {
+            let filter = match filter_spec.as_deref() {
+                Some(spec) => crate::rewrite::cache::CoverageFilter::parse(spec),
+                None => crate::rewrite::cache::CoverageFilter::default_sut_only(),
+            };
+            let p = crate::rewrite::cache::Planner::new_with_coverage(build, threads, *coverage)
+                .with_cmplog(*cmplog)
+                .with_coverage_filter(filter);
             crate::rewrite::cache::warm_all(&p, &programs[key].host);
         }
     }
