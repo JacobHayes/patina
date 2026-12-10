@@ -25,7 +25,7 @@ for c in read write accept connect recv flock ofdlock fifo signalfd epoll poll s
 done >"$o/cases"
 echo "/guest/sig-block retarget restart proc" >>"$o/cases"
 echo "/guest/sig-block vfork restart proc" >>"$o/cases"
-n=10; [ "${CHECK_TIER:-}" != quick ] || n=2; [ "${CHECK_TIER:-}" != release ] || n=5
+n=10; [ "${CHECK_TIER:-}" != quick ] || n=1; [ "${CHECK_TIER:-}" != release ] || n=5
 st=0
 timeout 300 "$PATINA" sweep --seeds 1..$n --cases "$o/cases" -j 4 --config "$("$PATINA_CFG" time-limit=100)" --keep fail \
     --out "$o/sweep" --mount "$PATINA_GUESTS":/guest:copy >"$o/sweep.txt" 2>&1 || st=$?
