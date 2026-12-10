@@ -98,13 +98,14 @@ fn vm(nr: u64, local: *mut u8, remote: u64, len: usize) -> Result<(), i64> {
     }
 }
 
-/// Zero-perturbation fast path for SDK quiet-region delimiters (`OP_QUIET_BEGIN`, `OP_QUIET_END`).
-/// Returns `Some(ret)` without perturbing `CELL`, `seq`, `vclock_ns`, `log_hash`, or scheduling;
-/// returns `None` for all boundary-logged SDK calls (`OP_HELLO`, `OP_DECLARE`, `OP_ASSERT`,
-/// `OP_MARK`, fault points, `OP_CONTROL`, `OP_COMPUTE_*`) so they keep real sequence numbers,
-/// `boundary.log` records (including `EFAULT` marks), and `patina debug --at sdk:...` stops.
+/// Zero-perturbation fast path for SDK quiet-region delimiters (`OP_QUIET_BEGIN`, `OP_QUIET_END`)
+/// and structured rule telemetry (`OP_EVENT`, `OP_REGISTER`). Returns `Some(ret)` when served
+/// passively without perturbing `CELL`, `seq`, `vclock_ns`, `log_hash`, or scheduling; returns
+/// `None` for all boundary-logged core SDK calls (`OP_HELLO`, `OP_DECLARE`, `OP_ASSERT`,
+/// `OP_MARK`, fault points, `OP_CONTROL`, `OP_COMPUTE_*`) and failing `OP_EVENT` assertions in
+/// `SDK_ALWAYS_STOP` mode.
 pub fn try_passive(frame: &crate::arch::Frame) -> Option<i64> {
-    let [op, ..] = frame.args();
+    let [op, ptr, len, ..] = frame.args();
     match op {
         OP_QUIET_BEGIN => {
             crate::compute::quiet_begin();
@@ -114,10 +115,76 @@ pub fn try_passive(frame: &crate::arch::Frame) -> Option<i64> {
             crate::compute::quiet_end();
             Some(0)
         }
+        OP_EVENT | OP_REGISTER => {
+            let mut buf = [0u8; MAX_LEN];
+            let h = match payload(ptr, len, &mut buf) {
+                Ok(h) => h,
+                Err(e) => return Some(e),
+            };
+            if op == OP_EVENT && fails(&h) && cfg().always_mode != SDK_ALWAYS_RECORD {
+                // Failing invariant in Stop mode: fall through to normal path so `charge` +
+                // `violation` writes the final trap record and halts via `Op::SdkViolation`.
+                return None;
+            }
+            let n = len as usize;
+            let (label, text) = buf[HDR_LEN..n].split_at(h.label_len);
+            let r = serve_passive(op, &h, label, text);
+            if r == 0 {
+                let hash = proto::rec::hash_bytes(op, &buf[..n]);
+                crate::log::passive_sdk(op, ptr, len, r, hash, label, text);
+            }
+            Some(r)
+        }
         _ => None,
     }
 }
 
+fn serve_passive(op: u64, h: &Hdr, label: &[u8], text: &[u8]) -> i64 {
+    let want = match op {
+        OP_EVENT => matches!(
+            h.kind,
+            KIND_EVENT
+                | KIND_ALWAYS
+                | KIND_SOMETIMES
+                | KIND_REACHABLE
+                | KIND_UNREACHABLE
+                | KIND_DEADLINE
+        ),
+        OP_REGISTER => matches!(
+            h.kind,
+            KIND_ALWAYS | KIND_SOMETIMES | KIND_REACHABLE | KIND_UNREACHABLE | KIND_DEADLINE
+        ),
+        _ => false,
+    };
+    if !want {
+        return -e::EINVAL;
+    }
+    if op == OP_EVENT && matches!(h.kind, KIND_EVENT | KIND_DEADLINE) {
+        return 0;
+    }
+    let t = tab();
+    let machine = crate::state::machine() as u8;
+    let Some(s) = t.site_on(h.kind, label, machine) else {
+        if op == OP_EVENT && fails(h) {
+            record_violation(t, label, text);
+        }
+        return 0;
+    };
+    match op {
+        OP_REGISTER => 0,
+        OP_EVENT => {
+            s.evaluated += 1;
+            let failed = fails(h);
+            s.held += (h.kind == KIND_REACHABLE || (h.cond != 0 && !failed)) as u64;
+            if failed {
+                s.failed += 1;
+                record_violation(t, label, text);
+            }
+            0
+        }
+        _ => -e::EINVAL,
+    }
+}
 pub fn handle(call: &mut dyn Call) -> Action {
     let (op, ptr, len) = (call.arg(0), call.arg(1), call.arg(2));
     let r = match op {
@@ -137,16 +204,20 @@ pub fn handle(call: &mut dyn Call) -> Action {
             };
             (VERSION | b) as i64
         }
-        OP_ASSERT..=OP_DECLARE => {
+        OP_ASSERT..=OP_DECLARE | OP_EVENT | OP_REGISTER => {
             let mut buf = [0u8; MAX_LEN];
             match payload(ptr, len, &mut buf) {
                 Ok(h) => {
                     let n = len as usize;
                     let r = serve(call, op, &h, &mut buf[..n], ptr);
                     let (label, text) = buf[HDR_LEN..n].split_at(h.label_len);
-                    // A mark's text is kept in boundary.log; an assertion's detail reaches
-                    // result.json.
-                    let text = if op == OP_MARK { text } else { &[] };
+                    // A mark's, event's, or inline registration's text is kept in boundary.log;
+                    // an assertion's detail reaches result.json.
+                    let text = if matches!(op, OP_MARK | OP_EVENT | OP_REGISTER) {
+                        text
+                    } else {
+                        &[]
+                    };
                     keep(proto::rec::hash_bytes(op, &buf[..n]), label, text);
                     r
                 }
@@ -246,6 +317,19 @@ fn serve(call: &mut dyn Call, op: u64, h: &Hdr, buf: &mut [u8], ptr: u64) -> i64
             h.kind,
             KIND_ALWAYS | KIND_SOMETIMES | KIND_REACHABLE | KIND_UNREACHABLE
         ),
+        OP_EVENT => matches!(
+            h.kind,
+            KIND_EVENT
+                | KIND_ALWAYS
+                | KIND_SOMETIMES
+                | KIND_REACHABLE
+                | KIND_UNREACHABLE
+                | KIND_DEADLINE
+        ),
+        OP_REGISTER => matches!(
+            h.kind,
+            KIND_ALWAYS | KIND_SOMETIMES | KIND_REACHABLE | KIND_UNREACHABLE | KIND_DEADLINE
+        ),
         OP_BUGGIFY => h.kind == KIND_BUGGIFY,
         OP_KNOB => h.kind == KIND_KNOB,
         OP_DELAY => h.kind == KIND_DELAY,
@@ -254,7 +338,7 @@ fn serve(call: &mut dyn Call, op: u64, h: &Hdr, buf: &mut [u8], ptr: u64) -> i64
     if !want {
         return -e::EINVAL;
     }
-    if op == OP_MARK {
+    if op == OP_MARK || (op == OP_EVENT && matches!(h.kind, KIND_EVENT | KIND_DEADLINE)) {
         return 0;
     }
     let cfg = cfg();
@@ -262,12 +346,12 @@ fn serve(call: &mut dyn Call, op: u64, h: &Hdr, buf: &mut [u8], ptr: u64) -> i64
     let Some(s) = t.site_on(h.kind, label, machine) else {
         // Table full (counted): the call is still answered.
         return match op {
-            OP_ASSERT if fails(h) => {
+            OP_ASSERT | OP_EVENT if fails(h) => {
                 record_violation(t, label, text);
                 if cfg.always_mode == SDK_ALWAYS_RECORD {
                     0
                 } else {
-                    violation(call, label)
+                    violation(call, op, label, text)
                 }
             }
             _ => 0,
@@ -278,7 +362,8 @@ fn serve(call: &mut dyn Call, op: u64, h: &Hdr, buf: &mut [u8], ptr: u64) -> i64
             SdkTab::locate(s, text);
             0
         }
-        OP_ASSERT => {
+        OP_REGISTER => 0,
+        OP_ASSERT | OP_EVENT => {
             s.evaluated += 1;
             let failed = fails(h);
             s.held += (h.kind == KIND_REACHABLE || (h.cond != 0 && !failed)) as u64;
@@ -286,7 +371,7 @@ fn serve(call: &mut dyn Call, op: u64, h: &Hdr, buf: &mut [u8], ptr: u64) -> i64
                 s.failed += 1;
                 record_violation(t, label, text);
                 if cfg.always_mode != SDK_ALWAYS_RECORD {
-                    violation(call, label)
+                    violation(call, op, label, text)
                 }
             }
             0
@@ -354,10 +439,15 @@ fn record_violation(t: &mut SdkTab, label: &[u8], detail: &[u8]) {
 }
 
 /// A failed `always` in `SDK_ALWAYS_STOP` mode: write the trap's boundary record and end the run.
-fn violation(call: &mut dyn Call, label: &[u8]) -> ! {
+fn violation(call: &mut dyn Call, op: u64, label: &[u8], detail: &[u8]) -> ! {
     let t = tab();
     let a = call.guest_args();
-    keep(proto::rec::hash_bytes(OP_ASSERT, t.violation()), label, &[]);
+    let logged_text = if op == OP_EVENT { detail } else { &[] };
+    keep(
+        proto::rec::hash_bytes(op, t.violation()),
+        label,
+        logged_text,
+    );
     crate::log::trap(&proto::table::SDK_ROW, call, 0);
     crate::sup::call_sup(Op::SdkViolation, [a[0], a[1], a[2], 0, 0, 0]);
     crate::sup::hang()

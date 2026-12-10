@@ -27,13 +27,19 @@
 package patina
 
 import (
+	"bufio"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -43,14 +49,16 @@ const (
 	version      = 1
 	helloBuggify = 1 << 16
 
-	opHello   = 1
-	opAssert  = 2
-	opBuggify = 3
-	opKnob    = 4
-	opDelay   = 5
-	opMark    = 6
-	opDeclare = 7
-	opControl = 10
+	opHello    = 1
+	opAssert   = 2
+	opBuggify  = 3
+	opKnob     = 4
+	opDelay    = 5
+	opMark     = 6
+	opDeclare  = 7
+	opControl  = 10
+	opEvent    = 11
+	opRegister = 12
 
 	kindAlways    = 1
 	kindSometimes = 2
@@ -59,6 +67,8 @@ const (
 	kindKnob      = 5
 	kindDelay     = 6
 	kindUnreach   = 7
+	kindEvent     = 8
+	kindDeadline  = 9
 
 	never    = 2
 	hdrLen   = 32
@@ -70,16 +80,130 @@ const (
 	bitHeld  = 2
 	bitQuiet = 4
 	bitAll   = bitEval | bitHeld | bitQuiet
+
+	hypSocketTimeout = 2 * time.Second
 )
 
-// state: 0 not asked; else stAsked plus stOn (under Patina) and stBuggify.
+// state: 0 not asked; else stAsked plus stOn (under Patina), stBuggify, and stHyp.
 var state atomic.Uint32
 
 const (
 	stAsked   = 1
 	stOn      = 2
 	stBuggify = 4
+	stHyp     = 8
 )
+
+var (
+	// ErrRegistrationConflict is returned when an inline rule id is re-registered with a
+	// different kind or deadline bound.
+	ErrRegistrationConflict = errors.New("patina: conflicting inline rule registration")
+	// ErrInvalidDeadline is returned when a deadline duration is <= 0.
+	ErrInvalidDeadline = errors.New("patina: deadline duration must be positive")
+	// ErrRigRejected is returned when the HYP_RIG_SOCKET peer rejects a request.
+	ErrRigRejected = errors.New("patina: rig socket rejected request")
+)
+
+type regEntry struct {
+	kind       string
+	deadlineNs int64
+}
+
+type regCache struct {
+	mu      sync.Mutex
+	entries map[string]regEntry
+}
+
+func newRegCache() *regCache {
+	return &regCache{entries: map[string]regEntry{}}
+}
+
+// check returns (alreadyRegistered, err). err is ErrRegistrationConflict on mismatch.
+func (c *regCache) check(id string, e regEntry) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev, ok := c.entries[id]
+	if !ok {
+		return false, nil
+	}
+	if prev != e {
+		return false, ErrRegistrationConflict
+	}
+	return true, nil
+}
+
+func (c *regCache) insertAfterAck(id string, e regEntry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if prev, ok := c.entries[id]; ok {
+		if prev != e {
+			return ErrRegistrationConflict
+		}
+		return nil
+	}
+	c.entries[id] = e
+	return nil
+}
+
+var (
+	hypOnce       sync.Once
+	hypSocketPath string
+	globalRegs    = newRegCache()
+)
+
+func probeHyp() bool {
+	hypOnce.Do(func() {
+		if path := os.Getenv("HYP_RIG_SOCKET"); path != "" {
+			if _, err := os.Stat(path); err == nil {
+				hypSocketPath = path
+			}
+		}
+	})
+	return hypSocketPath != ""
+}
+
+type hypReply struct {
+	Accepted bool   `json:"accepted"`
+	Error    string `json:"error"`
+}
+
+func hypSendTo(path string, v any) error {
+	if path == "" {
+		return errors.New("patina: HYP_RIG_SOCKET not configured")
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+
+	conn, err := net.DialTimeout("unix", path, hypSocketTimeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(hypSocketTimeout))
+
+	if _, err := conn.Write(b); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	var reply hypReply
+	if err := json.Unmarshal(line, &reply); err != nil {
+		return fmt.Errorf("%w: %v", ErrRigRejected, err)
+	}
+	if reply.Error != "" || !reply.Accepted {
+		return fmt.Errorf("%w: %s", ErrRigRejected, reply.Error)
+	}
+	return nil
+}
+
+func hypSend(v any) error {
+	return hypSendTo(hypSocketPath, v)
+}
 
 func sys(op uintptr, b []byte) int64 {
 	var p unsafe.Pointer
@@ -108,13 +232,15 @@ func get() uint32 {
 		if r&helloBuggify != 0 {
 			s |= stBuggify
 		}
+	} else if probeHyp() {
+		s |= stHyp
 	}
 	state.Store(s)
 	return s
 }
 
-// IsSimulated reports whether the process runs under Patina.
-func IsSimulated() bool { return get()&stOn != 0 }
+// IsSimulated reports whether the process runs under Patina or HYP_RIG_SOCKET.
+func IsSimulated() bool { return get()&(stOn|stHyp) != 0 }
 
 // call sends one payload; a is the header's first word, read back on success (a knob).
 func call(op uintptr, kind uint8, cond bool, label, text string, a, b, c int64) (int64, int64) {
@@ -390,4 +516,154 @@ func Control(words string) error {
 		}
 		return nil
 	}
+}
+
+// Attrs is a set of typed event attributes (string, int/int64, bool).
+type Attrs map[string]any
+
+func buildRegisterBody(id, kind string, deadlineNs int64) map[string]any {
+	body := map[string]any{
+		"id":   id,
+		"kind": kind,
+	}
+	if kind == "deadline" {
+		body["deadline_ns"] = deadlineNs
+	}
+	return body
+}
+
+func registerInlineWith(cache *regCache, sendHyp func(any) error, s uint32, id, kind string, wireKind uint8, deadlineNs int64) error {
+	if kind == "deadline" && deadlineNs <= 0 {
+		return ErrInvalidDeadline
+	}
+	if s&(stOn|stHyp) == 0 {
+		return nil
+	}
+	normNs := int64(0)
+	if kind == "deadline" {
+		normNs = deadlineNs
+	}
+	entry := regEntry{kind: kind, deadlineNs: normNs}
+	if hit, err := cache.check(id, entry); err != nil {
+		return err
+	} else if hit {
+		return nil
+	}
+	body := buildRegisterBody(id, kind, normNs)
+	if s&stOn != 0 {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		r, _ := call(opRegister, wireKind, false, id, string(payload), normNs, 0, 0)
+		if r != 0 {
+			return syscall.Errno(-r)
+		}
+		return cache.insertAfterAck(id, entry)
+	}
+	if s&stHyp != 0 {
+		if err := sendHyp(map[string]any{"register": body}); err != nil {
+			return err
+		}
+		return cache.insertAfterAck(id, entry)
+	}
+	return nil
+}
+
+func registerInline(id, kind string, wireKind uint8, deadlineNs int64) error {
+	return registerInlineWith(globalRegs, hypSend, get(), id, kind, wireKind, deadlineNs)
+}
+
+func emitEvent(wireKind uint8, cond bool, eventType string, attrs Attrs) {
+	s := get()
+	if s&(stOn|stHyp) == 0 {
+		return
+	}
+	if attrs == nil {
+		attrs = Attrs{}
+	}
+	if s&stOn != 0 {
+		payload, _ := json.Marshal(attrs)
+		call(opEvent, wireKind, cond, eventType, string(payload), 0, 0, 0)
+	} else if s&stHyp != 0 {
+		_ = hypSend(map[string]any{
+			"event": map[string]any{
+				"type":  eventType,
+				"attrs": attrs,
+			},
+		})
+	}
+}
+
+// Emit sends a typed event (string, int/int64, bool attributes) to Patina or HYP_RIG_SOCKET.
+func Emit(eventType string, attrs Attrs) {
+	emitEvent(kindEvent, true, eventType, attrs)
+}
+
+func cloneWithCond(attrs Attrs, cond bool) Attrs {
+	out := make(Attrs, len(attrs)+1)
+	for k, v := range attrs {
+		out[k] = v
+	}
+	out["hyp.cond"] = cond
+	return out
+}
+
+// AssertAlways registers an inline `always` rule and emits its event.
+func AssertAlways(id string, cond bool, attrs Attrs) {
+	_ = registerInline(id, "always", kindAlways, 0)
+	emitEvent(kindAlways, cond, id, cloneWithCond(attrs, cond))
+}
+
+// AssertSometimes registers an inline `sometimes` rule and emits its event.
+func AssertSometimes(id string, cond bool, attrs Attrs) {
+	_ = registerInline(id, "sometimes", kindSometimes, 0)
+	emitEvent(kindSometimes, cond, id, cloneWithCond(attrs, cond))
+}
+
+// AssertUnreachable registers an inline `unreachable` rule and emits its event.
+func AssertUnreachable(id string, attrs Attrs) {
+	_ = registerInline(id, "unreachable", kindUnreach, 0)
+	emitEvent(kindUnreach, false, id, attrs)
+}
+
+// Deadline tracks an inline deadline rule.
+type Deadline struct {
+	id         string
+	deadlineNs int64
+}
+
+// TryNewDeadline creates a deadline with bound d, returning ErrInvalidDeadline if d <= 0.
+func TryNewDeadline(id string, d time.Duration) (*Deadline, error) {
+	if d <= 0 {
+		return nil, ErrInvalidDeadline
+	}
+	return &Deadline{id: id, deadlineNs: d.Nanoseconds()}, nil
+}
+
+// NewDeadline creates a deadline with bound d, panicking if d <= 0.
+func NewDeadline(id string, d time.Duration) *Deadline {
+	dl, err := TryNewDeadline(id, d)
+	if err != nil {
+		panic(err)
+	}
+	return dl
+}
+
+// DeadlineHandle tracks an active deadline instance.
+type DeadlineHandle struct {
+	id  string
+	key string
+}
+
+// Start registers the deadline rule and emits `<id>.start` with `key`.
+func (d *Deadline) Start(key string) *DeadlineHandle {
+	_ = registerInline(d.id, "deadline", kindDeadline, d.deadlineNs)
+	emitEvent(kindDeadline, true, d.id+".start", Attrs{"key": key})
+	return &DeadlineHandle{id: d.id, key: key}
+}
+
+// Done emits `<id>.done` with `key`.
+func (h *DeadlineHandle) Done() {
+	emitEvent(kindDeadline, true, h.id+".done", Attrs{"key": h.key})
 }

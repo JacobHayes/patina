@@ -1,6 +1,6 @@
 [package]
 name = "patina-dst"
-description = "Patina's SDK: assertions, fault points and marks over one reserved system call"
+description = "Patina's SDK: structured events, inline rules, assertions, fault points and marks"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -9,10 +9,13 @@ license.workspace = true
 rust-version = "1.85"
 repository.workspace = true
 
-# No dependencies, no build script: outside Patina every macro is a load and a branch, and on
-# any target but Linux x86_64 and aarch64 the crate compiles to the inert path.
+# No dependencies, no build script: outside Patina/observers every call is a load and a branch,
+# and with `default-features = false` the crate stays `no_std`.
 
 [features]
+default = ["std"]
+# Enables `HYP_RIG_SOCKET` JSON-lines transport and in-process `Observer` hooks.
+std = []
 # The hooks of code rebuilt with LLVM's coverage pass (compute points; src/compute.rs). Off by
 # default: a fuzzer's runtime defines the same symbols.
 compute = []

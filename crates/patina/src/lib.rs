@@ -63,7 +63,10 @@ mod sys;
 #[cfg(feature = "compute")]
 pub mod compute;
 
-pub use sys::{is_simulated, mark, quiet_begin, quiet_end};
+pub use sys::{InlineKind, RegisterError, Value, is_simulated, mark, quiet_begin, quiet_end};
+
+#[cfg(feature = "std")]
+pub use sys::{Observer, with_observer};
 
 /// Run `f` inside a Patina quiet region so observation-only work (e.g. formatting or invariant
 /// inspection) never perturbs the deterministic compute-point schedule. Outside Patina this simply
@@ -78,6 +81,146 @@ pub fn quiet<R>(f: impl FnOnce() -> R) -> R {
     }
     let _end = End;
     f()
+}
+
+/// Emit a typed observation event (`event_type`, `attrs`) to the active simulation/test runtime
+/// (in-process [`Observer`], Patina `OP_EVENT`, or `HYP_RIG_SOCKET`).
+///
+/// Outside simulation and without an in-process observer, this is a single atomic load no-op.
+pub fn emit(event_type: &str, attrs: &[(&str, Value<'_>)]) {
+    sys::emit_event(sys::KIND_EVENT, true, event_type, None, attrs);
+}
+
+/// Inline `always` rule: registers `never <id>{@hyp.cond:false}` and emits `<id>` with
+/// `@hyp.cond = cond`. Under Patina, a `false` condition also records an SDK violation.
+pub fn always(id: &str, cond: bool) {
+    always_with(id, cond, &[]);
+}
+
+/// Inline `always` rule with structured event attributes.
+pub fn always_with(id: &str, cond: bool, attrs: &[(&str, Value<'_>)]) {
+    let _ = sys::register_inline(id, InlineKind::Always, 0);
+    sys::emit_event(
+        sys::KIND_ALWAYS,
+        cond,
+        id,
+        Some(("hyp.cond", Value::Bool(cond))),
+        attrs,
+    );
+}
+
+/// Inline `sometimes` rule: registers `eventually <id>{@hyp.cond:true}` and emits `<id>` with
+/// `@hyp.cond = cond`.
+pub fn sometimes(id: &str, cond: bool) {
+    sometimes_with(id, cond, &[]);
+}
+
+/// Inline `sometimes` rule with structured event attributes.
+pub fn sometimes_with(id: &str, cond: bool, attrs: &[(&str, Value<'_>)]) {
+    let _ = sys::register_inline(id, InlineKind::Sometimes, 0);
+    sys::emit_event(
+        sys::KIND_SOMETIMES,
+        cond,
+        id,
+        Some(("hyp.cond", Value::Bool(cond))),
+        attrs,
+    );
+}
+
+/// Inline `reachable` check (lowers to `sometimes(id, true)`).
+pub fn reachable(id: &str) {
+    sometimes(id, true);
+}
+
+/// Inline `unreachable` rule: registers `never <id>{}` and emits `<id>`.
+pub fn unreachable(id: &str) {
+    unreachable_with(id, &[]);
+}
+
+/// Inline `unreachable` rule with structured event attributes.
+pub fn unreachable_with(id: &str, attrs: &[(&str, Value<'_>)]) {
+    let _ = sys::register_inline(id, InlineKind::Unreachable, 0);
+    sys::emit_event(sys::KIND_UNREACHABLE, false, id, None, attrs);
+}
+
+/// Inline `Deadline` rule: every `<id>.start{@key:$k}` must be followed by `<id>.done{@key:$k}`
+/// within `bound` nanoseconds (`0 < bound_ns <= i64::MAX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline {
+    id: &'static str,
+    bound_ns: u64,
+}
+
+impl Deadline {
+    /// Construct a `Deadline`, returning `None` if `bound` is zero or exceeds `i64::MAX` ns.
+    pub const fn try_new(id: &'static str, bound: core::time::Duration) -> Option<Self> {
+        let ns = bound.as_nanos();
+        if ns == 0 || ns > i64::MAX as u128 {
+            None
+        } else {
+            Some(Self {
+                id,
+                bound_ns: ns as u64,
+            })
+        }
+    }
+
+    /// Construct a `Deadline`, panicking if `bound` is zero or exceeds `i64::MAX` ns.
+    pub const fn new(id: &'static str, bound: core::time::Duration) -> Self {
+        match Self::try_new(id, bound) {
+            Some(d) => d,
+            None => panic!("patina::Deadline duration must be in 1ns..=i64::MAX ns"),
+        }
+    }
+
+    /// The validated deadline bound in nanoseconds.
+    pub const fn bound_ns(&self) -> u64 {
+        self.bound_ns
+    }
+
+    /// Start tracking an instance identified by `key`.
+    pub fn start<'a>(&self, key: &'a str) -> DeadlineHandle<'a> {
+        let _ = sys::register_inline(self.id, InlineKind::Deadline, self.bound_ns);
+        let mut buf = [0u8; 255];
+        let start_ty = join_suffix(self.id, ".start", &mut buf);
+        sys::emit_event(
+            sys::KIND_DEADLINE,
+            true,
+            start_ty,
+            Some(("key", Value::Str(key))),
+            &[],
+        );
+        DeadlineHandle { id: self.id, key }
+    }
+}
+
+/// Active instance of a [`Deadline`]; call [`DeadlineHandle::done`] when complete.
+pub struct DeadlineHandle<'a> {
+    id: &'static str,
+    key: &'a str,
+}
+
+impl DeadlineHandle<'_> {
+    pub fn done(self) {
+        let mut buf = [0u8; 255];
+        let done_ty = join_suffix(self.id, ".done", &mut buf);
+        sys::emit_event(
+            sys::KIND_DEADLINE,
+            true,
+            done_ty,
+            Some(("key", Value::Str(self.key))),
+            &[],
+        );
+    }
+}
+
+fn join_suffix<'a>(prefix: &'a str, suffix: &str, buf: &'a mut [u8; 255]) -> &'a str {
+    let p = prefix.as_bytes();
+    let s = suffix.as_bytes();
+    let plen = p.len().min(buf.len().saturating_sub(s.len()));
+    buf[..plen].copy_from_slice(&p[..plen]);
+    buf[plen..plen + s.len()].copy_from_slice(s);
+    core::str::from_utf8(&buf[..plen + s.len()]).unwrap_or(prefix)
 }
 
 /// A control call in a run with several machines, e.g. `control("partition a b")`: `Err` holds

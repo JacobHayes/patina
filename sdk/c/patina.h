@@ -60,9 +60,11 @@
 
 enum { PATINA_OP_HELLO = 1, PATINA_OP_ASSERT, PATINA_OP_BUGGIFY, PATINA_OP_KNOB,
        PATINA_OP_DELAY, PATINA_OP_MARK, PATINA_OP_DECLARE, PATINA_OP_CONTROL = 10,
+       PATINA_OP_EVENT = 11, PATINA_OP_REGISTER = 12,
        PATINA_OP_QUIET_BEGIN = 13, PATINA_OP_QUIET_END = 14 };
 enum { PATINA_KIND_ALWAYS = 1, PATINA_KIND_SOMETIMES, PATINA_KIND_REACHABLE,
-       PATINA_KIND_BUGGIFY, PATINA_KIND_KNOB, PATINA_KIND_DELAY, PATINA_KIND_UNREACHABLE };
+       PATINA_KIND_BUGGIFY, PATINA_KIND_KNOB, PATINA_KIND_DELAY, PATINA_KIND_UNREACHABLE,
+       PATINA_KIND_EVENT = 8, PATINA_KIND_DEADLINE = 9 };
 
 #define PATINA_NEVER 2 /* a point's answer: no, and never in this run */
 #define PATINA_LABEL_MAX 255
@@ -223,6 +225,84 @@ static PATINA__SDK_FN void patina_mark(const char *label) {
         patina__call(PATINA_OP_MARK, PATINA_KIND_REACHABLE, 0, label, 0, 0, 0, 0);
 }
 
+/* Emit a structured observation event into boundary.log for host-side rule evaluation
+ * (`--rules rules.yaml`). `event_type` is a dotted event name (e.g. "wal.commit");
+ * `json_attrs` is a JSON object string (or NULL / "{}"). */
+static PATINA__SDK_FN void patina_event(const char *event_type, const char *json_attrs) {
+    if (patina_is_simulated())
+        patina__call(PATINA_OP_EVENT, PATINA_KIND_EVENT, 0, event_type,
+                     json_attrs ? json_attrs : "{}", 0, 0, 0);
+}
+
+static PATINA__SDK_FN const char *patina__kind_name(int kind) {
+    switch (kind) {
+    case PATINA_KIND_ALWAYS:      return "always";
+    case PATINA_KIND_SOMETIMES:
+    case PATINA_KIND_REACHABLE:   return "sometimes";
+    case PATINA_KIND_UNREACHABLE: return "unreachable";
+    case PATINA_KIND_DEADLINE:    return "deadline";
+    default:                      return 0;
+    }
+}
+
+/* Check whether `hay` (length `hlen`) contains the literal `"kind"` key. */
+static PATINA__SDK_FN int patina__has_kind_key(const char *hay, size_t hlen) {
+    static const char needle[] = "\"kind\"";
+    const size_t nlen = 6;
+    if (hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && hay[i + j] == needle[j]) j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+/* Register an inline rule in boundary.log for host-side evaluation. Automatically backfills
+ * `"kind":"<name>"` from `kind` when `json_attrs` is NULL, empty, or omits `"kind"`. */
+static PATINA__SDK_FN void patina_register(int kind, const char *id, const char *json_attrs) {
+    if (!patina_is_simulated()) return;
+    const char *kname = patina__kind_name(kind);
+    if (!kname) {
+        patina__call(PATINA_OP_REGISTER, kind, 0, id, json_attrs ? json_attrs : "{}", 0, 0, 0);
+        return;
+    }
+    size_t alen = json_attrs ? patina__strlen(json_attrs, PATINA_TEXT_MAX) : 0;
+    if (alen > 0 && patina__has_kind_key(json_attrs, alen)) {
+        patina__call(PATINA_OP_REGISTER, kind, 0, id, json_attrs, 0, 0, 0);
+        return;
+    }
+    /* Build `{"kind":"<kname>"...}` on the stack without libc snprintf/strstr calls. */
+    char buf[PATINA_TEXT_MAX + 1];
+    size_t pos = 0;
+    static const char pfx[] = "{\"kind\":\"";
+    patina__memcpy(buf + pos, pfx, sizeof pfx - 1);
+    pos += sizeof pfx - 1;
+    size_t klen = patina__strlen(kname, 32);
+    patina__memcpy(buf + pos, kname, klen);
+    pos += klen;
+    buf[pos++] = '"';
+    if (alen > 0 && json_attrs[0] == '{') {
+        size_t rest = 1;
+        while (rest < alen && (json_attrs[rest] == ' ' || json_attrs[rest] == '\t' ||
+                               json_attrs[rest] == '\r' || json_attrs[rest] == '\n'))
+            rest++;
+        if (rest < alen && json_attrs[rest] != '}') {
+            buf[pos++] = ',';
+            size_t tail = alen - rest;
+            if (pos + tail > PATINA_TEXT_MAX) tail = PATINA_TEXT_MAX - pos;
+            patina__memcpy(buf + pos, json_attrs + rest, tail);
+            pos += tail;
+        } else {
+            buf[pos++] = '}';
+        }
+    } else {
+        buf[pos++] = '}';
+    }
+    buf[pos] = '\0';
+    patina__call(PATINA_OP_REGISTER, kind, 0, id, buf, 0, 0, 0);
+}
+
 /* A control call (the words above). Unlike the macros it is a call each time. */
 static PATINA__SDK_FN long patina_control(const char *words) {
     if (!patina_is_simulated()) return -38;
@@ -320,5 +400,19 @@ static PATINA__SDK_FN long patina_control(const char *words) {
 
 #define PATINA_QUIET_BEGIN() patina_quiet_begin()
 #define PATINA_QUIET_END() patina_quiet_end()
+
+/* Format a JSON payload via snprintf inside a Patina quiet region and emit an observation
+ * event without perturbing the deterministic schedule. Callers must include <stdio.h>. */
+#define PATINA_EVENTF(label, ...)                                                              \
+    do {                                                                                       \
+        if (__builtin_expect(patina__state != 2, 0) && patina_is_simulated()) {                \
+            char patina__ebuf[PATINA_TEXT_MAX + 1];                                            \
+            patina_quiet_begin();                                                              \
+            int patina__en = snprintf(patina__ebuf, sizeof patina__ebuf, __VA_ARGS__);         \
+            if (patina__en < 0) patina__ebuf[0] = '\0';                                        \
+            patina_event((label), patina__ebuf);                                               \
+            patina_quiet_end();                                                                \
+        }                                                                                      \
+    } while (0)
 
 #endif

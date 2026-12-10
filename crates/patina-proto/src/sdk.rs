@@ -72,6 +72,15 @@ pub const COMPUTE_KINDS: u64 = COMPUTE_EDGE | COMPUTE_ACCESS | COMPUTE_COMPARE |
 /// header, 1 to `TEXT_MAX` bytes. Answers 0 or -errno; the trap record's strings are the label
 /// `control` and the words.
 pub const OP_CONTROL: u64 = 10;
+/// A typed observation event: `Hdr` + `label` (dotted event kind) + `text` (JSON attrs object,
+/// scalar string/i64/bool values). Logged in clear into `boundary.log` with virtual time for
+/// host-side rule evaluation (`patina-rules`). When `kind == KIND_ALWAYS && cond == 0` or
+/// `kind == KIND_UNREACHABLE`, also records an SDK violation (and halts in `SDK_ALWAYS_STOP` mode).
+pub const OP_EVENT: u64 = 11;
+/// Inline rule registration: `Hdr` + `label` (rule id) + `text` (JSON attrs, e.g.
+/// `{"id":"...","kind":"always"}` or `{"id":"...","kind":"deadline","deadline_ns":N}`).
+/// Logged into `boundary.log` and declared in `SdkTab`.
+pub const OP_REGISTER: u64 = 12;
 /// Enter an SDK quiet region: save the compute `CELL` and arm it with a large sentinel so SDK
 /// formatting helpers (`vsnprintf`/`core::fmt`) do not consume compute events or trigger switches.
 /// Nested calls increment a depth counter; any real syscall auto-exits and restores the saved cell
@@ -91,6 +100,10 @@ pub const KIND_DELAY: u8 = 6;
 /// A point that must not be reached (`unreachable!`): reaching it is a failed `always`; never
 /// reaching it is what it says, so a report does not list it as unmet.
 pub const KIND_UNREACHABLE: u8 = 7;
+/// A structured event emitted via `OP_EVENT`.
+pub const KIND_EVENT: u8 = 8;
+/// An inline `Deadline` rule (`start`/`done` pair evaluated by `patina-rules`).
+pub const KIND_DEADLINE: u8 = 9;
 
 /// `BUGGIFY` and `DELAY` answers: 0 no, 1 fire, `NEVER` no, and this point never fires in this
 /// run (inactive, or forced off): the SDK may stop asking for it in this process.
@@ -109,6 +122,8 @@ pub fn kind_name(k: u8) -> &'static str {
         KIND_KNOB => "knob",
         KIND_DELAY => "delay",
         KIND_UNREACHABLE => "unreachable",
+        KIND_EVENT => "event",
+        KIND_DEADLINE => "deadline",
         _ => "?",
     }
 }
@@ -144,7 +159,7 @@ impl Hdr {
         let ok = (1..=LABEL_MAX).contains(&h.label_len)
             && h.text_len <= TEXT_MAX
             && HDR_LEN + h.label_len + h.text_len == len
-            && (KIND_ALWAYS..=KIND_UNREACHABLE).contains(&h.kind);
+            && (KIND_ALWAYS..=KIND_DEADLINE).contains(&h.kind);
         ok.then_some(h)
     }
 }
