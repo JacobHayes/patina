@@ -1,0 +1,14 @@
+[package]
+name = "ephyra-patina"
+description = "Ephyra-to-Patina bridge: composable PatinaEnv joint search, binary BatchPool driver, key domain separation, and auto-dictionary + CmpLog wiring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ephyra = { git = "https://github.com/JacobHayes/ephyra", branch = "feat/patina-integration" }
+patina-batch-proto = { path = "../patina-batch-proto" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
