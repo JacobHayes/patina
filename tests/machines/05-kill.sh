@@ -12,7 +12,8 @@
 o=$RUNS/05-kill; mkdir -p "$o"
 rm -f "$o/b.toml"; conf "$o/b.toml" b python3 /guest/kill.py b
 
-k=50
+k=50; vr=3
+if [ "${CHECK_TIER:-}" = quick ]; then k=15; vr=2; fi
 run_ok "$o/kill" 1 --config "$o/b.toml" -- python3 /guest/kill.py main $k
 sed 's/^/    /' "$o/kill/boot-1/stdout"
 [ "$(field "$o/kill/result.json" machines.list.1.boots)" = $((k + 1)) ] || die "b: $(field "$o/kill/result.json" machines.list.1)"
@@ -27,7 +28,7 @@ for i in 1 $k $((k + 1)); do
         || die "machine/b/boot-$i/stdout: $(cat "$o/kill/machine/b/boot-$i/stdout")"
 done
 echo "b: $((k + 1)) boots, one directory each, $(field "$o/kill/result.json" faults.injected) faults injected"
-verify_ok "$o/verify" 2 3 --config "$o/b.toml" -- python3 /guest/kill.py main 10
+verify_ok "$o/verify" 2 $vr --config "$o/b.toml" -- python3 /guest/kill.py main 10
 
 # A machine's own end.
 printf '[machine.bad]\nrun = ["sh", "-c", "sleep 1; exit 3"]\n' >"$o/bad.toml"

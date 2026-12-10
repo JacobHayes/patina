@@ -630,8 +630,16 @@ impl Judged {
 }
 
 /// Default width: the CPUs this process may use, at most 8 (wider measured no faster:
-/// tests/sweep/evidence-throughput.sh).
+/// tests/sweep/evidence-throughput.sh). `PATINA_TEST_SWEEP_JOBS` lowers the default when the
+/// test runner shares the host among concurrent scripts.
 pub fn default_jobs() -> usize {
+    if let Some(n) = std::env::var("PATINA_TEST_SWEEP_JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
     crate::launch::allowed_cpus().len().clamp(1, 8)
 }
 

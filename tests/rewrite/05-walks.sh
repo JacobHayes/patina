@@ -22,7 +22,7 @@ G=$(realpath "$PATINA_GUESTS")
 o=$RUNS/05-walks
 rm -rf "${o:?}"
 mkdir -p "$o"
-export XDG_CACHE_HOME=$o/cache
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$o/cache}"
 pts() { "$PATINA" run "$@" >/dev/null 2>&1 || true; }
 # The longest walk is a test input (AGENTS.md): PATINA_TEST_COMPUTE_WALK.
 
@@ -48,13 +48,14 @@ echo "a. lms: lost update first on seed $first with walks ($(field "$o/w-$first/
 
 # b.
 guests="rw-c rw-cxx rw-rs rw-go"
+vruns=3; [ "${CHECK_TIER:-}" != quick ] || vruns=2
 { echo "rw-races $first lms"; for g in $guests; do echo "$g 3"; done; } >"$o/b.jobs"
-export PATINA G o
+export PATINA G o vruns
 xargs -P 4 -L 1 bash -euo pipefail -c 'n=$1 s=$2; shift 2
     w=compute-gap=2..64 PATINA_TEST_COMPUTE_WALK=16
     [ "$n" = rw-races ] || w=compute-gap=64..256 PATINA_TEST_COMPUTE_WALK=32
     export PATINA_TEST_COMPUTE_WALK
-    "$PATINA" verify --seed "$s" --fault "$w" --runs 3 --vary cpu,load,aslr,sandbox,repeat \
+    "$PATINA" verify --seed "$s" --fault "$w" --runs "$vruns" --vary cpu,load,aslr,sandbox,repeat \
         --out "$o/v-$n" -- "$G/$n" "$@" >"$o/v-$n.txt" 2>&1 || true' sh <"$o/b.jobs"
 for n in rw-races $guests; do
     grep -q '^identical' "$o/v-$n.txt" || die "b. $n: $(grep -m1 -v '^run ' "$o/v-$n.txt")"

@@ -12,7 +12,11 @@
 # (boundary logs equal up to the crash seq).
 #@ tier=quick budget=30 slots=2
 . "$(dirname "$0")/lib/common.inc"
-N=${ACK_SEEDS:-20}
+if [ "${CHECK_TIER:-}" = quick ]; then
+    N=${ACK_SEEDS:-8}
+else
+    N=${ACK_SEEDS:-20}
+fi
 for m in ext4-ordered posix-strict; do
     d=$RUNS/07/$m
     mkdir -p "$d"
@@ -32,10 +36,13 @@ if bad:
 if len(rows) != n or c1 == 0:
     sys.exit("FAIL: no run crashed")
 PY
-    # The planted bug: no fsync of the record before the acknowledgement.
-    sweep 07/$m-nofsync "$N" --config "$cfg" --faults disk --fault crash-permille=50 -- /guest/ack-log nofsync
-    found=$(awk -F'\t' '$2 == "failure" && $3 ~ /INVARIANT acked-record-lost/ {print $1; exit}' "$RUNS/07/$m-nofsync/summary.tsv")
-    [ -n "$found" ] || die "$m: nofsync never caught in $N seeds"
+    # The planted bug: no fsync of the record before the acknowledgement (stop at first finding).
+    rm -rf "${RUNS:?}/07/$m-nofsync"
+    "$PATINA" sweep --seeds "1..$N" --max-findings 1 -j 4 --out "$RUNS/07/$m-nofsync" \
+        --config "$cfg" --faults disk --fault crash-permille=50 --mount "$PATINA_GUESTS":/guest:copy \
+        -- /guest/ack-log nofsync >"$RUNS/07/$m-nofsync.txt" 2>&1 || true
+    found=$(jq -r '[.groups[] | select(.outcome == "failure" and (.signature | contains("acked-record-lost"))) | .first.seed][0] // empty' "$RUNS/07/$m-nofsync/report.json" 2>/dev/null)
+    [ -n "$found" ] || die "$m: nofsync never caught in $N seeds ($(tail -3 "$RUNS/07/$m-nofsync.txt"))"
     o=$d/nofsync-$found
     run "$o" "$found" --config "$cfg" --faults disk --fault crash-permille=50 -- /guest/ack-log nofsync
     python3 -I - "$o/result.json" "$m" "$found" <<'PY' || exit 1

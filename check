@@ -1,5 +1,6 @@
 #!/bin/bash
-# ./check quick              the landing gate (budget 5 min, ceiling 10)
+# ./check quick [AREA ...]   the landing gate (or only AREA's quick scripts); budget 5 min, ceiling 10
+# ./check changed [BASE]     quick scripts for areas touched since BASE (default origin/main)
 # ./check AREA [AREA ...]    one area's checks (a directory under tests/) while working on it
 # ./check evidence [NAME..]  one-off measurements (sweeps, matrices, soaks), by hand
 # ./check release            the release gate and the nightly job (ceiling 10 min)
@@ -8,48 +9,172 @@
 # Builds patina (the runtime is embedded; a failed build stops here), builds the guests once per
 # source change (tests/guests.sh; a failed guest build stops here), then runs the scripts in
 # parallel (tests/run.py: the build under test, per-script times and budgets, total; it refuses
-# a binary older than the sources it is built from). Output, the guest cache and scratch go under PATINA_CHECK_DIR (default
-# target/patina-check).
+# a binary older than the sources it is built from). Output, the guest cache and scratch go under
+# PATINA_CHECK_DIR (default target/patina-check).
 set -euo pipefail; shopt -s inherit_errexit
 cd "$(dirname "$0")"
 root=$(pwd)
-[ $# -ge 1 ] || { sed -n '2,7p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
 command -v jq >/dev/null || { echo "check: jq is missing (apt install jq): the check scripts read JSON with it" >&2; exit 1; }
 case $1 in list | areas) exec python3 -I tests/run.py "$1" ;; esac
 
+if [ "$1" = changed ]; then
+    base=${2:-}
+    mapped=$(python3 -I - "$root" "$base" <<'PY'
+import os, shutil, subprocess, sys
+
+root, base = sys.argv[1], sys.argv[2]
+areas_dir = {d for d in os.listdir(os.path.join(root, "tests"))
+             if d != "guests" and os.path.isdir(os.path.join(root, "tests", d))}
+
+def changed_files():
+    if os.path.isdir(os.path.join(root, ".jj")) and shutil.which("jj"):
+        ref = base or "main@origin"
+        r = subprocess.run(["jj", "diff", "--from", ref, "--name-only"],
+                           cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0:
+            return ref, [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    ref = base
+    if not ref:
+        r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "origin/main"],
+                           cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ref = "origin/main" if r.returncode == 0 else "HEAD"
+    r1 = subprocess.run(["git", "diff", "--name-only", ref],
+                        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r1.returncode != 0:
+        sys.exit(f"check changed: git diff {ref} failed: {r1.stderr.strip()}")
+    r2 = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"],
+                        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    files = sorted({l.strip() for l in (r1.stdout + "\n" + r2.stdout).splitlines() if l.strip()})
+    return ref, files
+
+ref, files = changed_files()
+if not files:
+    print(f"EMPTY:{ref}")
+    sys.exit(0)
+
+full = False
+areas = set()
+guest_map = {
+    "sockets": ["net"], "udp": ["net"], "tokio-mt": ["sched", "net"],
+    "fjall-harness": ["storage", "sched"], "examples": ["examples", "docs"],
+    "attack": ["determinism"], "sandbox": ["sandbox"],
+}
+for p in files:
+    parts = p.split("/")
+    if (p in ("Cargo.toml", "Cargo.lock", "check", "tests/run.py", "tests/guests.sh", "crates/patina-cli/build.rs")
+            or p.startswith(("crates/patina-rt/", "crates/patina-proto/", "crates/patina-cli/src/sup/"))):
+        full = True
+        break
+    if parts[0] == "tests" and len(parts) >= 2:
+        if parts[1] in areas_dir:
+            areas.add(parts[1])
+        elif parts[1] == "guests" and len(parts) >= 3:
+            sub = parts[2]
+            if sub in areas_dir:
+                areas.add(sub)
+            elif sub in guest_map:
+                areas.update(guest_map[sub])
+            else:
+                full = True
+                break
+        else:
+            areas.update(["scripts", "skeleton"])
+    elif parts[0] in ("docs", "skills") or p in ("README.md", "ARCHITECTURE.md"):
+        areas.add("docs")
+    elif parts[0] == "examples":
+        areas.update(["examples", "docs"])
+    elif parts[0] == "scripts":
+        areas.add("scripts")
+    elif parts[0] in ("sdk", "go") or p.startswith("crates/patina/"):
+        areas.update(["compute", "sweep", "sched"])
+    elif p.startswith("crates/patina-cli/src/sweep"):
+        areas.update(["sweep", "sched"])
+    elif p.startswith("crates/patina-cli/src/rewrite"):
+        areas.update(["rewrite", "sched"])
+    elif p.startswith("crates/patina-cli/"):
+        areas.update(["cli", "docs", "sched"])
+    else:
+        areas.update(["scripts", "skeleton"])
+
+areas &= areas_dir
+if full or not areas:
+    print(f"ARGS:{ref}:quick")
+else:
+    print(f"ARGS:{ref}:quick " + " ".join(sorted(areas)))
+PY
+)
+    case $mapped in
+        EMPTY:*)
+            echo "== changed: no changed files since ${mapped#EMPTY:}; run ./check quick for the full gate"
+            exit 0 ;;
+        ARGS:*)
+            rest=${mapped#ARGS:}
+            ref=${rest%%:*}
+            sel=${rest#*:}
+            echo "== changed (vs $ref): ./check $sel"
+            # shellcheck disable=SC2086
+            set -- $sel ;;
+    esac
+fi
+
 export PATINA_CHECK_DIR="${PATINA_CHECK_DIR:-$root/target/patina-check}"
 mkdir -p "$PATINA_CHECK_DIR"
+# Share the content-addressed rewrite plan cache across check scripts and runs unless the caller
+# already chose one.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PATINA_CHECK_DIR/cache}"
+# Enable incremental Rust compilation locally for fast edit-validate cycles; leave CI untouched so
+# release caches stay compact.
+if [ -z "${CI:-}" ]; then
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+fi
+
 t0=$(date +%s)
-# A failed build stops here, with the compiler's errors on stderr: nothing runs against the
-# binary of an earlier build.
+# Build patina (and unit/integration test binaries in one Cargo invocation when sched/09-unit will
+# run). A failed build stops here with the compiler's errors on stderr: nothing runs against an
+# earlier binary.
 msgs=$PATINA_CHECK_DIR/build-messages.json
-cargo build --release --quiet -p patina-cli --message-format=json-render-diagnostics >"$msgs" ||
-    { echo "check: the patina build failed; no script was run" >&2; exit 1; }
-# RT_BIN: the runtime binary patina embeds (for scripts that inspect it), from the build script's
-# output directory.
-out=$(python3 -I -c '
+need_unit=0
+if [ "$1" = quick ] && [ $# -eq 1 ]; then
+    need_unit=1
+else
+    case " $* " in
+        *" sched "*) need_unit=1 ;;
+    esac
+fi
+if [ "$need_unit" = 1 ]; then
+    cargo test --release --quiet --no-run -p patina-proto -p patina-cli --message-format=json-render-diagnostics >"$msgs" ||
+        { echo "check: the patina build failed; no script was run" >&2; exit 1; }
+else
+    cargo build --release --quiet -p patina-cli --message-format=json-render-diagnostics >"$msgs" ||
+        { echo "check: the patina build failed; no script was run" >&2; exit 1; }
+fi
+# Resolve both the built patina binary (respecting CARGO_TARGET_DIR) and RT_BIN (staged by
+# patina-cli's build script) from cargo's JSON output.
+read -r built_patina out < <(python3 -I -c '
 import json, sys
+exe = out = ""
 for line in open(sys.argv[1]):
     m = json.loads(line)
-    if m.get("reason") == "build-script-executed" and ("/patina-cli#" in m["package_id"] or "#patina-cli@" in m["package_id"]):
-        print(m["out_dir"])' "$msgs")
-case $(uname -m) in
-    aarch64) rt_target=aarch64-unknown-none-softfloat ;;
-    *) rt_target=x86_64-unknown-none ;;
-esac
-export RT_BIN="$out/rt-target/$rt_target/release/patina-rt"
+    r = m.get("reason")
+    pid = m.get("package_id", "")
+    if r == "build-script-executed" and ("/patina-cli#" in pid or "#patina-cli@" in pid):
+        out = m["out_dir"]
+    elif (r == "compiler-artifact" and m.get("executable")
+          and not m.get("profile", {}).get("test")
+          and m.get("target", {}).get("name") == "patina"):
+        exe = m["executable"]
+print(exe or "-", out or "-")' "$msgs")
+if [ "$built_patina" = "-" ]; then
+    built_patina="${CARGO_TARGET_DIR:-$root/target}/release/patina"
+fi
+export PATINA="$built_patina" PATINA_CFG="$root/tests/cfg"
+export RT_BIN="$out/patina-rt"
 [ -f "$RT_BIN" ] || { echo "check: no runtime at $RT_BIN" >&2; exit 1; }
-# The unit and integration tests' binaries (sched/09-unit runs them): built here, outside the
-# timed scripts.
-case " $* " in
-    *" quick "* | *" sched "*)
-        cargo test --release --quiet --no-run -p patina-proto -p patina-cli 2>"$PATINA_CHECK_DIR/unit-build.log" ||
-            { cat "$PATINA_CHECK_DIR/unit-build.log" >&2; echo "check: the unit tests' build failed; no script was run" >&2; exit 1; } ;;
-esac
+
 set=$(bash tests/guests.sh)
 echo "== build: $(( $(date +%s) - t0 )) s (guests: $set)"
 
-export PATINA="${CARGO_TARGET_DIR:-$root/target}/release/patina" PATINA_CFG="$root/tests/cfg"
 export PATINA_GUESTS="$set/guests" PATINA_WORKLOADS="$set/workloads" PATINA_ATTACK_GUESTS="$set/attack" PATINA_SANDBOX_GUESTS="$set/sandbox"
 
 if [ "$1" = evidence ]; then
