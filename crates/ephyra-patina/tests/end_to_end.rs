@@ -370,3 +370,103 @@ fn end_to_end_shared_virgin_deduplicates_edges_across_workers_and_unix_ipc() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn end_to_end_env_gen_never_produces_patina_batch_config_errors() {
+    let patina_bin = find_patina_bin();
+    let dir = unique_temp_dir("env-gen-valid");
+    let guest_bin = compile_protocol_gate(&dir);
+
+    let cfg_pool = BatchPoolConfig {
+        patina_bin,
+        jobs: 2,
+        format: WireFormat::Binary,
+        unix_socket: None,
+        shared_virgin: false,
+        batch_args: vec!["--lean-log".into()],
+        cmd: vec![guest_bin.to_string_lossy().into_owned()],
+        env: vec![],
+    };
+
+    let mut driver = EphyraPatinaDriver::spawn(cfg_pool).expect("spawn patina batch");
+
+    // Reproduces the `hab` airlock joint-search spec (`net-delay-ms` 0..=20, `net-chunk-max`,
+    // `net-reset-permille`) combined with mutually exclusive classes/rates (`crash`/`kill`,
+    // `crash-permille`/`crash-at`) and out-of-domain bounds (`0` for min-1 keys, `>1000` permille).
+    let env_gen = PatinaEnvSpec::default()
+        .with_fault_class("net")
+        .with_fault_class("disk")
+        .with_fault_class("buggify")
+        .with_fault_class("crash")
+        .with_fault_class("kill")
+        .with_fault_rate("net-delay-ms", 0, 20)
+        .with_fault_rate("net-chunk-max", 0, 512)
+        .with_fault_rate("net-reset-permille", 0, 1500)
+        .with_fault_rate("down-ms", 0, 100)
+        .with_fault_rate("max-boots", 0, 3)
+        .with_fault_rate("crash-permille", 0, 50)
+        .with_fault_rate("crash-at", 0, 5)
+        .with_buggify_label("test-site")
+        .with_lean_log(Some(true))
+        .into_gen();
+
+    let mut reqs = Vec::new();
+    let mut next_id = 1u64;
+
+    // Explicitly include the exact previously-failing minimized case:
+    // `fault_classes: []` with `fault_rates: {"net-delay-ms": 0}`.
+    let mut explicit_rates = std::collections::BTreeMap::new();
+    explicit_rates.insert("net-delay-ms".to_string(), 0);
+    let explicit_env = ephyra_patina::PatinaEnv {
+        env_seed: 1,
+        fault_classes: vec![],
+        fault_rates: explicit_rates,
+        buggify: Default::default(),
+        lean_log: Some(true),
+    };
+    reqs.push(explicit_env.to_batch_request_with_id(next_id, vec!["NOPE".into()]));
+    next_id += 1;
+
+    // Exercise generate, mutate, splice, and shrink and submit all resulting requests to real
+    // `patina batch`.
+    let mut prev = None;
+    for seed in 1u64..=20 {
+        let mut src = Source::new(seed, 64);
+        let env = env_gen.generate(&mut src);
+        let mutated = env_gen.mutate(&env, &mut src);
+        reqs.push(env.to_batch_request_with_id(next_id, vec!["NOPE".into()]));
+        next_id += 1;
+        reqs.push(mutated.to_batch_request_with_id(next_id, vec!["NOPE".into()]));
+        next_id += 1;
+
+        if let Some(ref p) = prev
+            && let Some(spliced) = env_gen.splice(p, &mutated, &mut src)
+        {
+            reqs.push(spliced.to_batch_request_with_id(next_id, vec!["NOPE".into()]));
+            next_id += 1;
+            let mut shrunk_count = 0usize;
+            let _ = env_gen.shrink(&spliced, &mut |shrunk| {
+                reqs.push(shrunk.to_batch_request_with_id(next_id, vec!["NOPE".into()]));
+                next_id += 1;
+                shrunk_count += 1;
+                if shrunk_count >= 3 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        }
+        prev = Some(env);
+    }
+
+    let resps = driver.run_batch(reqs).expect("run_batch");
+    driver.shutdown().expect("shutdown patina batch pool");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for resp in &resps {
+        assert_ne!(
+            resp.outcome, "error",
+            "patina batch rejected generated PatinaEnv: {resp:?}"
+        );
+    }
+}
