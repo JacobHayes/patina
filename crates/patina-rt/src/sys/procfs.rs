@@ -153,6 +153,14 @@ fn now_ns() -> u64 {
     ctl().vclock_ns.load(Relaxed)
 }
 
+/// Deterministic non-zero inode number for a host-backed or read-only `/proc/self/maps` mapping,
+/// derived solely from the guest-visible pathname so replacing a host binary or shared library with
+/// a byte-identical copy (new host inode) never changes `/proc/self/maps` or breaks `patina replay`
+/// / `patina inspect story`.
+fn maps_host_ino(pathname: &[u8]) -> u64 {
+    1 + (proto::rec::hash_bytes(0x6d61_7073, pathname) & 0x7fff_ffff)
+}
+
 /// Rewrite the device and inode of one mapping line (`/proc/self/maps` format).
 fn maps_line(w: &mut W, line: &[u8]) -> bool {
     let mut f = line.splitn(6, |&c| c == b' ');
@@ -208,8 +216,21 @@ fn maps_line(w: &mut W, line: &[u8]) -> bool {
     let (vdev, vino) = if ma == 0 && mi == 0 {
         (0, real_ino)
     } else {
-        let id = super::fs::ident(path::makedev(ma, mi), real_ino);
-        (id.dev, id.ino)
+        let dev = path::makedev(ma, mi);
+        let id = super::fs::ident(dev, real_ino);
+        let is_host_or_ro = match path::mount_of(dev) {
+            Some(m) => {
+                m.class == path::MountClass::HostRo
+                    || (m.class == path::MountClass::Tmpfs && m.ro)
+            }
+            None => ma != 0,
+        };
+        let vino = if is_host_or_ro && !pathname.is_empty() {
+            maps_host_ino(pathname)
+        } else {
+            id.ino
+        };
+        (id.dev, vino)
     };
     let l0 = w.n;
     w.s(range).c(b' ').s(perms).c(b' ').s(off).c(b' ');

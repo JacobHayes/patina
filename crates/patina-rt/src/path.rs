@@ -54,6 +54,8 @@ pub struct Mount {
     /// Mount point (NUL-padded) and whether it is `/work`.
     pub point: [u8; 64],
     pub work: bool,
+    /// Whether this mount has the read-only per-mount flag (`ro`).
+    pub ro: bool,
 }
 
 pub const MAX_MOUNTS: usize = 64;
@@ -69,6 +71,7 @@ const EMPTY: Mount = Mount {
     class: MountClass::HostRo,
     point: [0; 64],
     work: false,
+    ro: false,
 };
 static MOUNTS: Global<Mounts> = Global::new(Mounts {
     m: [EMPTY; MAX_MOUNTS],
@@ -122,18 +125,27 @@ pub fn read_mounts() {
         let (ma, mi) = (dec(&mm[..colon]), dec(mm.get(colon + 1..).unwrap_or(b"")));
         let _root = f.next();
         let point = f.next().unwrap_or(b"");
-        // fstype follows the " - " separator.
+        let mopts = f.next().unwrap_or(b"");
+        let ro = mopts.split(|&c| c == b',').any(|o| o == b"ro");
+        // fstype and mount source follow the " - " separator.
         let mut fstype: &[u8] = b"";
+        let mut source: &[u8] = b"";
         let mut it = f.skip_while(|w| *w != b"-");
         let _ = it.next();
         if let Some(t) = it.next() {
             fstype = t;
         }
+        if let Some(s) = it.next() {
+            source = s;
+        }
+        let dev = makedev(ma, mi);
         let class = match fstype {
             b"proc" => MountClass::Proc,
             b"sysfs" => MountClass::Sys,
             b"devtmpfs" | b"devpts" => MountClass::DevNodes,
-            b"tmpfs" if ma == 0 => MountClass::Tmpfs,
+            // Sandbox-created tmpfs mounts always use source "tmpfs"; a host tmpfs bind-mounted
+            // into the sandbox with another source (e.g. host /tmp with source "none") is HostRo.
+            b"tmpfs" if ma == 0 && source == b"tmpfs" => MountClass::Tmpfs,
             _ => MountClass::HostRo,
         };
         let mut p = [0u8; 64];
@@ -141,11 +153,12 @@ pub fn read_mounts() {
         p[..l].copy_from_slice(&point[..l]);
         t.m[t.n] = Mount {
             id,
-            dev: makedev(ma, mi),
+            dev,
             class,
             point: p,
             // Each machine's own disk (main's is hidden under a machine's).
             work: point == crate::state::work_path(),
+            ro,
         };
         t.n += 1;
     }
