@@ -1128,13 +1128,6 @@ pub fn print_human(r: &Value, dir: &Path) {
     if let Some(l) = tmpfs_line(r) {
         println!("{l}");
     }
-    if let Some(cov) = r["coverage"].as_object() {
-        println!(
-            "coverage: {} edges hit ({} total hits)",
-            cov.get("edges_hit").and_then(|v| v.as_u64()).unwrap_or(0),
-            cov.get("total_hits").and_then(|v| v.as_u64()).unwrap_or(0),
-        );
-    }
     if let Some(rules) = r["rules"].as_object() {
         let total = rules["outcomes"].as_array().map_or(0, |a| a.len());
         let viol = rules["violated"].as_array().map_or(0, |a| a.len());
