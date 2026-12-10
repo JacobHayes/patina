@@ -334,7 +334,14 @@ pub mod tsc {
         let v = if code == MRS_CNTFRQ {
             CNTFRQ
         } else {
-            c.vclock_ns.load(Relaxed)
+            // Advance virtual time by a small deterministic, seed-derived jitter (0..512 ns) so
+            // consecutive counter reads have non-constant positive deltas (passing NIST SP 800-90B
+            // CPU jitter health checks such as aws-lc-rs's jitterentropy) while remaining strictly
+            // monotonic and consistent with CLOCK_MONOTONIC.
+            let jitter = proto::draw(c.config.seed, proto::Stream::Tsc, ts.seq) & 0x1ff;
+            let t = c.vclock_ns.load(Relaxed) + jitter;
+            c.vclock_ns.store(t, Relaxed);
+            t
         };
         frame.set_xreg((word & 0x1f) as usize, v);
         frame.pstate &= !(3 << 10); // PSTATE.BTYPE, as the kernel's skip clears it

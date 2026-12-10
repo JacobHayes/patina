@@ -1,6 +1,7 @@
 //! `rdtsc`/`rdtscp`: `PR_SET_TSC(PR_TSC_SIGSEGV)` makes both raise a #GP (SIGSEGV, `SI_KERNEL`,
 //! no fault address). The bytes at the saved instruction pointer say which one it was. The value
-//! is the virtual clock scaled by a fixed nominal frequency (3 GHz); `rdtscp`'s auxiliary value
+//! is the virtual clock (with small deterministic `Stream::Tsc` jitter so consecutive deltas are
+//! non-constant) scaled by a fixed nominal frequency (3 GHz); `rdtscp`'s auxiliary value
 //! (the kernel's CPU number in `TSC_AUX`) is 0. Each emulation is a boundary event charged like a
 //! trap; no supervisor round trip unless the usual preemption draw fires.
 
@@ -57,7 +58,15 @@ pub fn try_emulate(frame: &mut Frame, sig: i32, info: &SigInfo) -> bool {
     let c = ctl();
     crate::insn::bump(&c.stats.insn_emulations, 1);
     crate::insn::count_emulated(if len == 2 { INSN_RDTSC } else { INSN_RDTSCP });
-    let tsc = c.vclock_ns.load(Relaxed).wrapping_mul(TSC_PER_NS);
+    let d = proto::draw(c.config.seed, proto::Stream::Tsc, ts.seq);
+    let jitter_ns = d & 0x1ff;
+    let t = c.vclock_ns.load(Relaxed) + jitter_ns;
+    c.vclock_ns.store(t, Relaxed);
+    // Add sub-nanosecond tick jitter in 0..TSC_PER_NS so `tsc / TSC_PER_NS == vclock_ns`
+    // (preserving clock-interval consistency) while consecutive deltas vary across all residues
+    // mod TSC_PER_NS (passing NIST SP 800-90B CPU jitter health checks such as aws-lc-rs).
+    let sub_tick = (d >> 9) % TSC_PER_NS;
+    let tsc = t.wrapping_mul(TSC_PER_NS).wrapping_add(sub_tick);
     frame.gregs[RAX] = tsc & 0xffff_ffff;
     frame.gregs[RDX] = tsc >> 32;
     if len == 3 {
