@@ -368,6 +368,7 @@ impl<'a> Elf<'a> {
     /// File-offset ranges `(off, len)` of every executable (`SHF_EXECINSTR`, non-`SHT_NOBITS`)
     /// section in the ELF (or every executable `PT_LOAD` segment if stripped of section headers),
     /// matching `patina-rt`'s instruction-scan coverage (baked instruction scans).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub fn exec_file_ranges(&self) -> Vec<(usize, usize)> {
         let secs = self.sections().unwrap_or_default();
         let mut ranges = vec![];

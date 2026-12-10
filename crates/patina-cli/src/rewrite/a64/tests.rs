@@ -1237,7 +1237,6 @@ fn compute_parity_and_collision_free_on_current_exe() {
 /// `proto::insn::sites`, round-trips through `Plan` bytes, and verifier rejects unsorted scans.
 #[test]
 fn baked_scans_sorted_verified_and_round_trip() {
-    use proto::plan::{scan_kind, scan_off, PLAN_FLAG_SCANS};
     let p = bytes(&[
         0xd503_203f, // 00: yield
         0xd503_205f, // 04: wfe
@@ -1252,6 +1251,7 @@ fn baked_scans_sorted_verified_and_round_trip() {
 
     #[cfg(target_arch = "aarch64")]
     {
+        use proto::plan::{scan_kind, scan_off, PLAN_FLAG_SCANS};
         assert!(plan.has_scans);
         assert_ne!(plan.flags() & PLAN_FLAG_SCANS, 0);
         // File offset of code starts at 0x1000 in elf(&p).

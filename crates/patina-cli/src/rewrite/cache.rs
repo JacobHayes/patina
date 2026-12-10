@@ -718,10 +718,6 @@ impl Notice {
 
 impl Planner {
     /// Plans made on up to `threads` threads at once (more: sooner, never other bytes).
-    pub fn new(build: &str, threads: usize) -> Planner {
-        Planner::new_with_coverage(build, threads, false)
-    }
-
     pub fn new_with_coverage(build: &str, threads: usize, coverage: bool) -> Planner {
         Planner {
             dir: dir(),
