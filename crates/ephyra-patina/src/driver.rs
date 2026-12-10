@@ -7,12 +7,25 @@ use std::fmt::Debug;
 use std::io;
 use std::time::{Duration, Instant};
 
-use ephyra::{Config, Gen, Lane, Report, Run, Status, observe_key_in_lane};
+use ephyra::report::{Abort, HealthWarning};
+use ephyra::runner::Outcome;
+use ephyra::{Config, Gen, Lane, Report, Run, Status, Testable, observe_key_in_lane};
 use patina_batch_proto::{
     BatchPool, BatchPoolConfig, BatchRequest, BatchResponse, fnv1a_bytes, mix64,
 };
 
-use crate::env::{JointGen, PatinaEnv};
+use crate::env::{BaseFaultConfig, JointGen, PatinaEnv};
+
+/// Preserves the exact [`ephyra::runner::Outcome`] (including `Outcome::False` vs `Outcome::Fail`)
+/// returned by a user's `judge` while allowing the driver to inject `Outcome::Discard` on harness
+/// or configuration errors.
+struct DriverOutcome(Outcome);
+
+impl Testable for DriverOutcome {
+    fn into_outcome(self) -> Outcome {
+        self.0
+    }
+}
 
 /// Domain tag for raw ELF edge-coverage hashes (`Lane::Code`).
 pub const DOMAIN_CODE: u64 = 0x434f_4445_0000_0001;
@@ -131,6 +144,7 @@ pub struct PatinaDriver {
     pool: BatchPool,
     weights: FeedbackWeights,
     dictionary: Vec<Vec<u8>>,
+    base_config: Option<BaseFaultConfig>,
 }
 
 /// Descriptive alias for [`PatinaDriver`].
@@ -140,12 +154,14 @@ impl PatinaDriver {
     /// Spawn a `patina batch` worker pool (defaulting to binary IPC in `BatchPoolConfig`) and
     /// fetch static auto-dictionary tokens.
     pub fn spawn(cfg: BatchPoolConfig) -> io::Result<Self> {
+        let base_config = BaseFaultConfig::from_batch_args(&cfg.batch_args);
         let mut pool = BatchPool::spawn(&cfg)?;
         let dictionary = pool.fetch_dict().unwrap_or_default();
         Ok(Self {
             pool,
             weights: FeedbackWeights::default(),
             dictionary,
+            base_config: Some(base_config),
         })
     }
 
@@ -156,7 +172,14 @@ impl PatinaDriver {
             pool,
             weights: FeedbackWeights::default(),
             dictionary,
+            base_config: None,
         }
+    }
+
+    /// Base fault configuration parsed from `BatchPoolConfig::batch_args`, if spawned via
+    /// [`PatinaDriver::spawn`].
+    pub fn base_config(&self) -> Option<&BaseFaultConfig> {
+        self.base_config.as_ref()
     }
 
     /// Override the feedback channel priority weights.
@@ -214,22 +237,66 @@ impl PatinaDriver {
         Judge: FnMut(&BatchResponse) -> R,
         R: ephyra::Testable,
     {
-        let cfg = self.apply_dictionary(config.clone());
+        let mut cfg = self.apply_dictionary(config.clone());
+        let json_path = cfg.report.json_path.take();
+        if let Some(base) = &self.base_config
+            && let Err(msg) = generator.env().spec().validate_against_base(base)
+        {
+            let mut report = Run::new(&cfg, generator, |_| DriverOutcome(Outcome::Pass)).finish();
+            report.status = Status::Aborted;
+            report.abort = Some(Abort {
+                message: msg.clone(),
+                location: None,
+                iteration: 0,
+            });
+            report.health.push(HealthWarning {
+                kind: "patina_config_conflict".into(),
+                message: msg,
+            });
+            if let Some(path) = json_path {
+                append_report_json(&path, &mut report);
+            }
+            return report;
+        }
+
         let weights = self.weights;
         let pending_cmplog: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+        let harness_error: RefCell<Option<String>> = RefCell::new(None);
         let pool = &mut self.pool;
         let started = Instant::now();
 
-        let mut run = Run::new(&cfg, generator, |(workload, env)| {
+        let mut run = Run::new(&cfg, generator, |(workload, env)| -> DriverOutcome {
+            if let Some(msg) = harness_error.borrow().as_ref() {
+                return DriverOutcome(Outcome::Discard(msg.clone()));
+            }
             let req = to_request(&workload, &env);
-            let resp = pool.run(req).expect("patina batch IPC execution failed");
+            let resp = match pool.run(req) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let msg = format!("patina batch IPC execution failed: {e}");
+                    let mut slot = harness_error.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(msg.clone());
+                    }
+                    return DriverOutcome(Outcome::Discard(msg));
+                }
+            };
+            if resp.outcome == "error" || resp.outcome == "internal" {
+                let detail = resp.error.as_deref().unwrap_or("unknown error");
+                let msg = format!("patina batch {} error: {detail}", resp.outcome);
+                let mut slot = harness_error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(msg.clone());
+                }
+                return DriverOutcome(Outcome::Discard(msg));
+            }
             record_response_feedback(&resp, &weights);
             if !resp.cmplog_tokens.is_empty() {
                 pending_cmplog
                     .borrow_mut()
                     .extend(resp.cmplog_tokens.iter().cloned());
             }
-            judge(&resp)
+            DriverOutcome(judge(&resp).into_outcome())
         });
 
         let mut kept_any = false;
@@ -239,6 +306,9 @@ impl PatinaDriver {
                 continue;
             };
             let tested = run.test(&input);
+            if harness_error.borrow().is_some() {
+                break;
+            }
             {
                 let mut toks = pending_cmplog.borrow_mut();
                 if !toks.is_empty() {
@@ -253,6 +323,7 @@ impl PatinaDriver {
         // Guided search over kept seeds (`cfg.target.tests`).
         let target_tests = cfg.target.tests;
         if kept_any
+            && harness_error.borrow().is_none()
             && target_tests > 0
             && !run.report().stopped_by_budget
             && run.report().status == Status::Passed
@@ -277,6 +348,9 @@ impl PatinaDriver {
                     continue;
                 };
                 let tested = run.test(&input);
+                if harness_error.borrow().is_some() {
+                    break;
+                }
                 {
                     let mut toks = pending_cmplog.borrow_mut();
                     if !toks.is_empty() {
@@ -300,12 +374,44 @@ impl PatinaDriver {
             }
         }
 
-        run.finish()
+        let mut report = run.finish();
+        if let Some(msg) = harness_error.into_inner() {
+            report.status = Status::Aborted;
+            report.abort = Some(Abort {
+                message: msg.clone(),
+                location: None,
+                iteration: report.iterations,
+            });
+            report.health.push(HealthWarning {
+                kind: "patina_harness_error".into(),
+                message: msg,
+            });
+        }
+        if let Some(path) = json_path {
+            append_report_json(&path, &mut report);
+        }
+        report
     }
 
     /// Gracefully shut down the underlying `patina batch` pool.
     pub fn shutdown(self) -> io::Result<()> {
         self.pool.shutdown()
+    }
+}
+
+fn append_report_json(path: &std::path::Path, report: &mut Report) {
+    use std::io::Write;
+    let line = serde_json::to_string(report).expect("Report is always serialisable");
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(e) = written {
+        report.health.push(HealthWarning {
+            kind: "report_json".into(),
+            message: format!("could not append to {}: {e}", path.display()),
+        });
     }
 }
 
@@ -803,5 +909,90 @@ mod tests {
             "shared virgin map must emit each unique edge exactly once across -j 4 workers"
         );
         drv_sv.shutdown().expect("shutdown shared-virgin pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_aborts_on_batch_config_error_without_shrinking() {
+        use patina_batch_proto::{
+            DictResponse, FrameTransport, RequestEnvelope, ResponseEnvelope, StreamTransport,
+            WireFormat,
+        };
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sock = std::env::temp_dir().join(format!(
+            "ephyra-patina-cfgerr-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let run_calls = Arc::new(AtomicUsize::new(0));
+        let run_calls_srv = Arc::clone(&run_calls);
+
+        let srv_handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let writer = stream.try_clone().unwrap();
+            let mut srv = StreamTransport::new(stream, writer, WireFormat::Binary);
+            while let Some(env) = srv.recv_request().unwrap() {
+                match env {
+                    RequestEnvelope::Dict => {
+                        srv.send_response(&ResponseEnvelope::Dict(DictResponse { tokens: vec![] }))
+                            .unwrap();
+                    }
+                    RequestEnvelope::Run(req) => {
+                        run_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = BatchResponse {
+                            id: req.id.unwrap_or(0),
+                            seed: req.seed.unwrap_or(0),
+                            outcome: "error".into(),
+                            error: Some("--fault net-delay-ms=0: expected A..B".into()),
+                            ..Default::default()
+                        };
+                        srv.send_response(&ResponseEnvelope::Run(resp)).unwrap();
+                    }
+                }
+            }
+        });
+
+        let pool = BatchPool::connect_unix(&sock, WireFormat::Binary).unwrap();
+        let mut driver = PatinaDriver::from_pool(pool);
+        let joint = JointGen::new(
+            gens::int(0u8..=10),
+            PatinaEnvSpec::default().with_fault_class("disk").into_gen(),
+        );
+        let cfg = Config::default().seed(1).tests(10).no_regressions();
+        let report = driver.check_joint(
+            &cfg,
+            joint,
+            |_w, env| env.to_batch_request(vec![]),
+            |resp| resp.outcome == "ok",
+        );
+
+        assert_eq!(report.status, Status::Aborted);
+        assert!(
+            report.failure.is_none(),
+            "config errors must not be reported as guest bug counterexamples"
+        );
+        let abort = report.abort.as_ref().expect("abort details present");
+        assert!(
+            abort.message.contains("expected A..B"),
+            "abort message should carry patina batch error: {}",
+            abort.message
+        );
+        assert_eq!(
+            run_calls.load(Ordering::SeqCst),
+            1,
+            "driver must abort immediately on config error without shrinking"
+        );
+
+        driver.shutdown().unwrap();
+        srv_handle.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
     }
 }

@@ -18,5 +18,5 @@ pub use driver::{
     EphyraPatinaDriver, FeedbackStats, FeedbackWeights, PatinaDriver, domain_key,
     record_response_feedback,
 };
-pub use env::{JointGen, MutationMix, PatinaEnv, PatinaEnvGen, PatinaEnvSpec};
+pub use env::{BaseFaultConfig, JointGen, MutationMix, PatinaEnv, PatinaEnvGen, PatinaEnvSpec};
 pub use patina_batch_proto::{BatchPool, BatchPoolConfig, BatchRequest, BatchResponse, WireFormat};
