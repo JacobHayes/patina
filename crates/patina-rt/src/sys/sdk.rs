@@ -98,13 +98,13 @@ fn vm(nr: u64, local: *mut u8, remote: u64, len: usize) -> Result<(), i64> {
     }
 }
 
-/// Zero-perturbation fast path for passive SDK operations (`OP_QUIET_BEGIN`, `OP_QUIET_END`,
-/// `OP_HELLO`, `OP_DECLARE`, `OP_MARK`, and passing or `Record`-mode `OP_ASSERT`). Returns
-/// `Some(ret)` when served passively without perturbing `CELL`, `seq`, `vclock_ns`, `log_hash`,
-/// or scheduling; returns `None` when the call must take the normal syscall path (active fault
-/// points, `OP_CONTROL`, `OP_COMPUTE_*`, or failing assertions in `SDK_ALWAYS_STOP` mode).
+/// Zero-perturbation fast path for SDK quiet-region delimiters (`OP_QUIET_BEGIN`, `OP_QUIET_END`).
+/// Returns `Some(ret)` without perturbing `CELL`, `seq`, `vclock_ns`, `log_hash`, or scheduling;
+/// returns `None` for all boundary-logged SDK calls (`OP_HELLO`, `OP_DECLARE`, `OP_ASSERT`,
+/// `OP_MARK`, fault points, `OP_CONTROL`, `OP_COMPUTE_*`) so they keep real sequence numbers,
+/// `boundary.log` records (including `EFAULT` marks), and `patina debug --at sdk:...` stops.
 pub fn try_passive(frame: &crate::arch::Frame) -> Option<i64> {
-    let [op, ptr, len, ..] = frame.args();
+    let [op, ..] = frame.args();
     match op {
         OP_QUIET_BEGIN => {
             crate::compute::quiet_begin();
@@ -114,77 +114,7 @@ pub fn try_passive(frame: &crate::arch::Frame) -> Option<i64> {
             crate::compute::quiet_end();
             Some(0)
         }
-        OP_HELLO => {
-            let b = if cfg().buggify != BUGGIFY_OFF {
-                HELLO_BUGGIFY
-            } else {
-                0
-            };
-            Some((VERSION | b) as i64)
-        }
-        OP_ASSERT | OP_MARK | OP_DECLARE => {
-            let mut buf = [0u8; MAX_LEN];
-            let h = match payload(ptr, len, &mut buf) {
-                Ok(h) => h,
-                Err(e) => return Some(e),
-            };
-            if op == OP_ASSERT && fails(&h) && cfg().always_mode != SDK_ALWAYS_RECORD {
-                // Failing invariant in Stop mode: fall through to normal path so `charge` +
-                // `violation` writes the final trap record and halts via `Op::SdkViolation`.
-                return None;
-            }
-            let n = len as usize;
-            let (label, text) = buf[HDR_LEN..n].split_at(h.label_len);
-            let r = serve_passive(op, &h, label, text);
-            if r == 0 && (op == OP_MARK || (op == OP_ASSERT && fails(&h))) {
-                let hash = proto::rec::hash_bytes(op, &buf[..n]);
-                let log_text = if op == OP_MARK { text } else { &[] };
-                crate::log::passive_sdk(op, ptr, len, r, hash, label, log_text);
-            }
-            Some(r)
-        }
         _ => None,
-    }
-}
-
-fn serve_passive(op: u64, h: &Hdr, label: &[u8], text: &[u8]) -> i64 {
-    let want = match op {
-        OP_ASSERT => matches!(
-            h.kind,
-            KIND_ALWAYS | KIND_SOMETIMES | KIND_REACHABLE | KIND_UNREACHABLE
-        ),
-        _ => true,
-    };
-    if !want {
-        return -e::EINVAL;
-    }
-    if op == OP_MARK {
-        return 0;
-    }
-    let t = tab();
-    let machine = crate::state::machine() as u8;
-    let Some(s) = t.site_on(h.kind, label, machine) else {
-        if op == OP_ASSERT && fails(h) {
-            record_violation(t, label, text);
-        }
-        return 0;
-    };
-    match op {
-        OP_DECLARE => {
-            SdkTab::locate(s, text);
-            0
-        }
-        OP_ASSERT => {
-            s.evaluated += 1;
-            let failed = fails(h);
-            s.held += (h.kind == KIND_REACHABLE || (h.cond != 0 && !failed)) as u64;
-            if failed {
-                s.failed += 1;
-                record_violation(t, label, text);
-            }
-            0
-        }
-        _ => -e::EINVAL,
     }
 }
 

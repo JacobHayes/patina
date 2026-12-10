@@ -71,9 +71,8 @@ if patina_dst::buggify!("batch-commit") && !ledger.is_empty() { /* the rare path
   ends the seed's faults and returns once every machine has recovered (`patina guide faults`); a
   signal that interrupts its wait is handled and the wait goes on.
 
-Passive SDK calls (`always` in record mode or when passing, `sometimes`, `reachable`, `mark`)
-do not perturb the deterministic schedule or virtual clock. In Rust and C, `patina_dst::quiet`
-(and `PATINA_QUIET_BEGIN()` / `PATINA_QUIET_END()`) also shield observation-only code from
+In Rust and C, `patina_dst::quiet` (and `PATINA_QUIET_BEGIN()` / `PATINA_QUIET_END()`)
+shields observation-only formatting or assertion helpers from consuming compute events or
 affecting compute-point scheduling.
 
 A label is the finding's name, so make it say what broke (`acked-records-kept`). A library's

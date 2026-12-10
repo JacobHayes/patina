@@ -590,64 +590,7 @@ fn head(b: &Out, args: &[u64; 6], want: usize, out: &mut [u8]) -> usize {
 /// Room an observation leaves in the log's mapping beyond the log limit and itself.
 const OBS_SLACK: u64 = 1 << 20;
 
-/// Append a passive SDK telemetry event (`OP_MARK`) and its clear `STR_LABEL`/`STR_TEXT` records
-/// outside the hash chain and `log_limit`, stamped with the current `seq` and `vclock_ns`.
-/// `Ctl::log_hash`, `seq`, `vclock_ns`, and `log_used()` stay unperturbed.
-pub fn passive_sdk(op: u64, ptr: u64, len: u64, ret: i64, in_hash: u64, label: &[u8], text: &[u8]) {
-    #[cfg(patina_nolog)]
-    {
-        let _ = (op, ptr, len, ret, in_hash, label, text);
-        return;
-    }
-    #[allow(unreachable_code)]
-    let c = ctl();
-    let label_recs = label.len().div_ceil(proto::rec::STR_BYTES).max(1) as u64;
-    let text_recs = if text.is_empty() {
-        0
-    } else {
-        text.len().div_ceil(proto::rec::STR_BYTES).max(1) as u64
-    };
-    let room = (1 + label_recs + text_recs) * REC_SIZE as u64 + OBS_SLACK;
-    if c.log_len.load(Relaxed) + room + c.config.log_limit > proto::layout::LOG_MAX {
-        return;
-    }
-    let ts = crate::state::thread();
-    let seq = c.seq.load(Relaxed);
-    let vclock_ns = c.vclock_ns.load(Relaxed);
-    let slot = ts.slot as u16;
-    let pid = ts.pid as i64;
-    let rec = Rec {
-        seq,
-        vclock_ns,
-        slot,
-        kind: proto::RecKind::Trap as u8,
-        class: proto::table::SDK_ROW.class.code(),
-        nr: proto::sdk::SYSCALL as u32,
-        args: [op, ptr, len, 0, 0, 0],
-        ret,
-        out_hash: 0,
-        in_hash,
-    };
-    append_unchained(&rec);
-    for r in Rec::strs(
-        seq,
-        vclock_ns,
-        slot,
-        pid,
-        proto::rec::STR_LABEL,
-        label,
-        false,
-    ) {
-        append_unchained(&r);
-    }
-    if !text.is_empty() {
-        for r in Rec::strs(seq, vclock_ns, slot, pid, proto::rec::STR_TEXT, text, false) {
-            append_unchained(&r);
-        }
-    }
-}
-
-/// Append a record outside the hash chain and the log limit (an observation or passive SDK event).
+/// Append a record outside the hash chain and the log limit (an observation).
 fn append_unchained(rec: &Rec) {
     let c = ctl();
     let off = c.log_len.load(Relaxed);
