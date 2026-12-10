@@ -20,7 +20,8 @@ use crate::launcher::boots::{CoverageMode, SharedVirginMap, VirginMap, VirginSta
 use crate::{error, internal, Fail};
 use batch_proto::{
     BatchRequest, BatchResponse, CoveragePayload, DictResponse, FeedbackPayload, FrameTransport,
-    RequestEnvelope, ResponseEnvelope, SdkPayload, SdkSitePayload, StreamTransport, WireFormat,
+    RequestEnvelope, ResponseEnvelope, RuleViolationPayload, RulesPayload, SdkPayload,
+    SdkSitePayload, StreamTransport, WireFormat,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -197,6 +198,8 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     if let Some(p) = bp.as_mut() {
         p.push_startup("planner_warm", "launcher", t0);
     }
+    let compiled_rules =
+        Arc::new(crate::rules::compile(base_opts.cfg.rules.as_deref()).map_err(error)?);
 
     let cpus = crate::launch::allowed_cpus();
     let default_jobs = cpus.len().clamp(1, 8);
@@ -259,6 +262,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         let q = Arc::clone(&queue);
         let base = Arc::clone(&base_opts);
         let planner = Arc::clone(&planner);
+        let rules = Arc::clone(&compiled_rules);
         let out_lock = Arc::clone(&sink);
         let tmp_root = Arc::clone(&tmp_root);
         let bp = bp.clone();
@@ -291,6 +295,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
                         cpu,
                         &base,
                         planner.as_ref().as_ref(),
+                        &rules,
                         &worker_tmp,
                         bp.as_deref(),
                         &mut bw,
@@ -444,6 +449,24 @@ fn build_proto_response(
         total_hits: cov.total_hits,
         edge_hashes: cov.edge_hashes,
     });
+    let rules = end.rules.map(|rep| RulesPayload {
+        events_observed: rep.events_observed,
+        end_ns: rep.end_ns,
+        violated: rep
+            .violated
+            .into_iter()
+            .map(|v| RuleViolationPayload {
+                id: v.id,
+                origin: v.origin,
+                at_ns: v.at_ns,
+                detail: v.detail,
+            })
+            .collect(),
+        unreached: rep.unreached,
+        novelty_transitions: rep.novelty_transitions as u64,
+        novelty_hashes: rep.novelty_hashes,
+        distances: rep.distances,
+    });
     let sdk = if !end.sdk.sites.is_empty()
         || end.sdk.dropped > 0
         || end.sdk.violations > 0
@@ -485,6 +508,7 @@ fn build_proto_response(
         error: None,
         dir,
         coverage,
+        rules,
         sdk,
         feedback: (!feedback.is_empty()).then_some(feedback),
         cmplog_tokens,
@@ -501,6 +525,7 @@ fn run_item(
     cpu: usize,
     base: &Opts,
     planner: Option<&crate::launcher::plans::Planner>,
+    rules: &crate::rules::CompiledRules,
     tmp_root: &std::path::Path,
     bp: Option<&crate::profile::BatchProfile>,
     bw: &mut crate::launch::BatchWorker,
@@ -588,7 +613,33 @@ fn run_item(
     let mut end = run_out.end;
     let cmplog_tokens = run_out.cmplog_tokens;
 
+    if crate::rules::should_evaluate(rules, &end.sdk) {
+        let eval_res = if ephemeral {
+            crate::rules::evaluate_compiled_mem(rules, &[bw.boundary_log()])
+        } else {
+            crate::rules::evaluate_compiled(rules, run_dir.as_deref().unwrap())
+        };
+        match eval_res {
+            Ok(rep) => end.rules = rep,
+            Err(e) => {
+                if !keep {
+                    if let Some(dir) = &run_dir {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                }
+                return error_out(format, id, seed, "error", e);
+            }
+        }
+    }
+
+    let (rule_distance_hashes, rule_distance_values) = end
+        .rules
+        .as_ref()
+        .map(crate::rules::RulesReport::distance_feedback)
+        .unwrap_or_default();
     let feedback = FeedbackPayload {
+        rule_distance_hashes,
+        rule_distance_values,
         fault_keys: run_out.fault_keys,
         interleaving_keys: run_out.interleaving_keys,
     };
@@ -662,13 +713,17 @@ fn run_item(
     }
 
     // NDJSON response: preserve full backward compatibility while surfacing structured `feedback`.
-    let (sdk_val, cov_val) = if keep {
-        (r.get("sdk").cloned(), r.get("coverage").cloned())
+    let (sdk_val, cov_val, rules_val) = if keep {
+        (
+            r.get("sdk").cloned(),
+            r.get("coverage").cloned(),
+            r.get("rules").cloned(),
+        )
     } else {
         let obj = r.as_object_mut();
         match obj {
-            Some(m) => (m.remove("sdk"), m.remove("coverage")),
-            None => (None, None),
+            Some(m) => (m.remove("sdk"), m.remove("coverage"), m.remove("rules")),
+            None => (None, None, None),
         }
     };
 
@@ -686,6 +741,9 @@ fn run_item(
     }
     if let Some(cov_json) = cov_val {
         resp["coverage"] = cov_json;
+    }
+    if let Some(rules_json) = rules_val {
+        resp["rules"] = rules_json;
     }
     if !feedback.is_empty() {
         resp["feedback"] = serde_json::to_value(&feedback).unwrap();

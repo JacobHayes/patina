@@ -14,7 +14,7 @@
 
 use crate::{
     BatchRequest, BatchResponse, CoveragePayload, DictResponse, FeedbackPayload, RequestEnvelope,
-    ResponseEnvelope, SdkPayload, SdkSitePayload,
+    ResponseEnvelope, RuleViolationPayload, RulesPayload, SdkPayload, SdkSitePayload,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -379,7 +379,7 @@ const RESP_HAS_EXIT: u8 = 1 << 0;
 const RESP_HAS_ERROR: u8 = 1 << 1;
 const RESP_HAS_DIR: u8 = 1 << 2;
 const RESP_HAS_COV: u8 = 1 << 3;
-// Bit 4 reserved.
+const RESP_HAS_RULES: u8 = 1 << 4;
 const RESP_HAS_SDK: u8 = 1 << 5;
 const RESP_HAS_FEEDBACK: u8 = 1 << 6;
 const RESP_HAS_CMPLOG: u8 = 1 << 7;
@@ -402,6 +402,9 @@ pub fn encode_response(env: &ResponseEnvelope, out: &mut Vec<u8>) {
             }
             if resp.coverage.is_some() {
                 flags |= RESP_HAS_COV;
+            }
+            if resp.rules.is_some() {
+                flags |= RESP_HAS_RULES;
             }
             if resp.sdk.is_some() {
                 flags |= RESP_HAS_SDK;
@@ -433,6 +436,25 @@ pub fn encode_response(env: &ResponseEnvelope, out: &mut Vec<u8>) {
                 e.u64(cov.total_hits);
                 e.u64s(&cov.edge_hashes);
             }
+            if let Some(rules) = &resp.rules {
+                e.u64(rules.events_observed);
+                e.u64(rules.end_ns);
+                e.u32(rules.violated.len() as u32);
+                for v in &rules.violated {
+                    e.str(&v.id);
+                    e.str(&v.origin);
+                    e.u64(v.at_ns);
+                    e.str(&v.detail);
+                }
+                e.strs(&rules.unreached);
+                e.u64(rules.novelty_transitions);
+                e.u64s(&rules.novelty_hashes);
+                e.u32(rules.distances.len() as u32);
+                for (k, &d) in &rules.distances {
+                    e.str(k);
+                    e.u64(d);
+                }
+            }
             if let Some(sdk) = &resp.sdk {
                 e.u64(sdk.dropped);
                 e.u32(sdk.sites.len() as u32);
@@ -445,6 +467,12 @@ pub fn encode_response(env: &ResponseEnvelope, out: &mut Vec<u8>) {
             }
             if flags & RESP_HAS_FEEDBACK != 0 {
                 let fb = resp.feedback.as_ref().unwrap();
+                e.u64s(&fb.rule_distance_hashes);
+                e.u32(fb.rule_distance_values.len() as u32);
+                for &(k, v) in &fb.rule_distance_values {
+                    e.u64(k);
+                    e.u64(v);
+                }
                 e.u64s(&fb.fault_keys);
                 e.u64s(&fb.interleaving_keys);
             }
@@ -521,6 +549,41 @@ pub fn decode_response(kind: FrameKind, payload: &[u8]) -> io::Result<ResponseEn
             } else {
                 None
             };
+            let rules = if flags & RESP_HAS_RULES != 0 {
+                let events_observed = d.u64()?;
+                let end_ns = d.u64()?;
+                let v_n = d.u32()? as usize;
+                let mut violated = Vec::with_capacity(v_n.min(256));
+                for _ in 0..v_n {
+                    violated.push(RuleViolationPayload {
+                        id: d.str()?,
+                        origin: d.str()?,
+                        at_ns: d.u64()?,
+                        detail: d.str()?,
+                    });
+                }
+                let unreached = d.strs()?;
+                let novelty_transitions = d.u64()?;
+                let novelty_hashes = d.u64s()?;
+                let d_n = d.u32()? as usize;
+                let mut distances = BTreeMap::new();
+                for _ in 0..d_n {
+                    let k = d.str()?;
+                    let v = d.u64()?;
+                    distances.insert(k, v);
+                }
+                Some(RulesPayload {
+                    events_observed,
+                    end_ns,
+                    violated,
+                    unreached,
+                    novelty_transitions,
+                    novelty_hashes,
+                    distances,
+                })
+            } else {
+                None
+            };
             let sdk = if flags & RESP_HAS_SDK != 0 {
                 let dropped = d.u64()?;
                 let s_n = d.u32()? as usize;
@@ -539,9 +602,19 @@ pub fn decode_response(kind: FrameKind, payload: &[u8]) -> io::Result<ResponseEn
                 None
             };
             let feedback = if flags & RESP_HAS_FEEDBACK != 0 {
+                let rule_distance_hashes = d.u64s()?;
+                let dv_n = d.u32()? as usize;
+                let mut rule_distance_values = Vec::with_capacity(dv_n.min(512));
+                for _ in 0..dv_n {
+                    let k = d.u64()?;
+                    let v = d.u64()?;
+                    rule_distance_values.push((k, v));
+                }
                 let fault_keys = d.u64s()?;
                 let interleaving_keys = d.u64s()?;
                 Some(FeedbackPayload {
+                    rule_distance_hashes,
+                    rule_distance_values,
                     fault_keys,
                     interleaving_keys,
                 })
@@ -569,6 +642,7 @@ pub fn decode_response(kind: FrameKind, payload: &[u8]) -> io::Result<ResponseEn
                 error,
                 dir,
                 coverage,
+                rules,
                 sdk,
                 feedback,
                 cmplog_tokens,

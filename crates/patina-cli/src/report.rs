@@ -1082,6 +1082,42 @@ pub fn build(
         })
         .collect();
     let never_evaluated = unmet("always", &|e, _| e == 0);
+    // Temporal/safety rules fold across runs: track reached/violated/unreached per rule ID.
+    let mut rule_stats: BTreeMap<String, (String, String, u64, u64, u64, u64)> = BTreeMap::new();
+    let mut rules_runs: u64 = 0;
+    for r in runs {
+        let Some(outcomes) = r.result["rules"]["outcomes"].as_array() else {
+            continue;
+        };
+        rules_runs += 1;
+        for o in outcomes {
+            let id = o["id"].as_str().unwrap_or("").to_string();
+            let origin = o["origin"].as_str().unwrap_or("").to_string();
+            let mode = o["mode"].as_str().unwrap_or("").to_string();
+            let verdict = o["verdict"].as_str().unwrap_or("");
+            declared.insert(id.clone());
+            let e = rule_stats
+                .entry(id)
+                .or_insert_with(|| (origin, mode, 0, 0, 0, 0));
+            e.2 += 1;
+            match verdict {
+                "violated" => e.3 += 1,
+                "reached" => e.4 += 1,
+                "unreached" => e.5 += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut rules_never_reached: Vec<String> = vec![];
+    for (id, (_, mode, _, _, reached, unreached)) in &rule_stats {
+        if mode == "eventually" && *reached == 0 && *unreached > 0 {
+            if allowed(&allow, id) {
+                allowed_unmet.insert(id.clone());
+            } else {
+                rules_never_reached.push(id.clone());
+            }
+        }
+    }
     // An --allow-unmet pattern that names nothing the runs have: no label, no fault class
     // configured, not `check` (a shell's expansion of an unquoted `*` is the usual cause).
     let unmatched_allow: Vec<&String> = allow
@@ -1280,6 +1316,7 @@ pub fn build(
         || !never_held.is_empty()
         || !never_hit.is_empty()
         || !never_fired.is_empty()
+        || !rules_never_reached.is_empty()
         || !idle.is_empty()
         || judged_none
         || !missing_required.is_empty();
@@ -1408,6 +1445,23 @@ pub fn build(
     });
     if let Some(b) = branch {
         v["crash_points"] = b;
+    }
+    if rules_runs > 0 {
+        v["rules"] = json!({
+            "runs": rules_runs,
+            "eventually_never_reached": rules_never_reached,
+            "outcomes": rule_stats.iter().map(|(id, (origin, mode, runs_n, violated, reached, unreached))| {
+                json!({
+                    "id": id,
+                    "origin": origin,
+                    "mode": mode,
+                    "runs": runs_n,
+                    "violated": violated,
+                    "reached": reached,
+                    "unreached": unreached,
+                })
+            }).collect::<Vec<_>>(),
+        });
     }
     if let Some(first) = defects.first() {
         v["self_check_failed"] = json!({
@@ -1861,6 +1915,35 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
         if c["unproven"] == true {
             s.push_str("check: every judged run passed and no --known !ID entry shows that this check can fail\n");
         }
+    }
+    if let Some(rules) = v.get("rules") {
+        let total = rules["outcomes"].as_array().map_or(0, |a| a.len());
+        let unreached: Vec<&str> = rules["eventually_never_reached"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+            .collect();
+        let violated: Vec<String> = rules["outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| {
+                let n = o["violated"].as_u64().unwrap_or(0);
+                (n > 0).then(|| format!("{} ({n})", o["id"].as_str().unwrap_or("?")))
+            })
+            .collect();
+        let mut line = format!("rules: {total} evaluated across {} runs", rules["runs"]);
+        if !violated.is_empty() {
+            line.push_str(&format!("; violated: {}", violated.join(", ")));
+        }
+        if !unreached.is_empty() {
+            line.push_str(&format!(
+                "; eventually never reached: {}",
+                unreached.join(", ")
+            ));
+        }
+        s.push_str(&format!("{line}\n"));
     }
     if let Some(k) = v.get("known") {
         let matched = k["findings"].as_u64().unwrap_or(0);

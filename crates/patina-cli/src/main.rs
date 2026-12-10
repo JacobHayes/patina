@@ -31,6 +31,7 @@ mod replay;
 mod report;
 mod result;
 mod rewrite;
+mod rules;
 mod sandbox;
 mod signature;
 mod sup;

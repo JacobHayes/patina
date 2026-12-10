@@ -560,6 +560,7 @@ fn run_chain_inner(
                         images,
                     },
                     check: None,
+                    rules: None,
                     ok_exit: o.cfg.ok_exit.clone(),
                     rewrite: planner.as_ref().map(|p| crate::result::RewriteReport {
                         images: p.images(),

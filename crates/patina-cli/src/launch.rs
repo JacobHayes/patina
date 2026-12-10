@@ -690,6 +690,8 @@ pub fn run_one_profiled(
         crate::result::write_json(&out.join("result.json"), &r)?;
         Ok(r)
     };
+    // Evaluate temporal/safety rules (`--rules` or inline guest registrations) over recorded logs.
+    end.rules = crate::rules::evaluate(o.cfg.rules.as_deref(), out)?;
     // With a checker, an ok run is written pending until it answers.
     let ok = crate::result::classified(&end).outcome == crate::outcome::Outcome::Ok;
     if o.cfg.check.is_some() {

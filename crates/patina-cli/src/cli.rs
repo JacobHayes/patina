@@ -529,6 +529,13 @@ pub const FLAGS: &[Flag] = &[
         RUNLIKE,
     ),
     flag("--stdin", "FILE", "empty", "guest standard input", RUNLIKE),
+    flag(
+        "--rules",
+        "FILE",
+        "none",
+        "temporal/safety rules manifest (YAML or JSON)",
+        RUNLIKE,
+    ),
     many(
         "--faults",
         "CLASS[,...][@MACHINE]",

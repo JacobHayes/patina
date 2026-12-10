@@ -487,6 +487,8 @@ fn sdk_op(op: u64) -> &'static str {
         OP_COMPUTE_HELLO => "compute-hello",
         OP_COMPUTE_POINT => "compute-point",
         OP_CONTROL => "control",
+        OP_EVENT => "event",
+        OP_REGISTER => "register",
         _ => "unknown",
     }
 }
@@ -864,7 +866,9 @@ impl<W: Write> Export<'_, W> {
                 }
                 // The payload's label and text: their length and the payload's hash (the
                 // same label and text, the same hash); the label (and a mark's text) in clear.
-                if (proto::sdk::OP_ASSERT..=proto::sdk::OP_DECLARE).contains(&a[0]) {
+                if (proto::sdk::OP_ASSERT..=proto::sdk::OP_DECLARE).contains(&a[0])
+                    || matches!(a[0], proto::sdk::OP_EVENT | proto::sdk::OP_REGISTER)
+                {
                     l.num("len", a[2].saturating_sub(proto::sdk::HDR_LEN as u64));
                     l.hex("hash", r.in_hash);
                 }

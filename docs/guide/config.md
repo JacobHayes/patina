@@ -25,6 +25,7 @@ fsync-error-permille = 0
 | `mounts` | `["SRC:DST[:copy]", ...]` | none | as `--mount` |
 | `stdin` | `"FILE"` | empty | as `--stdin` |
 | `check` | `"CMD ARGS"` | none | as `--check` |
+| `rules` | `"FILE"` | none | as `--rules`: temporal/safety rules manifest (YAML or JSON) |
 | `sdk-always` | `"stop" or "record"` | record | as `--sdk-always`: record and continue, or stop on SDK always() failure |
 | `coverage-filter` | `"SPEC"` | sut-only | as `--coverage-filter`: glob patterns selecting images for coverage (default excludes system libs; `*` = all) |
 | `ok-exit` | `[N, "N:CLASS,..."] or "any"` | none | as `--ok-exit` |

@@ -420,6 +420,22 @@ mod tests {
                 total_hits: 14_200,
                 edge_hashes: (0..256).map(|i| crate::mix64(i + id)).collect(),
             }),
+            rules: Some(crate::RulesPayload {
+                events_observed: 12,
+                end_ns: 50_000_000,
+                violated: vec![crate::RuleViolationPayload {
+                    id: "commit-requires-fsync".into(),
+                    origin: "manifest".into(),
+                    at_ns: 42_000_000,
+                    detail: "wal.commit (t=2)".into(),
+                }],
+                unreached: vec!["rare.branch".into()],
+                novelty_transitions: 4,
+                novelty_hashes: vec![11, 22, 33],
+                distances: [("tx-deadline:within".into(), 12_000_000)]
+                    .into_iter()
+                    .collect(),
+            }),
             sdk: Some(SdkPayload {
                 sites: vec![SdkSitePayload {
                     kind: "buggify".into(),
@@ -431,6 +447,14 @@ mod tests {
                 dropped: 0,
             }),
             feedback: Some(FeedbackPayload {
+                rule_distance_hashes: vec![crate::rule_distance_bucket_hash(
+                    "tx-deadline:within",
+                    12_000_000,
+                )],
+                rule_distance_values: vec![(
+                    crate::rule_distance_site_hash("tx-deadline:within"),
+                    12_000_000,
+                )],
                 fault_keys: vec![201, 202],
                 interleaving_keys: vec![301, 302, 303],
             }),

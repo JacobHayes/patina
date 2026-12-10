@@ -60,6 +60,37 @@ pub struct CoveragePayload {
     pub edge_hashes: Vec<u64>,
 }
 
+/// One violated temporal/safety rule summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleViolationPayload {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+    #[serde(default)]
+    pub at_ns: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Compact rule evaluation summary for batch IPC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesPayload {
+    #[serde(default)]
+    pub events_observed: u64,
+    #[serde(default)]
+    pub end_ns: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violated: Vec<RuleViolationPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreached: Vec<String>,
+    #[serde(default)]
+    pub novelty_transitions: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub novelty_hashes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub distances: BTreeMap<String, u64>,
+}
+
 /// Compact SDK site summary for batch IPC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdkSitePayload {
@@ -103,6 +134,12 @@ pub struct SdkPayload {
 /// Rich feedback keys emitted by `patina batch` for guided search.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackPayload {
+    /// Log2-bucketed rule distance novelty keys: `hash(rule_site, log2_bucket(d))`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_distance_hashes: Vec<u64>,
+    /// Continuous rule distances `(site_hash, distance)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_distance_values: Vec<(u64, u64)>,
     /// Injected-fault novelty keys: `hash(kind, class, caller_rip)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_keys: Vec<u64>,
@@ -113,7 +150,10 @@ pub struct FeedbackPayload {
 
 impl FeedbackPayload {
     pub fn is_empty(&self) -> bool {
-        self.fault_keys.is_empty() && self.interleaving_keys.is_empty()
+        self.rule_distance_hashes.is_empty()
+            && self.rule_distance_values.is_empty()
+            && self.fault_keys.is_empty()
+            && self.interleaving_keys.is_empty()
     }
 }
 
@@ -138,6 +178,8 @@ pub struct BatchResponse {
     pub dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<CoveragePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdk: Option<SdkPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +220,30 @@ pub fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// Compute `log2` bucket with `d == 0 -> 0`, `d == 1 -> 1`, `2..=3 -> 2`, etc.
+#[inline]
+pub fn log2_distance_bucket(d: u64) -> u8 {
+    if d == 0 {
+        0
+    } else {
+        (64 - d.leading_zeros()) as u8
+    }
+}
+
+/// Stable key hash for a rule distance site (`rule_site`).
+#[inline]
+pub fn rule_distance_site_hash(rule_site: &str) -> u64 {
+    mix64(fnv1a_bytes(0xcbf2_9ce4_8422_2325, rule_site.as_bytes()) ^ 0x5255_4c45_4449_5354)
+}
+
+/// Log2-bucketed rule distance novelty key `(rule_site, bucket)`.
+#[inline]
+pub fn rule_distance_bucket_hash(rule_site: &str, d: u64) -> u64 {
+    let base = rule_distance_site_hash(rule_site);
+    let bucket = log2_distance_bucket(d) as u64;
+    mix64(base ^ bucket.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// Injected-fault novelty key `(kind, class, caller_rip)`.

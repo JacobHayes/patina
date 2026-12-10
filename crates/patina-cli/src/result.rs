@@ -52,6 +52,8 @@ pub struct RunEnd {
     pub compute: ComputeCounts,
     /// With `--check`, what the checker said (`not-run` when the run did not end ok).
     pub check: Option<crate::check::Verdict>,
+    /// Host-side temporal/safety rule evaluation summary (`--rules` or inline guest rules).
+    pub rules: Option<crate::rules::RulesReport>,
     /// Exit statuses that end the run `ok` (`--ok-exit`).
     pub ok_exit: Vec<crate::config::OkExit>,
     /// With load-time points: what the plans did.
@@ -657,6 +659,9 @@ pub fn result_json(e: &RunEnd, c: &Classified) -> Value {
     if let Some(k) = &e.check {
         r["check"] = serde_json::to_value(k).unwrap();
     }
+    if let Some(rules) = &e.rules {
+        r["rules"] = rules.json();
+    }
     if let Some(v) = &e.ready {
         r["ready"] = v.clone();
     }
@@ -904,6 +909,7 @@ pub fn classified(e: &RunEnd) -> Classified {
         }
     }
     let own = with_sdk_violation(own, &e.sdk);
+    let own = with_rules(own, e.rules.as_ref());
     with_check(own, e.check.as_ref())
 }
 
@@ -932,6 +938,27 @@ pub fn with_sdk_violation(own: Classified, sdk: &SdkReport) -> Classified {
         "SDK always assertion failed".to_string()
     };
     Classified::new(Outcome::Violation, "always", msg)
+}
+
+/// Apply host-side temporal/safety rule evaluation to an otherwise `ok` run.
+pub fn with_rules(own: Classified, rules: Option<&crate::rules::RulesReport>) -> Classified {
+    match (rules, own.outcome) {
+        (Some(rep), Outcome::Ok) => {
+            if let Some(v) = rep.first_violation() {
+                let msg = if v.detail.is_empty() {
+                    format!("{} (at t={}ms)", v.id, v.at_ns / 1_000_000)
+                } else {
+                    format!("{}: {} (at t={}ms)", v.id, v.detail, v.at_ns / 1_000_000)
+                };
+                Classified::new(Outcome::Violation, "rule", msg)
+            } else if let Some(err) = rep.errors.first() {
+                Classified::new(Outcome::Error, "rule", err.clone())
+            } else {
+                own
+            }
+        }
+        _ => own,
+    }
 }
 
 /// A run's outcome given its own and its checker's verdict.
@@ -1100,6 +1127,22 @@ pub fn print_human(r: &Value, dir: &Path) {
     }
     if let Some(l) = tmpfs_line(r) {
         println!("{l}");
+    }
+    if let Some(cov) = r["coverage"].as_object() {
+        println!(
+            "coverage: {} edges hit ({} total hits)",
+            cov.get("edges_hit").and_then(|v| v.as_u64()).unwrap_or(0),
+            cov.get("total_hits").and_then(|v| v.as_u64()).unwrap_or(0),
+        );
+    }
+    if let Some(rules) = r["rules"].as_object() {
+        let total = rules["outcomes"].as_array().map_or(0, |a| a.len());
+        let viol = rules["violated"].as_array().map_or(0, |a| a.len());
+        let unreached = rules["unreached"].as_array().map_or(0, |a| a.len());
+        let events = rules["events_observed"].as_u64().unwrap_or(0);
+        println!(
+            "rules: {total} evaluated ({events} events): {viol} violated, {unreached} unreached"
+        );
     }
     let check = &r["check"];
     if check.is_object() && check["verdict"] != "not-run" {
@@ -1608,6 +1651,7 @@ mod tests {
             sched: SchedCounts::default(),
             compute: ComputeCounts::default(),
             check: None,
+            rules: None,
             ok_exit: vec![],
             rewrite: None,
             self_check: None,

@@ -143,6 +143,9 @@ pub struct Config {
     /// The checker run after a run that ended ok (`--check`, `[run] check`; `check.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<crate::check::Check>,
+    /// Temporal/safety rules manifest (`rules.yaml` / `hyp.yaml` / `rules.json`; `--rules`, `[run] rules`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<PathBuf>,
     /// Guest exit statuses that end the run `ok` (`--ok-exit`, `[run] ok-exit`): the program
     /// failed cleanly, as it documents. Never 0, never a signal. Sorted, unconditional first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -316,6 +319,7 @@ impl Default for Config {
             preempt: Preempt::default(),
             compute_walk: None,
             check: None,
+            rules: None,
             ok_exit: vec![],
             known: None,
             crash_pairs: None,
@@ -1026,6 +1030,7 @@ pub const TOML_KEYS: &[TomlKey] = &[
     tk("run", "mounts", "[\"SRC:DST[:copy]\", ...]", "none", "as `--mount`"),
     tk("run", "stdin", "\"FILE\"", "empty", "as `--stdin`"),
     tk("run", "check", "\"CMD ARGS\"", "none", "as `--check`"),
+    tk("run", "rules", "\"FILE\"", "none", "as `--rules`: temporal/safety rules manifest (YAML or JSON)"),
     tk("run", "sdk-always", "\"stop\" or \"record\"", "record", "as `--sdk-always`: record and continue, or stop on SDK always() failure"),
     tk("run", "coverage-filter", "\"SPEC\"", "sut-only", "as `--coverage-filter`: glob patterns selecting images for coverage (default excludes system libs; `*` = all)"),
     tk("run", "ok-exit", "[N, \"N:CLASS,...\"] or \"any\"", "none", "as `--ok-exit`"),
@@ -1115,6 +1120,7 @@ fn apply_file(c: &mut Config, path: &Path) -> Res<Option<String>> {
                 ("run", "disk-mb") => c.tmpfs_bytes = int(v, &at)?.saturating_mul(1 << 20),
                 ("run", "check-timeout") => c.check_timeout = Some(int(v, &at)?),
                 ("run", "check") => check = Some(string(v, &at)?),
+                ("run", "rules") => c.rules = Some(existing(&base, &at, &string(v, &at)?)?),
                 ("run", "sdk-always") => c.sdk_always = SdkAlways::parse(&string(v, &at)?, &at)?,
                 ("run", "coverage-filter") => c.coverage_filter = Some(string(v, &at)?),
                 ("run", "ok-exit") => main_ok_exit(c, v, &at)?,
@@ -1374,6 +1380,9 @@ pub fn resolve_any(a: &Args) -> Res<Config> {
     }
     if let Some(s) = a.last("--stdin") {
         c.stdin = Some(existing(&cwd, "--stdin", s)?);
+    }
+    if let Some(r) = a.last("--rules") {
+        c.rules = Some(existing(&cwd, "--rules", r)?);
     }
 
     if let Some(n) = a.num("--timeout")? {
