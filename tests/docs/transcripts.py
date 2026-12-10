@@ -302,7 +302,32 @@ def norm(lines, structure):
 def host_kind(guests):
     """A hash of what the docs' numbers depend on besides the repository: the machine, the kernel
     release, the CPU's model and features, the compilers that build the examples, and the host
-    files the examples load (the C library and the loader, Python)."""
+    files the examples load (the C library and the loader, Python). Cached under
+    PATINA_CHECK_DIR/build/host-kind.json keyed by tool/binary mtime+size."""
+    import json
+    cache_dir = os.path.join(os.environ.get("PATINA_CHECK_DIR", ""), "build") if os.environ.get("PATINA_CHECK_DIR") else ""
+    cache_path = os.path.join(cache_dir, "host-kind.json") if cache_dir else ""
+    sig_files = [os.path.realpath("/usr/bin/python3"),
+                 os.path.join(guests, "examples", "jobs"),
+                 os.path.join(guests, "examples", "acklog")]
+    for tool in ("cc", "clang"):
+        p = shutil.which(tool)
+        if p:
+            sig_files.append(os.path.realpath(p))
+    sig = [platform.machine(), platform.release()]
+    for p in sig_files:
+        try:
+            st = os.stat(p)
+            sig.append([p, st.st_mtime_ns, st.st_size])
+        except OSError:
+            sig.append([p, 0, 0])
+    if cache_path and os.path.isfile(cache_path):
+        try:
+            cached = json.load(open(cache_path))
+            if cached.get("sig") == sig and isinstance(cached.get("kind"), str):
+                return cached["kind"]
+        except (OSError, ValueError):
+            pass
     h = hashlib.sha256()
     def add(*argv):
         r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -322,7 +347,17 @@ def host_kind(guests):
     for p in sorted(files):
         with open(p, "rb") as f:
             h.update(p.encode() + hashlib.sha256(f.read()).digest())
-    return h.hexdigest()[:16]
+    kind = h.hexdigest()[:16]
+    if cache_path:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            tmp = f"{cache_path}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump({"sig": sig, "kind": kind}, f)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return kind
 
 
 def match(exp, act):
@@ -495,14 +530,22 @@ def main():
               "exact-only blocks not run")
     norun = [b for b in blocks if b.no_run]
     machine = platform.machine()
-    release = os.environ.get("CHECK_TIER") == "release" or os.environ.get("DOCS_RELEASE_ONLY") == "1"
+    only_release = os.environ.get("DOCS_ONLY_RELEASE") == "1"
+    release = (os.environ.get("CHECK_TIER") == "release"
+               or os.environ.get("DOCS_RELEASE_ONLY") == "1"
+               or only_release)
     held = [b for b in blocks if not b.no_run and ((b.exact_only and not exact) or (b.arch and b.arch != machine)
                                                    or (b.release_only and not release))]
     runnable = [b for b in blocks if not b.no_run and b not in held]
+    if only_release:
+        rel_targets = [b for b in runnable if b.release_only]
+        runnable = [b for b in runnable if any(
+            p.path == b.path and p.dir == b.dir and p.line >= b.line for p in rel_targets)]
     scenes = {}
     for b in runnable:
         scenes.setdefault((b.path, b.dir), []).append(b)
-    with ThreadPoolExecutor(max_workers=int(os.environ.get("DOCS_JOBS", "2"))) as ex:
+    default_jobs = min(4, max(2, int(float(os.environ.get("CHECK_SLOTS", "3")))))
+    with ThreadPoolExecutor(max_workers=int(os.environ.get("DOCS_JOBS", str(default_jobs)))) as ex:
         results = [r for rs in ex.map(lambda s: run_scene(s, guests, patina, exact), scenes.values()) for r in rs]
     failed = [r for r in results if not r[1]]
     for b, ok, report in sorted(results, key=lambda r: (r[0].path, r[0].line)):

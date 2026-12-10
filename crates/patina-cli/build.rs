@@ -22,7 +22,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", proto.join(p).display());
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let target_dir = out.join("rt-target");
+    // Share the runtime's cargo target dir across profiles (dev/release/clippy/test) under the
+    // outer workspace's target directory so `patina-rt` is not rebuilt from scratch per profile.
+    let target_dir = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.join("rt-target"))
+        .unwrap_or_else(|| out.join("rt-target"));
     let rt_target = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("x86_64") => "x86_64-unknown-none",
         Ok("aarch64") => "aarch64-unknown-none-softfloat",
@@ -35,7 +43,7 @@ fn main() {
     // The outer build's settings are for the host target; none of them may reach the runtime's.
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
-        if (k.starts_with("CARGO_") && k != "CARGO_HOME")
+        if (k.starts_with("CARGO_") && k != "CARGO_HOME" && k != "CARGO_BUILD_JOBS")
             || k.starts_with("RUSTC")
             || k == "RUSTFLAGS"
             || k == "RUSTDOCFLAGS"
@@ -59,9 +67,15 @@ fn main() {
     let status = cmd.status().expect("run cargo for patina-rt");
     assert!(status.success(), "building patina-rt failed");
     let bin = target_dir.join(rt_target).join("release/patina-rt");
-    println!("cargo:rustc-env=PATINA_RT_EMBED={}", bin.display());
-    // The runtime file's name (`launch::rt_file`), worked out here rather than on every run.
+    // Stage a copy inside OUT_DIR so `./check` (RT_BIN) always finds the exact runtime embedded
+    // in this build, even when `target_dir` is shared across profiles.
+    let staged = out.join("patina-rt");
+    let tmp = out.join(format!("patina-rt.tmp.{}", std::process::id()));
     let data = std::fs::read(&bin).expect("read patina-rt");
+    std::fs::write(&tmp, &data).expect("write staged patina-rt");
+    std::fs::rename(&tmp, &staged).expect("rename staged patina-rt");
+    println!("cargo:rustc-env=PATINA_RT_EMBED={}", staged.display());
+    // The runtime file's name (`launch::rt_file`), worked out here rather than on every run.
     println!("cargo:rustc-env=PATINA_RT_ID={:016x}", rt_id(&data));
 }
 

@@ -21,7 +21,8 @@ for v in ok early; do
     printf 'ready = "patina ctl wait :7000"\n' >> "$o/$v.toml"
     main_unfaulted "$o/$v.toml"
 done
-D="python3 /guest/ack2.py main 3"
+puts=3; [ "${CHECK_TIER:-}" != quick ] || puts=2
+D="python3 /guest/ack2.py main $puts"
 s=1
 # a's points in a run that counts them and never crashes; then a crash at the middle one.
 run_ok "$o/base" $s --config "$o/ok.toml" --fault crash-permille=0@a -- $D
@@ -31,9 +32,9 @@ p=$((n / 2))
 run_ok "$o/at" $s --config "$o/ok.toml" --fault crash-at=$p@a -- $D
 "$PATINA" inspect events "$o/at" --types crash | grep '"type":"crash"' >"$o/at.crash" || die "no crash event"
 [ "$(wc -l <"$o/at.crash")" = 1 ] || die "crash events: $(cat "$o/at.crash")"
-python3 -I - "$o/at" "$p" <<'PY' || die "crash at point $p of a"
+python3 -I - "$o/at" "$p" "$puts" <<'PY' || die "crash at point $p of a"
 import json, os, sys
-d, p = sys.argv[1], int(sys.argv[2])
+d, p, puts = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 r = json.load(open(os.path.join(d, "result.json")))
 a, b = r["machines"]["list"][1], r["machines"]["list"][2]
 e = [json.loads(l) for l in open(d + ".crash")][0]
@@ -46,7 +47,7 @@ assert b["boots"] == 1 and not b.get("downs"), b
 assert not os.path.exists(os.path.join(d, "machine/b/boot-1/post-crash")), "b has a post-crash"
 assert not os.path.exists(os.path.join(d, "machine/b/boot-2")), "b booted again"
 out = open(os.path.join(d, "boot-1/stdout")).read()
-assert "b holds 3" in out, out
+assert f"b holds {puts}" in out, out
 PY
 echo "crash at point $p of a's $n: a down once, b untouched"
 # A process kill at the same point: a's processes killed there and restarted on its disk as it

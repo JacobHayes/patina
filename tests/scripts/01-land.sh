@@ -11,10 +11,10 @@ die() { echo "FAIL: $*"; exit 1; }
 command -v jj >/dev/null || die "no jj on PATH (mise.toml installs it)"
 s=$RUNS/land
 mkdir -p "$s/bin"
-# jj without the host's configuration; the scratch commits carry a fixture identity (jj pushes
-# none without one).
+# jj and git without the host's configuration (global hooks, GPG signing, identity); the scratch
+# commits carry a fixture identity (jj pushes none without one).
 printf '[ui]\npaginate = "never"\n[user]\nname = "fixture"\nemail = "fixture@example.invalid"\n' >"$s/jj.toml"
-export JJ_CONFIG=$s/jj.toml
+export JJ_CONFIG=$s/jj.toml GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 printf '#!/bin/sh\nexit 0\n' >"$s/bin/mise"
 # gh: one CI run, whose first-attempt and latest job results come from FIRST and LAST; `run
 # watch` (while CI "runs") executes WHILE_CI.
@@ -69,4 +69,23 @@ lhs=$(main); rhs=$(jj log --no-graph -r @- -T commit_id)
 topic=$(ontopic)
 [ -z "$topic" ] || die "the branch bookmark is still on origin"
 echo "landed with --accept-rerun: main@origin is the commit; the branch bookmark is gone from origin"
+
+# Plain git repository (no .jj): dirty tree refused, clean commit lands and deletes topic branch.
+git clone -q "$s/origin.git" "$s/g"
+cd "$s/g"
+git config user.name fixture
+git config user.email fixture@example.invalid
+git checkout -q -b topic-local
+echo git1 >gfile
+land topic
+[ "$st" != 0 ] || die "git: dirty tree not refused: $(cat "$s/out")"
+git add gfile && git commit -q -m "git change"
+land topic
+[ "$st" = 0 ] || die "git: land failed (exit $st): $(cat "$s/out")"
+lhs=$(git --git-dir="$s/origin.git" rev-parse main)
+rhs=$(git rev-parse HEAD)
+[ "$lhs" = "$rhs" ] || die "git: origin main ($lhs) != HEAD ($rhs)"
+topic=$(ontopic)
+[ -z "$topic" ] || die "git: topic branch still on origin"
+echo "git mode: dirty tree refused, clean commit landed on origin main and topic deleted"
 

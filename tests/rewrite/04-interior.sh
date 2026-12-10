@@ -28,7 +28,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 o=$RUNS/04-interior
 rm -rf "${o:?}"
 mkdir -p "$o"
-export XDG_CACHE_HOME=$o/cache
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$o/cache}"
 GS="rw-interior rw-interior-pie"
 arch=$(uname -m)
 
@@ -77,9 +77,10 @@ else
 fi
 
 # c. and d.
+vruns=3; [ "${CHECK_TIER:-}" != quick ] || vruns=2
 for g in $GS; do
     for s in 1 2; do
-        "$PATINA" verify --fault compute-gap=1 --seed "$s" --runs 3 \
+        "$PATINA" verify --fault compute-gap=1 --seed "$s" --runs "$vruns" \
             --vary cpu,load,aslr,sandbox,repeat --out "$o/$g/v$s" -- "$PATINA_GUESTS/$g" >"$o/$g/v$s.txt" 2>&1 &
     done
     "$PATINA" run --fault compute-gap=1 --seed 1 --out "$o/$g/remap" -- "$PATINA_GUESTS/$g" remap >/dev/null 2>&1 &

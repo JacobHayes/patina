@@ -6,6 +6,6 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?output directory}/tokio-mt
 mkdir -p "$out"
-(cd "$here" && cargo build --release --offline --quiet --target-dir "$PATINA_BUILD_DIR/tokio-mt-target")
-cp "$PATINA_BUILD_DIR/tokio-mt-target/release/tokio-mt" "$out/tokio-mt.new"
+(cd "$here" && cargo build --release --offline --quiet --target-dir "$PATINA_BUILD_DIR/tokio-target")
+cp "$PATINA_BUILD_DIR/tokio-target/release/tokio-mt" "$out/tokio-mt.new"
 mv "$out/tokio-mt.new" "$out/tokio-mt"

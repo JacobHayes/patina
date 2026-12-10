@@ -34,21 +34,40 @@ G=$PATINA_GUESTS
 o=$RUNS/02-points
 rm -rf "${o:?}"
 mkdir -p "$o"
-export XDG_CACHE_HOME=$o/cache
+# Inherit shared XDG_CACHE_HOME from ./check so a-d reuse cached plans across scripts/runs;
+# subtests e, f and g use private fresh caches to test cold plan creation, locking and bypass.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$o/cache}"
 pts() { "$PATINA" run "$@" >/dev/null 2>&1 || true; }
 
-# a. Four verifies at a time.
+# a. Four verifies at a time. In quick, verify seed 1 over 2 runs and run seed 2 once (still
+# checking native output, plan/points applied, --vary determinism and distinct digests); release
+# verifies both seeds over 3 runs.
 guests="rw-c rw-c-spie rw-cxx rw-rs rw-go"
+vruns=3; [ "${CHECK_TIER:-}" != quick ] || vruns=2
 for g in $guests; do
     "$G/$g" >"$o/$g.want"
-    printf '%s 1\n%s 2\n' "$g" "$g" >>"$o/a.jobs"
+    printf 'v %s 1\n' "$g" >>"$o/a.jobs"
+    if [ "${CHECK_TIER:-}" = quick ]; then
+        printf 'r %s 2\n' "$g" >>"$o/a.jobs"
+    else
+        printf 'v %s 2\n' "$g" >>"$o/a.jobs"
+    fi
 done
-export PATINA G o
-xargs -P 4 -L 1 bash -euo pipefail -c '"$PATINA" verify --seed "$2" --runs 3 \
-    --vary cpu,load,aslr,sandbox,repeat --out "$o/$1-$2" -- "$G/$1" >"$o/$1-$2.txt" 2>&1 || true' sh <"$o/a.jobs"
+export PATINA G o vruns
+xargs -P 4 -L 1 bash -euo pipefail -c '
+    if [ "$1" = v ]; then
+        "$PATINA" verify --seed "$3" --runs "$vruns" \
+            --vary cpu,load,aslr,sandbox,repeat --out "$o/$2-$3" -- "$G/$2" >"$o/$2-$3.txt" 2>&1 || true
+    else
+        "$PATINA" run --seed "$3" --out "$o/$2-$3/run-0" -- "$G/$2" >"$o/$2-$3.txt" 2>&1 || true
+    fi' sh <"$o/a.jobs"
 for g in $guests; do
     for s in 1 2; do
-        grep -q '^identical' "$o/$g-$s.txt" || die "a. $g seed $s: $(grep -m1 -v '^run ' "$o/$g-$s.txt")"
+        if [ "$s" = 1 ] || [ "${CHECK_TIER:-}" != quick ]; then
+            grep -q '^identical' "$o/$g-$s.txt" || die "a. $g seed $s: $(grep -m1 -v '^run ' "$o/$g-$s.txt")"
+        else
+            [ "$(field "$o/$g-$s/run-0/result.json" outcome)" = ok ] || die "a. $g seed $s: $(res "$o/$g-$s/run-0")"
+        fi
         cmp -s "$o/$g.want" "$o/$g-$s/run-0/boot-1/stdout" || die "a. $g seed $s: output differs from the native run"
         [ "$(field "$o/$g-$s/run-0/result.json" rewrite.applied)" -ge 1 ] && [ "$(field "$o/$g-$s/run-0/result.json" rewrite.points)" -ge 1 ] ||
             die "a. $g seed $s: no plan applied or no point taken ($(field "$o/$g-$s/run-0/result.json" rewrite))"
@@ -104,16 +123,20 @@ else
     echo "d. go-race-stock identical on 3 cores"
 fi
 
-# e. rw-c's plan: made by a. (the cache is this script's), hit now, rebuilt after a change.
+# e. rw-c's plan in a private cache: made, hit, then rebuilt after a byte changes.
 cache() { python3 -I -c 'import json,sys
 print(" ".join(i["cache"] for i in json.load(open(sys.argv[1]))["rewrite"]["images"]))' "$1/result.json"; }
-pts --seed 1 --out "$o/hit" -- "$G/rw-c"
+ce=$o/cache-e
+mkdir -p "$ce"
+XDG_CACHE_HOME=$ce pts --seed 1 --out "$o/made" -- "$G/rw-c"
+[ "$(cache "$o/made")" = made ] || die "e. first use of rw-c's plan: $(cache "$o/made"), not made"
+XDG_CACHE_HOME=$ce pts --seed 1 --out "$o/hit" -- "$G/rw-c"
 [ "$(cache "$o/hit")" = hit ] || die "e. second use of rw-c's plan: $(cache "$o/hit"), not hit"
-plan=$(ls "$XDG_CACHE_HOME"/patina/plans/"$(sha256sum "$G/rw-c" | cut -c1-64)"-*.plan)
+plan=$(ls "$ce"/patina/plans/"$(sha256sum "$G/rw-c" | cut -c1-64)"-*.plan)
 python3 -I -c 'import os,sys
 p=sys.argv[1]; st=os.stat(p); b=bytearray(open(p,"rb").read()); b[-1]^=0xff
 open(p,"wb").write(b); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' "$plan"
-pts --seed 1 --out "$o/changed" -- "$G/rw-c"
+XDG_CACHE_HOME=$ce pts --seed 1 --out "$o/changed" -- "$G/rw-c"
 [ "$(cache "$o/changed")" = rebuilt ] || die "e. a changed plan file: $(cache "$o/changed"), not rebuilt"
 d1=$(field "$o/rw-c-1/run-0/result.json" digest)
 d2=$(field "$o/changed/result.json" digest)
