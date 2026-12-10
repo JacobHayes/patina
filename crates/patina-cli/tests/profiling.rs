@@ -176,10 +176,39 @@ fn profiling_suite_end_to_end() {
         serde_json::from_str(&std::fs::read_to_string(base_dir.join("result.json")).unwrap())
             .unwrap();
     assert!(
-        base_res.get("coverage").is_none(),
-        "default run must not emit coverage in result.json"
+        base_res.get("coverage").is_some(),
+        "default run must emit coverage in result.json"
     );
     let base_log = std::fs::read(base_dir.join("boot-1/boundary.log")).unwrap();
+
+    // Explicit opt-out (`--no-coverage --no-cmplog`) omits coverage in result.json.
+    let nocov_dir = root.join("run-nocov");
+    let nocov_s = nocov_dir.to_str().unwrap();
+    let nocov_out = run_patina(&[
+        "run",
+        "--seed",
+        "11",
+        "--no-coverage",
+        "--no-cmplog",
+        "--out",
+        nocov_s,
+        "--",
+        guest_s,
+        "alpha",
+    ]);
+    assert!(
+        nocov_out.status.success(),
+        "--no-coverage run failed: {}{}",
+        String::from_utf8_lossy(&nocov_out.stdout),
+        String::from_utf8_lossy(&nocov_out.stderr)
+    );
+    let nocov_res: Value =
+        serde_json::from_str(&std::fs::read_to_string(nocov_dir.join("result.json")).unwrap())
+            .unwrap();
+    assert!(
+        nocov_res.get("coverage").is_none(),
+        "--no-coverage run must not emit coverage in result.json"
+    );
 
     // Summary format
     let sum = run_patina(&["inspect", "profile", base_s]);

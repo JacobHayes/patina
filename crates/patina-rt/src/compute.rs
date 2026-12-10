@@ -72,6 +72,10 @@ pub struct Compute {
     pub seg_rem: i64,
     pub sample_cut: bool,
     pub continue_seg: bool,
+    /// SDK quiet-region nesting depth (`OP_QUIET_BEGIN` / `OP_QUIET_END`) and the saved `CELL`
+    /// value restored on `OP_QUIET_END` or before `enter` on any real runtime entry.
+    pub quiet_depth: u32,
+    pub quiet_saved_cell: i64,
 }
 
 impl Compute {
@@ -90,6 +94,8 @@ impl Compute {
             seg_rem: 0,
             sample_cut: false,
             continue_seg: false,
+            quiet_depth: 0,
+            quiet_saved_cell: 0,
         }
     }
 
@@ -155,6 +161,78 @@ fn write_cell(v: i64) {
     }
 }
 
+/// Mirror the active thread's `TPIDR_EL0` into `CELL + 8` so arm64 coverage-only trampolines can
+/// use `TPIDR_EL0` as a transient scratch register without touching guest stack bytes below `sp`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn write_tls_shadow(tp: u64) {
+    if crate::plans::on()
+        && crate::state::config().coverage != 0
+        && unsafe {
+            crate::arch::guest_copy(
+                (proto::plan::CELL + 8) as *mut u8,
+                &tp as *const u64 as *const u8,
+                8,
+            )
+        } != 0
+    {
+        cell_lost(-crate::raw::e::EFAULT, false);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sync_tls() {
+    if crate::plans::on() && crate::state::config().coverage != 0 {
+        let tp: u64;
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack)) };
+        write_tls_shadow(tp);
+    }
+}
+
+/// Sentinel written to `CELL` during an SDK quiet region (`OP_QUIET_BEGIN`..`OP_QUIET_END`) so
+/// formatting helpers (`vsnprintf`/`core::fmt`) cannot exhaust `CELL` or trigger switches.
+const QUIET_CELL: i64 = 1i64 << 60;
+
+/// Enter an SDK quiet region (`OP_QUIET_BEGIN`): save `CELL` on depth 0 -> 1 and arm `QUIET_CELL`.
+pub fn quiet_begin() {
+    let p = &mut proc().compute;
+    if p.quiet_depth == 0 {
+        if p.mode == ON {
+            p.quiet_saved_cell = read_cell();
+            write_cell(QUIET_CELL);
+        }
+        p.quiet_depth = 1;
+    } else {
+        p.quiet_depth = p.quiet_depth.saturating_add(1);
+    }
+}
+
+/// Leave an SDK quiet region (`OP_QUIET_END`): decrement depth and restore saved `CELL` at depth 0.
+pub fn quiet_end() {
+    let p = &mut proc().compute;
+    if p.quiet_depth == 0 {
+        return;
+    }
+    p.quiet_depth -= 1;
+    if p.quiet_depth == 0 && p.mode == ON {
+        write_cell(p.quiet_saved_cell);
+    }
+}
+
+/// Auto-exit any active quiet region and restore `CELL` before `compute::enter` on a real syscall
+/// or fault, so a quiet region can never hide blocking calls or drop pre-quiet compute events.
+#[inline]
+pub fn quiet_abort_before_enter() {
+    let p = &mut proc().compute;
+    if p.quiet_depth != 0 {
+        p.quiet_depth = 0;
+        if p.mode == ON {
+            write_cell(p.quiet_saved_cell);
+        }
+    }
+}
+
 /// A runtime entry: charge the events of the segment that ended.
 #[inline]
 pub fn enter(ts: &mut ThreadState) {
@@ -167,6 +245,10 @@ pub fn enter(ts: &mut ThreadState) {
 fn enter_slow(ts: &mut ThreadState) {
     let t0 = crate::profile::now_ns();
     let p = &mut proc().compute;
+    if p.quiet_depth != 0 {
+        p.quiet_depth = 0;
+        write_cell(p.quiet_saved_cell);
+    }
     let cell = read_cell();
     let used = p.handed.saturating_sub(cell).clamp(0, p.handed) as u64;
     if used == 0 {
@@ -208,6 +290,8 @@ pub fn exit(ts: &mut ThreadState) {
 /// whose rebuilt code has said hello does not read the view: one gap at a time.
 fn exit_slow(ts: &mut ThreadState) {
     let t0 = crate::profile::now_ns();
+    #[cfg(target_arch = "aarch64")]
+    sync_tls();
     let c = ctl();
     let cfg = &c.config;
     let sample_k = cfg.profile_cpu_interval;
@@ -383,6 +467,24 @@ fn map_coverage() {
     }
 }
 
+fn map_cmplog() {
+    use crate::raw::*;
+    let r = unsafe {
+        sc6(
+            nr::MMAP,
+            proto::plan::CMPLOG_MAP,
+            proto::plan::CMPLOG_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_FIXED_NOREPLACE,
+            proto::zygote::FD_CMPLOG as u64,
+            0,
+        )
+    };
+    if r as u64 != proto::plan::CMPLOG_MAP {
+        cell_lost(r.min(0), true);
+    }
+}
+
 /// An image's start with load-time points: the cell is there before the first instruction,
 /// since every trampoline counts in it; `exit` arms it on the way into the program.
 pub fn start_points() {
@@ -396,8 +498,12 @@ pub fn start_points() {
             sc3(nr::IOPERM, 0, 65536, 0);
         }
         map_cell();
-        if crate::state::config().coverage != 0 {
+        let cov = crate::state::config().coverage;
+        if cov & 1 != 0 {
             map_coverage();
+        }
+        if cov & 2 != 0 {
+            map_cmplog();
         }
         let p = &mut proc().compute;
         p.mode = ON;

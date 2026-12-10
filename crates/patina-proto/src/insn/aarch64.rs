@@ -22,6 +22,7 @@ pub enum SiteKind {
     Rndrrs = 2,
     Pacga = 3,
     Pause = 4,
+    SetTls = 5,
 }
 
 impl SiteKind {
@@ -31,6 +32,7 @@ impl SiteKind {
             SiteKind::Rndrrs => "rndrrs",
             SiteKind::Pacga => "pacga",
             SiteKind::Pause => "pause",
+            SiteKind::SetTls => "set_tls",
         }
     }
 }
@@ -46,6 +48,8 @@ pub const ISB: u32 = 0xd503_3fdf;
 /// `mrs Xt, RNDR` and `mrs Xt, RNDRRS` with `Rt` cleared.
 pub const RNDR: u32 = 0xd53b_2400;
 pub const RNDRRS: u32 = 0xd53b_2420;
+/// `msr TPIDR_EL0, Xt` with `Rt` cleared (shadowed into `CELL + 8` under `--coverage`).
+pub const MSR_TPIDR_EL0: u32 = 0xd51b_d040;
 const PACGA_MASK: u32 = 0xffe0_fc00;
 const PACGA: u32 = 0x9ac0_3000;
 
@@ -58,6 +62,7 @@ pub fn kind(w: u32) -> Option<SiteKind> {
             YIELD | WFE | WFI | ISB => Some(SiteKind::Pause),
             _ if w & !0x1f == RNDR => Some(SiteKind::Rndr),
             _ if w & !0x1f == RNDRRS => Some(SiteKind::Rndrrs),
+            _ if w & !0x1f == MSR_TPIDR_EL0 => Some(SiteKind::SetTls),
             _ => None,
         },
         0x9a if w & PACGA_MASK == PACGA => Some(SiteKind::Pacga),
@@ -157,6 +162,8 @@ mod tests {
         assert_eq!(kind(ISB), Some(SiteKind::Pause));
         assert_eq!(kind(RNDR | 7), Some(SiteKind::Rndr));
         assert_eq!(kind(RNDRRS | 31), Some(SiteKind::Rndrrs));
+        assert_eq!(kind(MSR_TPIDR_EL0), Some(SiteKind::SetTls));
+        assert_eq!(kind(MSR_TPIDR_EL0 | 31), Some(SiteKind::SetTls));
         assert_eq!(kind(0x9ac2_3020), Some(SiteKind::Pacga)); // pacga x0, x1, x2
         assert_eq!(kind(0xd503_201f), None); // nop
         assert_eq!(kind(0xd503_241f), None); // bti c

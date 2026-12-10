@@ -50,6 +50,38 @@ impl Preempt {
     }
 }
 
+/// How SDK `always()` / `unreachable()` assertion failures behave (`--sdk-always=stop|record`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SdkAlways {
+    /// Stop the run on the first failing `always()` / `unreachable()` assertion.
+    Stop,
+    /// Record per-site failure counts in `SdkTab`, return 0, and let the guest continue (default).
+    #[default]
+    Record,
+}
+
+impl SdkAlways {
+    pub fn parse(v: &str, at: &str) -> Res<Self> {
+        match v {
+            "stop" => Ok(Self::Stop),
+            "record" => Ok(Self::Record),
+            _ => Err(format!("{at}: expected stop or record, not {v}")),
+        }
+    }
+
+    pub fn is_record(&self) -> bool {
+        *self == Self::Record
+    }
+
+    pub fn to_proto(self) -> u64 {
+        match self {
+            Self::Stop => proto::sdk::SDK_ALWAYS_STOP,
+            Self::Record => proto::sdk::SDK_ALWAYS_RECORD,
+        }
+    }
+}
+
 /// Everything a run is given. Paths are absolute.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -150,13 +182,33 @@ pub struct Config {
     /// Deterministic compute-point CPU sampling interval (`--profile-cpu[=N]`; 0: off).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub profile_cpu_interval: u64,
-    /// Black-box ELF edge-coverage bitmap (`--coverage`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Black-box ELF edge-coverage bitmap (`--coverage` / `--no-coverage`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub coverage: bool,
+    /// Per-image ELF coverage filter (`--coverage-filter`, comma-separated globs, `!pat` excludes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_filter: Option<String>,
+    /// SDK `always()` / `unreachable()` behavior (`--sdk-always=stop|record`).
+    #[serde(default, skip_serializing_if = "SdkAlways::is_record")]
+    pub sdk_always: SdkAlways,
+    /// Omit path `Str` records in ephemeral `out: null` batch runs (`--lean-log`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lean_log: bool,
+    /// Capture runtime comparison operands into compact CmpLog tokens (`--cmplog` / `--no-cmplog`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub cmplog: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// One machine of a run with several machines (`proto::machine`).
@@ -276,7 +328,11 @@ impl Default for Config {
             main_disk_mb: None,
             main_max_boots: None,
             profile_cpu_interval: 0,
-            coverage: false,
+            coverage: true,
+            coverage_filter: None,
+            sdk_always: SdkAlways::Record,
+            lean_log: false,
+            cmplog: true,
         }
     }
 }
@@ -311,7 +367,29 @@ pub struct Opts {
 impl Opts {
     /// Clone `self` for a new seed and optional extra arguments (replacing `{}` in `cmd` if
     /// present, otherwise appending to `cmd`), refreshing only the seed-dependent fault plan.
+    #[allow(dead_code)]
     pub fn for_batch(&self, seed: u64, extra_args: &[String]) -> Res<Opts> {
+        self.for_batch_with_overrides(
+            seed,
+            extra_args,
+            &[],
+            &[],
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+    }
+
+    /// Clone `self` for a batch request with optional per-request fault/buggify overrides
+    /// and `lean_log` override, refreshing the fault plan whenever seed or faults changed.
+    pub fn for_batch_with_overrides(
+        &self,
+        seed: u64,
+        extra_args: &[String],
+        fault_classes: &[String],
+        faults: &[String],
+        buggify: &std::collections::BTreeMap<String, u32>,
+        lean_log: Option<bool>,
+    ) -> Res<Opts> {
         let mut o = self.clone();
         o.cfg.seed = seed;
         if !extra_args.is_empty() {
@@ -325,7 +403,38 @@ impl Opts {
                 o.cfg.cmd.extend_from_slice(extra_args);
             }
         }
-        if seed != self.cfg.seed {
+        let mut faults_changed = false;
+        if !fault_classes.is_empty() {
+            o.cfg.fault_classes.extend(fault_classes.iter().cloned());
+            faults_changed = true;
+        }
+        if !faults.is_empty() {
+            for f in faults {
+                match f.strip_prefix("fs-model=") {
+                    Some(m) => {
+                        o.cfg.fs_model = m.to_string();
+                        o.fs_model = Model::parse(m).ok_or_else(|| {
+                            format!("fs-model: unknown model {m} (ext4-ordered, posix-strict)")
+                        })?;
+                    }
+                    None => o.cfg.faults.push(f.clone()),
+                }
+            }
+            faults_changed = true;
+        }
+        if !buggify.is_empty() {
+            for (label, &permille) in buggify {
+                if permille > 1000 {
+                    return Err(format!("buggify:{label}: permille {permille} exceeds 1000"));
+                }
+                o.cfg.faults.push(format!("buggify:{label}={permille}"));
+            }
+            faults_changed = true;
+        }
+        if let Some(ll) = lean_log {
+            o.cfg.lean_log = ll;
+        }
+        if seed != self.cfg.seed || faults_changed {
             o.plan = o.cfg.resolve_plan()?;
         }
         Ok(o)
@@ -917,6 +1026,8 @@ pub const TOML_KEYS: &[TomlKey] = &[
     tk("run", "mounts", "[\"SRC:DST[:copy]\", ...]", "none", "as `--mount`"),
     tk("run", "stdin", "\"FILE\"", "empty", "as `--stdin`"),
     tk("run", "check", "\"CMD ARGS\"", "none", "as `--check`"),
+    tk("run", "sdk-always", "\"stop\" or \"record\"", "record", "as `--sdk-always`: record and continue, or stop on SDK always() failure"),
+    tk("run", "coverage-filter", "\"SPEC\"", "sut-only", "as `--coverage-filter`: glob patterns selecting images for coverage (default excludes system libs; `*` = all)"),
     tk("run", "ok-exit", "[N, \"N:CLASS,...\"] or \"any\"", "none", "as `--ok-exit`"),
     tk("run", "timeout", "SECONDS", "600", "as `--timeout`: wall time"),
     tk("run", "cpus", "N", "4", "the CPU count the program sees (1 to 64)"),
@@ -1004,6 +1115,8 @@ fn apply_file(c: &mut Config, path: &Path) -> Res<Option<String>> {
                 ("run", "disk-mb") => c.tmpfs_bytes = int(v, &at)?.saturating_mul(1 << 20),
                 ("run", "check-timeout") => c.check_timeout = Some(int(v, &at)?),
                 ("run", "check") => check = Some(string(v, &at)?),
+                ("run", "sdk-always") => c.sdk_always = SdkAlways::parse(&string(v, &at)?, &at)?,
+                ("run", "coverage-filter") => c.coverage_filter = Some(string(v, &at)?),
                 ("run", "ok-exit") => main_ok_exit(c, v, &at)?,
                 ("faults", "faults") => c.fault_classes = strings(v, &at)?,
                 ("faults", "fs-model") => c.fs_model = string(v, &at)?,
@@ -1316,8 +1429,48 @@ pub fn resolve_any(a: &Args) -> Res<Config> {
     if let Some(n) = parse_profile_cpu(a)? {
         c.profile_cpu_interval = n;
     }
-    if a.has("--coverage") {
+    if let Some(p) = a.last("--preempt") {
+        c.preempt = preempt(p, "--preempt")?;
+    }
+    let cov_arg = a.last("--coverage");
+    let explicit_cov_on = cov_arg.is_some_and(|v| v != "off");
+    let explicit_cov_off = a.has("--no-coverage") || cov_arg == Some("off");
+    if explicit_cov_on && a.has("--no-coverage") {
+        return Err("--coverage and --no-coverage cannot be combined".into());
+    }
+    if explicit_cov_off {
+        c.coverage = false;
+    } else if explicit_cov_on {
         c.coverage = true;
+    }
+    if let Some(f) = a.last("--coverage-filter") {
+        c.coverage_filter = Some(f.to_string());
+    }
+    if let Some(m) = a.last("--sdk-always") {
+        c.sdk_always = SdkAlways::parse(m, "--sdk-always")?;
+    }
+    if a.has("--lean-log") {
+        c.lean_log = true;
+    }
+    let explicit_cmplog_on = a.has("--cmplog");
+    let explicit_cmplog_off = a.has("--no-cmplog");
+    if explicit_cmplog_on && explicit_cmplog_off {
+        return Err("--cmplog and --no-cmplog cannot be combined".into());
+    }
+    if explicit_cmplog_off {
+        c.cmplog = false;
+    } else if explicit_cmplog_on {
+        c.cmplog = true;
+    }
+    // `--preempt=traps` disables load-time rewrite points; automatically disable default-on
+    // coverage and CmpLog unless the user explicitly requested them on the command line.
+    if c.preempt == Preempt::Traps {
+        if !explicit_cov_on {
+            c.coverage = false;
+        }
+        if !explicit_cmplog_on {
+            c.cmplog = false;
+        }
     }
     if let Some(cmd) = a.cmd.as_ref().filter(|v| !v.is_empty()) {
         c.cmd = cmd.clone();
@@ -1393,11 +1546,35 @@ impl Config {
         if self.has_ready() {
             plan.faults.fault_after_seq = u64::MAX;
         }
+        // Propagate `--sdk-always=stop|record` (and single-machine buggify fire caps) into main
+        // and every machine's `SdkCfg`.
+        let always_mode = self.sdk_always.to_proto();
+        plan.sdk.always_mode = always_mode;
+        for ms in &mut plan.machine_sdk {
+            ms.always_mode = always_mode;
+            if self.machines.is_empty() {
+                ms.max_fires_per_site = plan.sdk.max_fires_per_site;
+                ms.max_fires_per_run = plan.sdk.max_fires_per_run;
+            }
+        }
         Ok(plan)
     }
 
     /// Check every setting and build the launcher's plan around an already resolved program.
     pub fn opts_with(&self, program: Program) -> Res<Opts> {
+        // `--coverage` / `--cmplog` require load-time rewrite points (`Preempt::Points`).
+        if self.coverage && self.preempt == Preempt::Traps {
+            return Err(
+                "--coverage cannot be combined with --preempt=traps (coverage instrumentation requires load-time rewrite points)"
+                    .into(),
+            );
+        }
+        if self.cmplog && self.preempt == Preempt::Traps {
+            return Err(
+                "--cmplog cannot be combined with --preempt=traps (CmpLog instrumentation requires load-time rewrite points)"
+                    .into(),
+            );
+        }
         let plan = self.resolve_plan()?;
         let fs_model = Model::parse(&self.fs_model).ok_or_else(|| {
             format!(
@@ -2170,5 +2347,171 @@ mod tests {
         assert!(c.opts().is_err());
         c.mounts[0].dst = "/work".into();
         assert!(c.opts().is_ok());
+    }
+
+    #[test]
+    fn default_flags_preempt_traps_sdk_always_and_batch_overrides() {
+        // Defaults: coverage and cmplog are ON, sdk-always is Record, buggify cap is 128.
+        let def_args =
+            crate::cli::parse(crate::cli::Cmd::Run, &["--".into(), "/bin/true".into()]).unwrap();
+        let def_cfg = resolve(&def_args).unwrap();
+        assert!(def_cfg.coverage);
+        assert!(def_cfg.cmplog);
+        assert_eq!(def_cfg.sdk_always, SdkAlways::Record);
+        let def_opts = def_cfg.opts().unwrap();
+        assert_eq!(def_opts.plan.sdk.always_mode, proto::sdk::SDK_ALWAYS_RECORD);
+        assert_eq!(
+            def_opts.plan.sdk.max_fires_per_site,
+            proto::sdk::DEFAULT_BUGGIFY_MAX_FIRES_PER_SITE
+        );
+        assert_eq!(def_opts.plan.sdk.max_fires_per_run, 0);
+
+        // `--no-coverage` and `--no-cmplog` opt out cleanly; combining with positive flag errors.
+        let opt_out = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &[
+                "--no-coverage".into(),
+                "--no-cmplog".into(),
+                "--sdk-always=stop".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let cfg_off = resolve(&opt_out).unwrap();
+        assert!(!cfg_off.coverage);
+        assert!(!cfg_off.cmplog);
+        assert_eq!(cfg_off.sdk_always, SdkAlways::Stop);
+        assert_eq!(
+            cfg_off.opts().unwrap().plan.sdk.always_mode,
+            proto::sdk::SDK_ALWAYS_STOP
+        );
+        let conflict_cov = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &[
+                "--coverage".into(),
+                "--no-coverage".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        assert!(resolve(&conflict_cov).is_err());
+        let conflict_cmp = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &[
+                "--cmplog".into(),
+                "--no-cmplog".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        assert!(resolve(&conflict_cmp).is_err());
+
+        // `--preempt=traps` without explicit `--coverage`/`--cmplog` auto-disables both cleanly.
+        let traps_auto = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &["--preempt=traps".into(), "--".into(), "/bin/true".into()],
+        )
+        .unwrap();
+        let traps_cfg = resolve(&traps_auto).unwrap();
+        assert_eq!(traps_cfg.preempt, Preempt::Traps);
+        assert!(!traps_cfg.coverage);
+        assert!(!traps_cfg.cmplog);
+        assert!(traps_cfg.opts().is_ok());
+
+        // Explicitly combining `--coverage` or `--cmplog` with `--preempt=traps` still errors.
+        let traps_cov = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &[
+                "--preempt=traps".into(),
+                "--coverage".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let err = resolve(&traps_cov).unwrap().opts().unwrap_err();
+        assert!(
+            err.contains("--coverage") && err.contains("--preempt=traps"),
+            "unexpected coverage+traps error: {err}"
+        );
+        let traps_cmp = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &[
+                "--preempt=traps".into(),
+                "--cmplog".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let err = resolve(&traps_cmp).unwrap().opts().unwrap_err();
+        assert!(
+            err.contains("--cmplog") && err.contains("--preempt=traps"),
+            "unexpected cmplog+traps error: {err}"
+        );
+
+        // `--fault buggify-max-fires-per-site=N` and `buggify-max-fires-per-run=M` propagate
+        // to `plan.sdk` and `plan.machine_sdk` (including `0` for unlimited).
+        let cap_args = crate::cli::parse(
+            crate::cli::Cmd::Run,
+            &[
+                "--fault".into(),
+                "buggify-max-fires-per-site=0".into(),
+                "--fault".into(),
+                "buggify-max-fires-per-run=50".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let cap_opts = resolve(&cap_args).unwrap().opts().unwrap();
+        assert_eq!(cap_opts.plan.sdk.max_fires_per_site, 0);
+        assert_eq!(cap_opts.plan.sdk.max_fires_per_run, 50);
+        assert!(cap_opts
+            .plan
+            .machine_sdk
+            .iter()
+            .all(|ms| ms.max_fires_per_site == 0 && ms.max_fires_per_run == 50));
+
+        // `--sdk-always=record`, `--lean-log`, `--coverage-filter`, and batch per-request overrides.
+        let a_rec = crate::cli::parse(
+            crate::cli::Cmd::Batch,
+            &[
+                "--sdk-always=record".into(),
+                "--lean-log".into(),
+                "--coverage-filter=app".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let cfg = resolve(&a_rec).unwrap();
+        assert_eq!(cfg.sdk_always, SdkAlways::Record);
+        assert!(cfg.lean_log);
+        assert_eq!(cfg.coverage_filter.as_deref(), Some("app"));
+        let opts = cfg.opts().unwrap();
+        assert_eq!(opts.plan.sdk.always_mode, proto::sdk::SDK_ALWAYS_RECORD);
+
+        let mut buggify = std::collections::BTreeMap::new();
+        buggify.insert("wal_drop".to_string(), 250);
+        let ov = opts
+            .for_batch_with_overrides(
+                99,
+                &["--arg1".into()],
+                &["disk".into()],
+                &["fs-error-permille=40".into()],
+                &buggify,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(ov.cfg.seed, 99);
+        assert_eq!(ov.cfg.cmd, vec!["/bin/true", "--arg1"]);
+        assert!(!ov.cfg.lean_log);
+        assert_eq!(ov.plan.faults.fs_error_permille, 40);
+        assert!(ov.cfg.faults.iter().any(|s| s == "buggify:wal_drop=250"));
+        assert_eq!(ov.plan.sdk.always_mode, proto::sdk::SDK_ALWAYS_RECORD);
     }
 }

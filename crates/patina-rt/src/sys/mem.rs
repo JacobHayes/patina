@@ -29,9 +29,16 @@ pub(super) fn hits_runtime(a: u64, len: u64) -> bool {
     if end > RT_BASE && a < RT_REGION_END {
         return true;
     }
-    crate::state::config().coverage != 0
+    let cov = crate::state::config().coverage;
+    if cov & 1 != 0
         && end > proto::plan::COVERAGE_MAP
         && a < proto::plan::COVERAGE_MAP + proto::plan::COVERAGE_SIZE
+    {
+        return true;
+    }
+    cov & 2 != 0
+        && end > proto::plan::CMPLOG_MAP
+        && a < proto::plan::CMPLOG_MAP + proto::plan::CMPLOG_SIZE
 }
 
 /// Next address from the top-down cursor (never reused within an image).
@@ -337,6 +344,7 @@ pub fn handle(call: &mut dyn Call) -> Action {
             if r >= 0 {
                 let a = args(call);
                 crate::oplog::on_mmap(r as u64, a[1], a[3], a[4] as i32 as i64, a[5]);
+                let mut applied_scans = false;
                 if a[2] & PROT_EXEC != 0 && a[3] & (MAP_ANONYMOUS | MAP_SHARED) == 0 {
                     if crate::guest_profile::enabled() {
                         let mut name = [0u8; proto::guest_profile::MAX_IMAGE_PATH];
@@ -351,11 +359,16 @@ pub fn handle(call: &mut dyn Call) -> Action {
                             );
                         }
                     }
-                    crate::plans::on_map(r as u64, a[1], a[2], a[2], a[4], a[5]);
+                    // A fixed mapping replaces whatever was there, patched sites included.
+                    crate::insn::patch::forget(r as u64, a[1]);
+                    applied_scans =
+                        crate::plans::on_map(r as u64, a[1], a[2], a[2], a[4], a[5], a[1]);
                 } else if a[2] & PROT_EXEC != 0 {
                     crate::plans::unplanned();
                 }
-                crate::insn::scan::on_mmap(r as u64, a[1], a[2], a[3], a[4], a[5]);
+                if !applied_scans {
+                    crate::insn::scan::on_mmap(r as u64, a[1], a[2], a[3], a[4], a[5]);
+                }
             }
             r
         }

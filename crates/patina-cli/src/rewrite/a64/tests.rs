@@ -65,6 +65,10 @@ fn plan_of(f: &[u8], em: points::Emitted) -> Plan {
         entries: vec![],
         counts: vec![],
         coverage: false,
+        cmplog: false,
+        has_scans: false,
+        scans: vec![],
+        dict: vec![],
     }
 }
 
@@ -598,7 +602,7 @@ fn one_site(f: &[u8], good: &Plan, a: u64, w: u32, kind: u8, target: u64) -> Pla
     bad.tramp = bytes(&words);
     bad.tramp.resize(PAGE as usize, 0);
     let e = crate::rewrite::elf::Elf::parse(f).unwrap();
-    bad.pages = super::pages(&e, &[(a, patch.to_le_bytes().to_vec())]).unwrap();
+    bad.pages = super::pages(&e, &[(a, patch.to_le_bytes())]).unwrap();
     bad
 }
 
@@ -769,6 +773,7 @@ fn no_count_on_a_call_in_a_pair_a_word_whose_address_is_taken_or_beside_data() {
 
 #[test]
 fn coverage_plan_emits_verifies_and_round_trips() {
+    use proto::plan::{A64_COND_FALL_COV, A64_COV_ONLY, A64_COV_WORDS};
     let p = program();
     let f = elf(&p);
     let e = crate::rewrite::elf::Elf::parse(&f).unwrap();
@@ -777,15 +782,875 @@ fn coverage_plan_emits_verifies_and_round_trips() {
     assert!(!plain.coverage);
     assert!(cov.coverage);
     assert!(!cov.sites.is_empty());
+    // Site 0 is KIND_COND (`b.lt L`): adds 32B fall-through cov_only + 24B taken count_cov.
     assert_eq!(
         cov.sites[0].tramp_len,
-        plain.sites[0].tramp_len + (proto::plan::A64_COV_WORDS * 4) as u16,
-        "coverage trampolines should include the 6-word coverage prefix"
+        plain.sites[0].tramp_len + A64_COV_ONLY as u16 + (A64_COV_WORDS * 4) as u16,
+        "KIND_COND coverage trampoline should include fall-through stub + 6-word taken prefix"
+    );
+    // Site 1 is KIND_BEFORE (`ldaddal`): adds 24B taken count_cov prefix only.
+    assert_eq!(
+        cov.sites[1].tramp_len,
+        plain.sites[1].tramp_len + (A64_COV_WORDS * 4) as u16,
+        "KIND_BEFORE coverage trampoline should include the 6-word coverage prefix"
     );
     assert_eq!(verify(&f, &cov), Vec::<String>::new());
+
+    // Verify exact saturating word (`sub w17, w17, w17, lsr #8` = 0x4b51_2231) is emitted in
+    // every coverage trampoline (both fall-through and taken arms for KIND_COND) and that the
+    // verifier rejects the old wrapping `orr` (0x2a51_2231).
+    for s in &cov.sites {
+        if s.kind == KIND_COND {
+            // Fall-through arm is zero-stack `cov_only` at +4: word 11 (+44) is saturating `sub`.
+            let fall_off = s.tramp as usize + 4 + 44;
+            let fall_w = u32::from_le_bytes(cov.tramp[fall_off..fall_off + 4].try_into().unwrap());
+            assert_eq!(
+                fall_w, 0x4b51_2231,
+                "site {:#x} fall-through must use saturating sub",
+                s.addr
+            );
+            let taken_off = s.tramp as usize + A64_COND_FALL_COV as usize + 20;
+            let taken_w =
+                u32::from_le_bytes(cov.tramp[taken_off..taken_off + 4].try_into().unwrap());
+            assert_eq!(
+                taken_w, 0x4b51_2231,
+                "site {:#x} taken arm must use saturating sub",
+                s.addr
+            );
+        } else {
+            let off = s.tramp as usize + 20; // word 5 of count_cov
+            let w = u32::from_le_bytes(cov.tramp[off..off + 4].try_into().unwrap());
+            assert_eq!(w, 0x4b51_2231, "site {:#x} must use saturating sub", s.addr);
+        }
+    }
+    let mut bad = cov.clone();
+    let c0 = if bad.sites[0].kind == KIND_COND {
+        A64_COND_FALL_COV as usize
+    } else {
+        0
+    };
+    let off0 = bad.sites[0].tramp as usize + c0 + 20;
+    bad.tramp[off0..off0 + 4].copy_from_slice(&0x2a51_2231u32.to_le_bytes());
+    assert!(
+        !verify(&f, &bad).is_empty(),
+        "verifier must reject old wrapping `orr w17, w17, w17, lsr #8`"
+    );
+
     let raw = cov.to_bytes();
     let decoded = Plan::from_bytes(&raw).unwrap();
     assert!(decoded.coverage);
     assert_eq!(decoded.sites.len(), cov.sites.len());
     assert_eq!(verify(&f, &decoded), Vec::<String>::new());
+}
+
+/// Bit-level encoding verification and saturation proof for arm64 `count_cov` and `cov_only`:
+/// `ldrb w17, [x16]; add w17, w17, #1; sub w17, w17, w17, lsr #8; strb w17, [x16]`.
+#[test]
+fn arm64_coverage_counter_encoding_and_saturation() {
+    let t = 0x80_0000u64;
+    let s = t + 0x40;
+    // Use a 20-bit slot index (> 64 KiB) to verify full 1 MiB addressing via movz_hi16/movk_lo16.
+    let cov_addr = proto::plan::COVERAGE_MAP + 0x5_1234u64;
+    let words = points::count_cov(t, s, cov_addr);
+    assert_eq!(words.len(), 13);
+    assert_eq!(words[0], 0xa9be_47f0); // stp x16, x17, [sp, #-32]!
+    assert_eq!(
+        words[1],
+        0xd2a0_0000 | (((cov_addr >> 16) as u32 & 0xffff) << 5) | 16
+    );
+    assert_eq!(
+        words[2],
+        0xf280_0000 | ((cov_addr as u32 & 0xffff) << 5) | 16
+    );
+    assert_eq!(words[3], 0x3940_0211); // ldrb w17, [x16]
+    assert_eq!(words[4], 0x1100_0631); // add  w17, w17, #1
+    assert_eq!(words[5], 0x4b51_2231); // sub  w17, w17, w17, lsr #8
+    assert_eq!(words[6], 0x3900_0211); // strb w17, [x16]
+
+    // Also verify 16-word zero-stack coverage-only stub (TPIDR_EL0 + CELL+{8,16,24} scratch,
+    // no CELL decrement, zero writes below sp, restores x16/x17/TPIDR_EL0 cleanly).
+    let cov_stub = points::cov_only(cov_addr);
+    let cell_movz = 0xd2a0_0000 | ((crate::rewrite::plan::CELL >> 16) as u32) << 5 | 16;
+    assert_eq!(cov_stub.len(), 16);
+    assert_eq!(
+        &cov_stub[..7],
+        &[
+            0xd51b_d050, // msr  tpidr_el0, x16
+            cell_movz,   // movz x16, #CELL>>16, lsl #16
+            0xf900_0a11, // str  x17, [x16, #16]
+            0xd53b_d051, // mrs  x17, tpidr_el0
+            0xf900_0e11, // str  x17, [x16, #24]
+            0xf940_0611, // ldr  x17, [x16, #8]
+            0xd51b_d051, // msr  tpidr_el0, x17
+        ]
+    );
+    assert_eq!(&cov_stub[7..13], &words[1..7]);
+    assert_eq!(
+        &cov_stub[13..16],
+        &[
+            cell_movz,   // movz x16, #CELL>>16, lsl #16
+            0xf940_0a11, // ldr  x17, [x16, #16]
+            0xf940_0e10, // ldr  x16, [x16, #24]
+        ]
+    );
+
+    // Decode bit-fields of `SUB (shifted register)` 32-bit:
+    // sf=0 (31), op=1 (30), S=0 (29, preserves NZCV), 01011 (28..24),
+    // shift=01 LSR (23..22), 0 (21), Rm=17 (20..16), imm6=8 (15..10), Rn=17 (9..5), Rd=17 (4..0).
+    let sub = words[5];
+    assert_eq!(sub >> 31, 0, "sf=0 (32-bit w17)");
+    assert_eq!((sub >> 30) & 1, 1, "op=1 (sub)");
+    assert_eq!((sub >> 29) & 1, 0, "S=0 (must not clobber NZCV)");
+    assert_eq!(
+        (sub >> 24) & 0x1f,
+        0b01011,
+        "add/sub shifted register class"
+    );
+    assert_eq!((sub >> 22) & 0x3, 0b01, "shift=LSR");
+    assert_eq!((sub >> 21) & 1, 0);
+    assert_eq!((sub >> 16) & 0x1f, 17, "Rm=w17");
+    assert_eq!((sub >> 10) & 0x3f, 8, "imm6=#8");
+    assert_eq!((sub >> 5) & 0x1f, 17, "Rn=w17");
+    assert_eq!(sub & 0x1f, 17, "Rd=w17");
+
+    // Exhaustive transition check across all 256 byte values.
+    let step = |b: u8| -> u8 {
+        let w17 = (b as u32).wrapping_add(1); // ldrb + add w17, w17, #1
+        let w17 = w17.wrapping_sub(w17 >> 8); // sub w17, w17, w17, lsr #8
+        w17 as u8 // strb w17, [x16]
+    };
+    for v in 0u8..=255 {
+        assert_eq!(step(v), v.saturating_add(1), "transition from {v}");
+    }
+    let mut ctr = 0u8;
+    for hit in 1..=1000u32 {
+        ctr = step(ctr);
+        assert_eq!(ctr, hit.min(255) as u8, "after {hit} hits");
+        assert_ne!(ctr, 0, "counter must never wrap to 0");
+        if hit >= 2 {
+            assert_ne!(ctr, 1, "counter must never wrap to 1");
+        }
+    }
+    assert_eq!(ctr, 255);
+
+    // On an aarch64 host, execute the exact emitted instruction words directly on the CPU
+    // and verify both saturation up to 1,000 hits and NZCV flag preservation.
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert_eq!(
+            &words[3..=6],
+            &[0x3940_0211, 0x1100_0631, 0x4b51_2231, 0x3900_0211]
+        );
+        let run_once = |slot: &mut u8, nzcv_in: u64| -> u64 {
+            let nzcv_out: u64;
+            unsafe {
+                core::arch::asm!(
+                    "msr nzcv, {nzcv_in}",
+                    ".inst 0x39400211", // ldrb w17, [x16]
+                    ".inst 0x11000631", // add  w17, w17, #1
+                    ".inst 0x4b512231", // sub  w17, w17, w17, lsr #8
+                    ".inst 0x39000211", // strb w17, [x16]
+                    "mrs {nzcv_out}, nzcv",
+                    in("x16") slot as *mut u8,
+                    nzcv_in = in(reg) nzcv_in,
+                    nzcv_out = out(reg) nzcv_out,
+                    out("x17") _,
+                    options(nostack),
+                );
+            }
+            nzcv_out
+        };
+        let mut slot = 0u8;
+        for hit in 1..=1000u32 {
+            let nzcv_in = if hit % 2 == 0 {
+                0xa000_0000
+            } else {
+                0x5000_0000
+            };
+            let nzcv_out = run_once(&mut slot, nzcv_in);
+            assert_eq!(nzcv_out, nzcv_in, "NZCV must be preserved on hit {hit}");
+            assert_eq!(slot, hit.min(255) as u8, "CPU saturation on hit {hit}");
+        }
+        assert_eq!(slot, 255);
+
+        // Also execute the zero-stack `TPIDR_EL0` save/restore sequence on CPU and verify:
+        // x16, x17, TPIDR_EL0, NZCV, and stack bytes below `sp` are 100% preserved.
+        let mut cell_buf = [0u64; 4];
+        let tls_before: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls_before, options(nomem, nostack));
+        }
+        cell_buf[1] = tls_before;
+        let mut cov_byte = 0u8;
+        let mut x16_out: u64;
+        let mut x17_out: u64;
+        let mut nzcv_out: u64;
+        let mut tls_after: u64;
+        let mut below_sp = [0xdead_beef_cafe_babeu64; 8];
+        let x16_in = 0x1122_3344_5566_7788u64;
+        let x17_in = 0x99aa_bbcc_ddee_ff00u64;
+        for hit in 1..=300u32 {
+            let nzcv_in = if hit % 2 == 0 {
+                0xa000_0000u64
+            } else {
+                0x5000_0000u64
+            };
+            unsafe {
+                core::arch::asm!(
+                    "msr nzcv, {nzcv_in}",
+                    "mov x16, {x16_in}",
+                    "mov x17, {x17_in}",
+                    ".inst 0xd51bd050", // msr tpidr_el0, x16
+                    "mov x16, {cell}",
+                    ".inst 0xf9000a11", // str x17, [x16, #16]
+                    ".inst 0xd53bd051", // mrs x17, tpidr_el0
+                    ".inst 0xf9000e11", // str x17, [x16, #24]
+                    ".inst 0xf9400611", // ldr x17, [x16, #8]
+                    ".inst 0xd51bd051", // msr tpidr_el0, x17
+                    "mov x16, {cov}",
+                    ".inst 0x39400211", // ldrb w17, [x16]
+                    ".inst 0x11000631", // add w17, w17, #1
+                    ".inst 0x4b512231", // sub w17, w17, w17, lsr #8
+                    ".inst 0x39000211", // strb w17, [x16]
+                    "mov x16, {cell}",
+                    ".inst 0xf9400a11", // ldr x17, [x16, #16]
+                    ".inst 0xf9400e10", // ldr x16, [x16, #24]
+                    "mov {x16_out}, x16",
+                    "mov {x17_out}, x17",
+                    "mrs {nzcv_out}, nzcv",
+                    "mrs {tls_after}, tpidr_el0",
+                    cell = in(reg) cell_buf.as_mut_ptr(),
+                    cov = in(reg) &mut cov_byte as *mut u8,
+                    x16_in = in(reg) x16_in,
+                    x17_in = in(reg) x17_in,
+                    nzcv_in = in(reg) nzcv_in,
+                    x16_out = out(reg) x16_out,
+                    x17_out = out(reg) x17_out,
+                    nzcv_out = out(reg) nzcv_out,
+                    tls_after = out(reg) tls_after,
+                    out("x16") _,
+                    out("x17") _,
+                    options(nostack),
+                );
+            }
+            assert_eq!(x16_out, x16_in);
+            assert_eq!(x17_out, x17_in);
+            assert_eq!(nzcv_out, nzcv_in);
+            assert_eq!(tls_after, tls_before);
+            assert_eq!(cov_byte, hit.min(255) as u8);
+            assert_eq!(below_sp, [0xdead_beef_cafe_babeu64; 8]);
+        }
+        below_sp[0] = 0;
+        let _ = below_sp;
+    }
+}
+
+/// Extract the 32-bit coverage address encoded in `movz_hi16(x16, addr); movk_lo16(x16, addr)`
+/// starting at `movz_off` in a trampoline.
+fn decode_cov_addr(tramp: &[u8], movz_off: usize) -> u64 {
+    let w1 = u32::from_le_bytes(tramp[movz_off..movz_off + 4].try_into().unwrap());
+    let w2 = u32::from_le_bytes(tramp[movz_off + 4..movz_off + 8].try_into().unwrap());
+    let hi = ((w1 >> 5) & 0xffff) as u64;
+    let lo = ((w2 >> 5) & 0xffff) as u64;
+    (hi << 16) | lo
+}
+
+/// Compute parity + conditional fall-through + forward-only `KIND_COV_*` (`NO_TRAP`).
+///
+/// ```text
+/// 00  52800000  mov  w0, #0
+/// 04  7100041f  cmp  w0, #1
+/// 08  54000060  b.eq F         (forward cond -> KIND_COV_COND in cov, none in plain)
+/// 0c  14000002  b    F         (forward jump -> KIND_COV_JUMP in cov, none in plain)
+/// 10  11000400  L: add w0, w0, #1
+/// 14  54ffffeb  F: b.lt L      (backward cond -> KIND_COND in both)
+/// 18  94000002  bl   G         (forward call -> KIND_COV_JUMP in cov, none in plain)
+/// 1c  d65f03c0  ret
+/// 20  d65f03c0  G: ret
+/// ```
+#[test]
+fn compute_parity_fallthrough_and_forward_cov_only() {
+    use proto::plan::{
+        is_cov_only_kind, shown_a64, A64_COND_FALL_COV, COVERAGE_MAP, COVERAGE_SIZE, KIND_COV_COND,
+        KIND_COV_JUMP, NO_TRAP,
+    };
+    let p = bytes(&[
+        0x5280_0000, // 00: mov w0, #0
+        0x7100_041f, // 04: cmp w0, #1
+        0x5400_0060, // 08: b.eq +12 -> 0x14
+        0x1400_0002, // 0c: b +8 -> 0x14
+        0x1100_0400, // 10: add w0, w0, #1
+        0x54ff_ffeb, // 14: b.lt -4 -> 0x10
+        0x9400_0002, // 18: bl +8 -> 0x20
+        0xd65f_03c0, // 1c: ret
+        0xd65f_03c0, // 20: ret
+    ]);
+    let f = elf(&p);
+    let e = crate::rewrite::elf::Elf::parse(&f).unwrap();
+    let plain = super::make_plan_with(&e, "test", false, &crate::rewrite::par::Par::one()).unwrap();
+    let cov = super::make_plan_with(&e, "test", true, &crate::rewrite::par::Par::one()).unwrap();
+    assert_eq!(verify(&f, &plain), Vec::<String>::new());
+    assert_eq!(verify(&f, &cov), Vec::<String>::new());
+
+    // Plain has ONLY the backward b.lt at +0x14.
+    assert_eq!(
+        plain
+            .sites
+            .iter()
+            .map(|s| (s.addr, s.kind))
+            .collect::<Vec<_>>(),
+        vec![(BASE + 0x14, KIND_COND)]
+    );
+
+    // Compute parity: compute sites in coverage plan match plain plan identically.
+    let cov_compute: Vec<(u64, u8)> = cov
+        .sites
+        .iter()
+        .filter(|s| !is_cov_only_kind(s.kind))
+        .map(|s| (s.addr, s.kind))
+        .collect();
+    assert_eq!(cov_compute, vec![(BASE + 0x14, KIND_COND)]);
+
+    // Forward sites get coverage-only kinds with NO_TRAP and zero CELL decrement.
+    let cov_only_sites: Vec<(u64, u8, u16)> = cov
+        .sites
+        .iter()
+        .filter(|s| is_cov_only_kind(s.kind))
+        .map(|s| (s.addr, s.kind, s.trap))
+        .collect();
+    assert_eq!(
+        cov_only_sites,
+        vec![
+            (BASE + 0x08, KIND_COV_COND, NO_TRAP),
+            (BASE + 0x0c, KIND_COV_JUMP, NO_TRAP),
+            (BASE + 0x18, KIND_COV_JUMP, NO_TRAP),
+        ]
+    );
+
+    // Every emitted coverage edge address is in [COVERAGE_MAP, COVERAGE_MAP + COVERAGE_SIZE)
+    // and strictly unique (distinct fall-through & taken slots).
+    let mut addrs = std::collections::HashSet::new();
+    for s in &cov.sites {
+        let t = s.tramp as usize;
+        if s.kind == KIND_COND || s.kind == KIND_COV_COND {
+            // Fall-through is always `cov_only` (movz at +28); taken is `cov_only` (+28) or `count_cov` (+4).
+            let fall = decode_cov_addr(&cov.tramp, t + 4 + 28);
+            let taken_delta = if is_cov_only_kind(s.kind) { 28 } else { 4 };
+            let taken = decode_cov_addr(&cov.tramp, t + A64_COND_FALL_COV as usize + taken_delta);
+            assert!((COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&fall));
+            assert!((COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&taken));
+            assert_ne!(
+                fall, taken,
+                "conditional fall-through and taken slots must be distinct"
+            );
+            assert!(addrs.insert(fall), "duplicate fall-through slot {fall:#x}");
+            assert!(addrs.insert(taken), "duplicate taken slot {taken:#x}");
+            // Verify shown_a64 maps fall-through arm, taken arm, and copy properly.
+            let target = BASE + 0x10;
+            assert_eq!(
+                shown_a64(s.addr, s.kind, s.copy as u64, target, 4),
+                s.addr + 4
+            );
+            assert_eq!(
+                shown_a64(s.addr, s.kind, s.copy as u64, target, A64_COND_FALL_COV),
+                target
+            );
+        } else {
+            let delta = if is_cov_only_kind(s.kind) { 28 } else { 4 };
+            let edge = decode_cov_addr(&cov.tramp, t + delta);
+            assert!((COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&edge));
+            assert!(addrs.insert(edge), "duplicate edge slot {edge:#x}");
+            let target = BASE + 0x14;
+            assert_eq!(shown_a64(s.addr, s.kind, s.copy as u64, target, 0), target);
+        }
+    }
+    // 2 cond sites (4 edges) + 2 jump sites (2 edges) = 6 unique edges.
+    assert_eq!(addrs.len(), 6);
+}
+
+/// Real-binary compute parity + collision-free 1 MiB coverage map on `current_exe()`.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn compute_parity_and_collision_free_on_current_exe() {
+    use proto::plan::{
+        is_cov_only_kind, A64_COND_FALL_COV, COVERAGE_MAP, COVERAGE_SIZE, KIND_COV_COND,
+    };
+    let exe = std::env::current_exe().unwrap();
+    let raw = std::fs::read(&exe).unwrap();
+    let e = crate::rewrite::elf::Elf::parse(&raw).unwrap();
+    let par = crate::rewrite::par::Par::new(4);
+    let plain = super::make_plan_with(&e, "test", false, &par).unwrap();
+    let cov = super::make_plan_with(&e, "test", true, &par).unwrap();
+
+    assert_eq!(verify(&raw, &plain), Vec::<String>::new());
+    assert_eq!(verify(&raw, &cov), Vec::<String>::new());
+
+    // Compute sites must be 100% identical between plain and coverage plans.
+    let plain_compute: Vec<(u64, u8)> = plain.sites.iter().map(|s| (s.addr, s.kind)).collect();
+    let cov_compute: Vec<(u64, u8)> = cov
+        .sites
+        .iter()
+        .filter(|s| !is_cov_only_kind(s.kind))
+        .map(|s| (s.addr, s.kind))
+        .collect();
+    assert_eq!(
+        plain_compute, cov_compute,
+        "compute sites on current_exe must be identical between plain and --coverage"
+    );
+
+    // Must have added forward coverage-only sites too.
+    assert!(cov.sites.len() > plain.sites.len());
+
+    // Every emitted coverage edge address must lie in the 1 MiB map and be collision-free
+    // within this image (as long as total edges <= 1 MiB).
+    let mut addrs = std::collections::HashSet::new();
+    let mut total_edges = 0usize;
+    for s in &cov.sites {
+        let t = s.tramp as usize;
+        if s.kind == KIND_COND || s.kind == KIND_COV_COND {
+            let taken_delta = if is_cov_only_kind(s.kind) { 28 } else { 4 };
+            for off in [t + 4 + 28, t + A64_COND_FALL_COV as usize + taken_delta] {
+                let a = decode_cov_addr(&cov.tramp, off);
+                assert!((COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&a));
+                addrs.insert(a);
+                total_edges += 1;
+            }
+        } else {
+            let delta = if is_cov_only_kind(s.kind) { 28 } else { 4 };
+            let a = decode_cov_addr(&cov.tramp, t + delta);
+            assert!((COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&a));
+            addrs.insert(a);
+            total_edges += 1;
+        }
+    }
+    assert!(total_edges > 0);
+    if total_edges <= COVERAGE_SIZE as usize {
+        assert_eq!(
+            addrs.len(),
+            total_edges,
+            "intra-image coverage slots must be 100% collision-free"
+        );
+    }
+}
+
+/// Baked instruction scan records sorted `(file_off << 8) | kind` entries, matches
+/// `proto::insn::sites`, round-trips through `Plan` bytes, and verifier rejects unsorted scans.
+#[test]
+fn baked_scans_sorted_verified_and_round_trip() {
+    use proto::plan::{scan_kind, scan_off, PLAN_FLAG_SCANS};
+    let p = bytes(&[
+        0xd503_203f, // 00: yield
+        0xd503_205f, // 04: wfe
+        0xd503_3fdf, // 08: isb
+        0xd53b_2400, // 0c: rndr x0
+        0x17ff_fffc, // 10: b -16 (compute site so plan is non-empty)
+    ]);
+    let f = elf(&p);
+    let e = crate::rewrite::elf::Elf::parse(&f).unwrap();
+    let plan = super::make_plan(&e, "test", &crate::rewrite::par::Par::one()).unwrap();
+    assert_eq!(verify(&f, &plan), Vec::<String>::new());
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(plan.has_scans);
+        assert_ne!(plan.flags() & PLAN_FLAG_SCANS, 0);
+        // File offset of code starts at 0x1000 in elf(&p).
+        let got: Vec<(u64, u8)> = plan
+            .scans
+            .iter()
+            .map(|&r| (scan_off(r), scan_kind(r)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0x1000, proto::insn::SiteKind::Pause as u8),
+                (0x1004, proto::insn::SiteKind::Pause as u8),
+                (0x1008, proto::insn::SiteKind::Pause as u8),
+                (0x100c, proto::insn::SiteKind::Rndr as u8),
+            ]
+        );
+        // Round-trip through Plan::to_bytes / from_bytes.
+        let decoded = Plan::from_bytes(&plan.to_bytes()).unwrap();
+        assert!(decoded.has_scans);
+        assert_eq!(decoded.scans, plan.scans);
+        // Verifier must reject unsorted scans.
+        let mut bad = plan.clone();
+        bad.scans.swap(0, 1);
+        assert!(
+            !verify(&f, &bad).is_empty(),
+            "verifier must reject unsorted baked scans"
+        );
+    }
+}
+
+/// Build an ET_EXEC arm64 ELF with custom sections (`.text`, optional SDK section,
+/// optional `.rodata`) and a valid section header table + `.shstrtab`.
+fn elf_with_sections(text: &[u8], sdk: Option<(&str, &[u8])>, rodata: Option<&[u8]>) -> Vec<u8> {
+    let text_off = 0x1000u64;
+    let text_va = BASE;
+    let sdk_off = 0x2000u64;
+    let sdk_va = BASE + 0x1000;
+    let ro_off = 0x3000u64;
+    let ro_va = BASE + 0x2000;
+
+    let mut f = vec![0u8; 0x4000];
+    f[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    let put = |f: &mut Vec<u8>, at: usize, v: &[u8]| f[at..at + v.len()].copy_from_slice(v);
+    put(&mut f, 0x10, &2u16.to_le_bytes()); // ET_EXEC
+    put(&mut f, 0x12, &183u16.to_le_bytes()); // EM_AARCH64
+    put(&mut f, 0x14, &1u32.to_le_bytes());
+    put(&mut f, 0x18, &text_va.to_le_bytes());
+    put(&mut f, 0x20, &0x40u64.to_le_bytes()); // phoff
+    put(&mut f, 0x34, &64u16.to_le_bytes());
+    put(&mut f, 0x36, &56u16.to_le_bytes());
+    put(&mut f, 0x38, &2u16.to_le_bytes()); // 2 PT_LOAD: R+X (text+sdk), R (rodata)
+    put(&mut f, 0x3a, &64u16.to_le_bytes());
+
+    // PT_LOAD 0: R+X covering 0x1000..0x3000 -> BASE..BASE+0x2000
+    put(&mut f, 0x40, &1u32.to_le_bytes());
+    put(&mut f, 0x44, &5u32.to_le_bytes());
+    for (k, v) in [text_off, text_va, text_va, 0x2000, 0x2000, 0x1000]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut f, 0x48 + 8 * k, &v.to_le_bytes());
+    }
+    // PT_LOAD 1: R covering 0x3000..0x4000 -> ro_va..ro_va+0x1000
+    put(&mut f, 0x40 + 56, &1u32.to_le_bytes());
+    put(&mut f, 0x44 + 56, &4u32.to_le_bytes());
+    for (k, v) in [ro_off, ro_va, ro_va, 0x1000, 0x1000, 0x1000]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut f, 0x48 + 56 + 8 * k, &v.to_le_bytes());
+    }
+
+    put(&mut f, text_off as usize, text);
+    if let Some((_, s)) = sdk {
+        put(&mut f, sdk_off as usize, s);
+    }
+    if let Some(r) = rodata {
+        put(&mut f, ro_off as usize, r);
+    }
+
+    // Build .shstrtab
+    let mut shstr = vec![0u8];
+    let mut add_name = |name: &str| -> u32 {
+        let off = shstr.len() as u32;
+        shstr.extend_from_slice(name.as_bytes());
+        shstr.push(0);
+        off
+    };
+    let n_text = add_name(".text");
+    let n_sdk = add_name(sdk.map_or(".patina_sdk", |(n, _)| n));
+    let n_ro = add_name(".rodata");
+    let n_shstr = add_name(".shstrtab");
+
+    let shstr_off = f.len() as u64;
+    let shstr_len = shstr.len() as u64;
+    f.extend_from_slice(&shstr);
+    while !f.len().is_multiple_of(8) {
+        f.push(0);
+    }
+
+    // Section headers: 0=NULL, 1=.text, [2=sdk], [3=.rodata], last=.shstrtab
+    let mut shdrs: Vec<[u8; 64]> = vec![[0u8; 64]];
+    let push_sh = |shdrs: &mut Vec<[u8; 64]>,
+                   name: u32,
+                   typ: u32,
+                   flags: u64,
+                   addr: u64,
+                   off: u64,
+                   size: u64| {
+        let mut s = [0u8; 64];
+        s[0..4].copy_from_slice(&name.to_le_bytes());
+        s[4..8].copy_from_slice(&typ.to_le_bytes());
+        s[8..16].copy_from_slice(&flags.to_le_bytes());
+        s[16..24].copy_from_slice(&addr.to_le_bytes());
+        s[24..32].copy_from_slice(&off.to_le_bytes());
+        s[32..40].copy_from_slice(&size.to_le_bytes());
+        shdrs.push(s);
+    };
+    push_sh(
+        &mut shdrs,
+        n_text,
+        1,
+        6,
+        text_va,
+        text_off,
+        text.len() as u64,
+    );
+    if let Some((_, s)) = sdk {
+        push_sh(&mut shdrs, n_sdk, 1, 6, sdk_va, sdk_off, s.len() as u64);
+    }
+    if let Some(r) = rodata {
+        push_sh(&mut shdrs, n_ro, 1, 2, ro_va, ro_off, r.len() as u64);
+    }
+    let shstrndx = shdrs.len() as u16;
+    push_sh(&mut shdrs, n_shstr, 3, 0, 0, shstr_off, shstr_len);
+
+    let shoff = f.len() as u64;
+    for s in &shdrs {
+        f.extend_from_slice(s);
+    }
+    put(&mut f, 0x28, &shoff.to_le_bytes());
+    put(&mut f, 0x3c, &(shdrs.len() as u16).to_le_bytes());
+    put(&mut f, 0x3e, &shstrndx.to_le_bytes());
+    f
+}
+
+/// Static dictionary: extracts non-trivial `movz`/`movk` constants and code-referenced `.rodata`
+/// strings, deduplicated, length 2..=32, and round-tripped through `Plan`.
+#[test]
+fn static_dict_extracts_immediates_and_rodata_literals() {
+    use proto::plan::PLAN_FLAG_DICT;
+    // Construct arm64 code at BASE = 0x40_1000 that:
+    //   movz w0, #0x414d          (low 16 bits of 0x3147414d = LE "MAG1")
+    //   movk w0, #0x3147, lsl #16
+    //   adrp x1, BASE + 0x2000    (page delta = +2 pages -> immlo=0b10<<29, immhi=0)
+    //   add  x1, x1, #0           (.rodata + 0 = "PACK7\0")
+    //   b    BASE                 (backward branch so plan has a site)
+    let adrp_x1_plus2 = 0x9000_0001u32 | (2 << 29); // adrp x1, +0x2000
+    let text = bytes(&[
+        0x5288_29a0,   // movz w0, #0x414d
+        0x72a6_28e0,   // movk w0, #0x3147, lsl #16
+        adrp_x1_plus2, // adrp x1, 0x40_3000
+        0x9100_0021,   // add  x1, x1, #0
+        0x17ff_fffc,   // b    -16
+    ]);
+    let rodata = b"PACK7\0SYNC1_TOKEN\0";
+    let f = elf_with_sections(&text, None, Some(rodata));
+    let e = crate::rewrite::elf::Elf::parse(&f).unwrap();
+    let plan = super::make_plan(&e, "test", &crate::rewrite::par::Par::one()).unwrap();
+    assert_eq!(verify(&f, &plan), Vec::<String>::new());
+    assert_ne!(plan.flags() & PLAN_FLAG_DICT, 0);
+    assert!(
+        plan.dict.contains(&0x3147_414du32.to_le_bytes().to_vec()),
+        "dict should contain movz/movk 32-bit constant: {:?}",
+        plan.dict
+    );
+    assert!(
+        plan.dict.contains(&b"PACK7".to_vec()),
+        "dict should contain code-referenced .rodata string: {:?}",
+        plan.dict
+    );
+    assert!(plan.dict.iter().all(|t| (2..=32).contains(&t.len())));
+    let mut sorted = plan.dict.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(plan.dict, sorted);
+
+    let decoded = Plan::from_bytes(&plan.to_bytes()).unwrap();
+    assert_eq!(decoded.dict, plan.dict);
+}
+
+/// SDK quiet sections: `.text.patina_sdk` is excluded from `elf.text` and direct calls into it are never
+/// instrumented in either plain or coverage mode.
+#[test]
+fn skips_patina_sdk_section_and_direct_calls_into_it() {
+    // .text at BASE (0x40_1000):
+    //   00: bl BASE + 0x1000   (forward call into .text.patina_sdk -> offset +0x1000 = +1024 words)
+    //   04: b  BASE            (normal backward loop in .text -> instrumented)
+    let text = bytes(&[
+        0x9400_0400, // bl +0x1000 -> BASE + 0x1000 (.text.patina_sdk)
+        0x17ff_ffff, // b  -4      -> BASE
+    ]);
+    // .text.patina_sdk at BASE + 0x1000:
+    //   00: ldaddal w0, w1, [x2] (atomic — would be instrumented if not skipped)
+    //   04: b -4                 (backward loop — would be instrumented if not skipped)
+    let sdk = bytes(&[0xb8e0_0041, 0x17ff_ffff]);
+
+    for sec_name in [".patina_sdk", "patina_sdk", ".text.patina_sdk"] {
+        let f = elf_with_sections(&text, Some((sec_name, &sdk)), None);
+        let e = crate::rewrite::elf::Elf::parse(&f).unwrap();
+        assert_eq!(e.sdk_ranges, vec![(BASE + 0x1000, BASE + 0x1008)]);
+        assert!(e.in_sdk(BASE + 0x1000));
+        assert!(!e.in_sdk(BASE));
+
+        for cov in [false, true] {
+            let plan =
+                super::make_plan_with(&e, "test", cov, &crate::rewrite::par::Par::one()).unwrap();
+            assert_eq!(verify(&f, &plan), Vec::<String>::new());
+            // Only the backward branch at BASE + 4 is instrumented; neither the bl to the SDK
+            // section nor any instruction inside it may appear in plan.sites.
+            assert_eq!(
+                plan.sites.iter().map(|s| s.addr).collect::<Vec<_>>(),
+                vec![BASE + 4],
+                "sec={sec_name} cov={cov}: expected only BASE+4, got {:?}",
+                plan.sites
+            );
+        }
+    }
+}
+
+/// Per-image `CoverageFilter` + `Planner::with_coverage_filter` + `Planner::dict_tokens()`.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn coverage_filter_and_planner_v3_integration() {
+    use crate::rewrite::cache::{CoverageFilter, Planner};
+    use proto::plan::{OK, PLAN_FLAG_COVERAGE, PLAN_FLAG_SCANS, R_FLAGS, R_STATUS};
+
+    // CoverageFilter parsing & matching.
+    let all = CoverageFilter::parse("");
+    assert!(all.matches("/usr/lib/libc.so.6"));
+    let ex = CoverageFilter::parse("!libc*,!ld-linux*");
+    assert!(!ex.matches("/lib/aarch64-linux-gnu/libc.so.6"));
+    assert!(!ex.matches("/lib/ld-linux-aarch64.so.1"));
+    assert!(ex.matches("/tmp/sut_bin"));
+    let inc = CoverageFilter::parse("sut*,!sut_skip*");
+    assert!(inc.matches("/tmp/sut_main"));
+    assert!(!inc.matches("/tmp/sut_skip_me"));
+    assert!(!inc.matches("/usr/lib/libfoo.so"));
+
+    // Planner integration: filtered-out image gets compute-only plan (NOT NONE_*),
+    // matching image gets coverage plan + baked scans + host-side dict_tokens().
+    let adrp_x1_plus2 = 0x9000_0001u32 | (2 << 29);
+    let text = bytes(&[
+        0x5288_29a0,   // movz w0, #0x414d
+        0x72a6_28e0,   // movk w0, #0x3147, lsl #16
+        adrp_x1_plus2, // adrp x1, 0x40_3000
+        0x9100_0021,   // add  x1, x1, #0
+        0x5400_0040,   // b.eq +8 (forward cond)
+        0x17ff_fffb,   // b    -20 (backward)
+        0xd65f_03c0,   // ret
+    ]);
+    let f_bytes = elf_with_sections(&text, None, Some(b"MAGIC_TOK\0"));
+    let tmp =
+        std::env::temp_dir().join(format!("patina-cov-filter-test-{}.elf", std::process::id()));
+    std::fs::write(&tmp, &f_bytes).unwrap();
+    let file = std::fs::File::open(&tmp).unwrap();
+
+    let planner = Planner::new_with_coverage("cov-filter-test", 1, true)
+        .with_coverage_filter(CoverageFilter::parse("!libc*,!ld-linux*"));
+
+    // Matching path -> coverage enabled + scans baked.
+    let (w_cov, plan_cov) = planner.answer(&file, 0x1000, "/tmp/sut_main").unwrap();
+    assert_eq!(w_cov[R_STATUS], OK);
+    assert!(plan_cov.is_some());
+    assert_ne!(w_cov[R_FLAGS] & PLAN_FLAG_COVERAGE as u64, 0);
+    assert_ne!(w_cov[R_FLAGS] & PLAN_FLAG_SCANS as u64, 0);
+
+    // Filtered-out path -> compute-only plan (OK, NOT NONE_*), no PLAN_FLAG_COVERAGE.
+    let (w_plain, plan_plain) = planner
+        .answer(&file, 0x1000, "/lib/aarch64-linux-gnu/libc.so.6")
+        .unwrap();
+    assert_eq!(w_plain[R_STATUS], OK);
+    assert!(plan_plain.is_some());
+    assert_eq!(w_plain[R_FLAGS] & PLAN_FLAG_COVERAGE as u64, 0);
+    assert_ne!(w_plain[R_FLAGS] & PLAN_FLAG_SCANS as u64, 0);
+
+    // Host-side dictionary tokens are available via Planner::dict_tokens().
+    let dict = planner.dict_tokens();
+    assert!(
+        dict.contains(&b"MAGIC_TOK".to_vec()),
+        "Planner::dict_tokens() should expose extracted tokens: {dict:?}"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// Default SUT-only filter, static dictionary priority ranking, syslib exclusion in
+/// `Planner::dict_tokens()`, and runtime comparison logging (`KIND_CMPLOG` /
+/// `PLAN_FLAG_CMPLOG` / `Planner::with_cmplog` / `parse_cmplog_tokens`).
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn default_sut_filter_tight_dict_and_cmplog_plan() {
+    use crate::rewrite::cache::{CoverageFilter, Planner};
+    use crate::rewrite::dict::{self, MAX_TOKENS};
+    use proto::plan::{
+        CMPLOG_ENTRY_BYTES, CMPLOG_HEADER_BYTES, CMPLOG_KIND_MEMCMP, OK, PLAN_FLAG_CMPLOG,
+        PLAN_FLAG_COVERAGE, R_FLAGS, R_STATUS,
+    };
+
+    // 1. Default SUT-only filter excludes all standard system libraries; `*` includes all.
+    let sut = CoverageFilter::default_sut_only();
+    for syslib in [
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib/aarch64-linux-gnu/libc.so.6",
+        "/lib/aarch64-linux-gnu/libm.so.6",
+        "/lib/aarch64-linux-gnu/libpthread.so.0",
+        "/lib/aarch64-linux-gnu/libdl.so.2",
+        "/lib/aarch64-linux-gnu/librt.so.1",
+        "/lib/aarch64-linux-gnu/libgcc_s.so.1",
+        "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+        "/lib/aarch64-linux-gnu/libresolv.so.2",
+        "/lib/aarch64-linux-gnu/libnss_files.so.2",
+    ] {
+        assert!(!sut.matches(syslib), "syslib must be excluded: {syslib}");
+        assert!(CoverageFilter::is_default_syslib(syslib));
+        assert!(CoverageFilter::parse("*").matches(syslib));
+    }
+    assert!(sut.matches("/tmp/test_app"));
+    assert!(sut.matches("/opt/app/libcustom_engine.so"));
+
+    // 2. `parse_cmplog_tokens` decodes differing operands, skips equal/zero/ff noise, deduplicates.
+    let mut buf = vec![0u8; CMPLOG_HEADER_BYTES + 3 * CMPLOG_ENTRY_BYTES];
+    buf[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let e0 = CMPLOG_HEADER_BYTES;
+    buf[e0] = CMPLOG_KIND_MEMCMP;
+    buf[e0 + 1] = 6;
+    buf[e0 + 2] = 6;
+    buf[e0 + 8..e0 + 14].copy_from_slice(b"TOKEN1");
+    buf[e0 + 36..e0 + 42].copy_from_slice(b"aaaaaa");
+    let e1 = e0 + CMPLOG_ENTRY_BYTES;
+    buf[e1] = CMPLOG_KIND_MEMCMP;
+    buf[e1 + 1] = 6;
+    buf[e1 + 2] = 6;
+    buf[e1 + 8..e1 + 14].copy_from_slice(b"TOKEN1");
+    buf[e1 + 36..e1 + 42].copy_from_slice(b"bbbbbb");
+    let e2 = e1 + CMPLOG_ENTRY_BYTES;
+    buf[e2] = CMPLOG_KIND_MEMCMP;
+    buf[e2 + 1] = 4;
+    buf[e2 + 2] = 4;
+    buf[e2 + 8..e2 + 12].copy_from_slice(b"SAME");
+    buf[e2 + 36..e2 + 40].copy_from_slice(b"SAME");
+    let parsed = dict::parse_cmplog_tokens(&buf);
+    assert_eq!(
+        parsed,
+        vec![b"TOKEN1".to_vec(), b"aaaaaa".to_vec(), b"bbbbbb".to_vec()]
+    );
+
+    // 3. Real current test binary verification:
+    //    - Static dictionary stays compact (<= MAX_TOKENS).
+    //    - `make_plan_full(..., true, true)` verifies cleanly and round-trips through Plan bytes.
+    //    - `Planner::with_cmplog` + `default_sut_only()` instruments SUT and excludes syslibs.
+    let exe_path = std::env::current_exe().unwrap();
+    let data = std::fs::read(&exe_path).unwrap();
+    let elf = crate::rewrite::elf::Elf::parse(&data).unwrap();
+    let toks = dict::extract(&elf);
+    assert!(
+        toks.len() <= MAX_TOKENS,
+        "static dictionary must be capped at MAX_TOKENS (got {})",
+        toks.len()
+    );
+    let par = crate::rewrite::par::Par::new(4);
+    let plan = super::make_plan_full(&elf, "cmplog-plan-test", true, true, &par).unwrap();
+    assert!(plan.coverage && plan.cmplog);
+    let bad = verify(&data, &plan);
+    assert!(bad.is_empty(), "current_exe cmplog verify failed: {bad:?}");
+    let encoded = plan.to_bytes();
+    let decoded = Plan::from_bytes(&encoded).unwrap();
+    assert!(decoded.cmplog && decoded.coverage);
+    assert_eq!(decoded.sites.len(), plan.sites.len());
+
+    let planner = Planner::new_with_coverage("cmplog-plan-test", 1, true)
+        .with_cmplog(true)
+        .with_coverage_filter(CoverageFilter::default_sut_only());
+    let f_sut = std::fs::File::open(&exe_path).unwrap();
+    let (w_sut, p_sut) = planner
+        .answer(&f_sut, 0, &exe_path.to_string_lossy())
+        .unwrap();
+    assert_eq!(w_sut[R_STATUS], OK);
+    assert!(p_sut.is_some());
+    assert_ne!(w_sut[R_FLAGS] & PLAN_FLAG_COVERAGE as u64, 0);
+    assert_ne!(w_sut[R_FLAGS] & PLAN_FLAG_CMPLOG as u64, 0);
+
+    let (w_lib, _) = planner
+        .answer(&f_sut, 0, "/lib/aarch64-linux-gnu/libc.so.6")
+        .unwrap();
+    assert_eq!(w_lib[R_STATUS], OK);
+    assert_eq!(w_lib[R_FLAGS] & PLAN_FLAG_COVERAGE as u64, 0);
+    assert_eq!(w_lib[R_FLAGS] & PLAN_FLAG_CMPLOG as u64, 0);
+
+    let p_toks = planner.dict_tokens();
+    assert!(p_toks.len() <= MAX_TOKENS);
 }

@@ -59,7 +59,8 @@
 #define PATINA_HELLO_BUGGIFY (1L << 16)
 
 enum { PATINA_OP_HELLO = 1, PATINA_OP_ASSERT, PATINA_OP_BUGGIFY, PATINA_OP_KNOB,
-       PATINA_OP_DELAY, PATINA_OP_MARK, PATINA_OP_DECLARE, PATINA_OP_CONTROL = 10 };
+       PATINA_OP_DELAY, PATINA_OP_MARK, PATINA_OP_DECLARE, PATINA_OP_CONTROL = 10,
+       PATINA_OP_QUIET_BEGIN = 13, PATINA_OP_QUIET_END = 14 };
 enum { PATINA_KIND_ALWAYS = 1, PATINA_KIND_SOMETIMES, PATINA_KIND_REACHABLE,
        PATINA_KIND_BUGGIFY, PATINA_KIND_KNOB, PATINA_KIND_DELAY, PATINA_KIND_UNREACHABLE };
 
@@ -72,11 +73,21 @@ enum { PATINA_KIND_ALWAYS = 1, PATINA_KIND_SOMETIMES, PATINA_KIND_REACHABLE,
 #define PATINA__HELD 2
 #define PATINA__NEVER 4
 
+/* Place SDK helpers in a dedicated non-inlined section that Patina's rewriter skips so
+ * observation calls never perturb the deterministic compute-point schedule. */
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#define PATINA__SDK_FN __attribute__((noinline, unused, section(".patina_sdk")))
+#elif defined(__GNUC__) || defined(__clang__)
+#define PATINA__SDK_FN __attribute__((unused))
+#else
+#define PATINA__SDK_FN
+#endif
+
 /* 0: not asked yet; 1: under Patina; 2: not. Shared by every translation unit. */
 __attribute__((weak)) int patina__state;
 __attribute__((weak)) int patina__buggify;
 
-static inline long patina__sys(long op, const void *p, unsigned long len) {
+static PATINA__SDK_FN long patina__sys(long op, const void *p, unsigned long len) {
 #if defined(__x86_64__) && defined(__linux__)
     long r;
     __asm__ volatile("syscall" : "=a"(r) : "a"((long)PATINA_SYSCALL), "D"(op), "S"(p), "d"(len)
@@ -95,38 +106,77 @@ static inline long patina__sys(long op, const void *p, unsigned long len) {
 #endif
 }
 
-static inline int patina_is_simulated(void) {
-    if (__builtin_expect(patina__state == 0, 0)) {
-        long r = patina__sys(PATINA_OP_HELLO, 0, 0);
-        int ok = r >= 0 && (r & 0xffff) == PATINA_VERSION;
-        if (r >= 0 && !ok) {
-#if defined(__x86_64__) && defined(__linux__)
-            static const char m[] = "patina: unknown SDK protocol version; the SDK is inert\n";
-            long w;
-            __asm__ volatile("syscall" : "=a"(w) : "a"(1L), "D"(2L), "S"(m), "d"(sizeof m - 1)
-                             : "rcx", "r11", "memory");
-            (void)w;
-#elif defined(__aarch64__) && defined(__linux__)
-            static const char m[] = "patina: unknown SDK protocol version; the SDK is inert\n";
-            register long x8 __asm__("x8") = 64; /* write */
-            register long x0 __asm__("x0") = 2;
-            register const char *x1 __asm__("x1") = m;
-            register unsigned long x2 __asm__("x2") = sizeof m - 1;
-            __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+/* In-section byte loops (compiler barrier prevents lowering to libc strlen/memcpy calls). */
+static PATINA__SDK_FN size_t patina__strlen(const char *s, size_t max) {
+    size_t n = 0;
+    while (n < max && s[n] != '\0') {
+        n++;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(n) :: "memory");
 #endif
-        }
-        patina__buggify = ok && (r & PATINA_HELLO_BUGGIFY) != 0;
-        patina__state = ok ? 1 : 2;
     }
+    return n;
+}
+
+static PATINA__SDK_FN void patina__memcpy(void *dst, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(i) :: "memory");
+#endif
+    }
+}
+
+static PATINA__SDK_FN int patina__hello(void) {
+    long r = patina__sys(PATINA_OP_HELLO, 0, 0);
+    int ok = r >= 0 && (r & 0xffff) == PATINA_VERSION;
+    if (r >= 0 && !ok) {
+#if defined(__x86_64__) && defined(__linux__)
+        static const char m[] = "patina: unknown SDK protocol version; the SDK is inert\n";
+        long w;
+        __asm__ volatile("syscall" : "=a"(w) : "a"(1L), "D"(2L), "S"(m), "d"(sizeof m - 1)
+                         : "rcx", "r11", "memory");
+        (void)w;
+#elif defined(__aarch64__) && defined(__linux__)
+        static const char m[] = "patina: unknown SDK protocol version; the SDK is inert\n";
+        register long x8 __asm__("x8") = 64; /* write */
+        register long x0 __asm__("x0") = 2;
+        register const char *x1 __asm__("x1") = m;
+        register unsigned long x2 __asm__("x2") = sizeof m - 1;
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+#endif
+    }
+    patina__buggify = ok && (r & PATINA_HELLO_BUGGIFY) != 0;
+    patina__state = ok ? 1 : 2;
+    return ok;
+}
+
+static inline int patina_is_simulated(void) {
+    if (__builtin_expect(patina__state == 0, 0))
+        return patina__hello();
     return patina__state == 1;
 }
 
+/* Suspend / resume Patina's compute-point cell while formatting observation payloads (e.g.
+ * snprintf) so instrumentation never perturbs the deterministic schedule. Nestable. */
+static PATINA__SDK_FN void patina_quiet_begin(void) {
+    if (patina_is_simulated())
+        patina__sys(PATINA_OP_QUIET_BEGIN, 0, 0);
+}
+
+static PATINA__SDK_FN void patina_quiet_end(void) {
+    if (patina__state == 1)
+        patina__sys(PATINA_OP_QUIET_END, 0, 0);
+}
+
 /* One call: header, label, text. Returns the answer, or -errno. `a` is read back (a knob). */
-static inline long patina__call(long op, int kind, int cond, const char *label, const char *text,
-                                int64_t *a, int64_t b, int64_t c) {
+static PATINA__SDK_FN long patina__call(long op, int kind, int cond, const char *label,
+                                        const char *text, int64_t *a, int64_t b, int64_t c) {
     unsigned char buf[32 + PATINA_LABEL_MAX + PATINA_TEXT_MAX];
-    size_t ll = strlen(label), tl = text ? strlen(text) : 0;
-    if (ll > PATINA_LABEL_MAX) ll = PATINA_LABEL_MAX;
+    size_t ll = patina__strlen(label, PATINA_LABEL_MAX);
+    size_t tl = text ? patina__strlen(text, PATINA_TEXT_MAX + 1) : 0;
     if (tl > PATINA_TEXT_MAX) { /* cut on a UTF-8 character boundary */
         tl = PATINA_TEXT_MAX;
         while (tl > 0 && ((unsigned char)text[tl] & 0xC0) == 0x80) tl--;
@@ -136,47 +186,47 @@ static inline long patina__call(long op, int kind, int cond, const char *label, 
     uint32_t t32 = (uint32_t)tl;
     buf[0] = (unsigned char)kind;
     buf[1] = (unsigned char)(cond != 0);
-    memcpy(buf + 2, &l16, 2);
-    memcpy(buf + 4, &t32, 4);
-    memcpy(buf + 8, w, 24);
-    memcpy(buf + 32, label, ll);
-    if (tl) memcpy(buf + 32 + ll, text, tl);
+    patina__memcpy(buf + 2, &l16, 2);
+    patina__memcpy(buf + 4, &t32, 4);
+    patina__memcpy(buf + 8, w, 24);
+    patina__memcpy(buf + 32, label, ll);
+    if (tl) patina__memcpy(buf + 32 + ll, text, tl);
     long r = patina__sys(op, buf, 32 + ll + tl);
-    if (a && r == 0) memcpy(a, buf + 8, 8);
+    if (a && r == 0) patina__memcpy(a, buf + 8, 8);
     return r;
 }
 
-static inline void patina__assert(unsigned char *site, int kind, int cond, const char *label,
-                                  const char *detail) {
+static PATINA__SDK_FN void patina__assert(unsigned char *site, int kind, int cond,
+                                          const char *label, const char *detail) {
     if (!patina_is_simulated()) return;
     *site |= PATINA__EVAL | (cond ? PATINA__HELD : 0);
     patina__call(PATINA_OP_ASSERT, kind, cond, label, cond ? 0 : detail, 0, 0, 0);
 }
 
-static inline int patina__point(unsigned char *site, int op, int kind, const char *label,
-                                int64_t a) {
+static PATINA__SDK_FN int patina__point(unsigned char *site, int op, int kind, const char *label,
+                                        int64_t a) {
     if (!patina_is_simulated() || !patina__buggify || (*site & PATINA__NEVER)) return 0;
     long r = patina__call(op, kind, 0, label, 0, &a, 0, 0);
     if (r == PATINA_NEVER) *site |= PATINA__NEVER;
     return r == 1;
 }
 
-static inline int64_t patina__knob(const char *label, int64_t def, int64_t lo, int64_t hi) {
+static PATINA__SDK_FN int64_t patina__knob(const char *label, int64_t def, int64_t lo, int64_t hi) {
     if (!patina_is_simulated() || !patina__buggify) return def;
     int64_t v = def;
     return patina__call(PATINA_OP_KNOB, PATINA_KIND_KNOB, 0, label, 0, &v, lo, hi) == 0 ? v : def;
 }
 
 /* A named point in the run's log. */
-static inline void patina_mark(const char *label) {
+static PATINA__SDK_FN void patina_mark(const char *label) {
     if (patina_is_simulated())
         patina__call(PATINA_OP_MARK, PATINA_KIND_REACHABLE, 0, label, 0, 0, 0, 0);
 }
 
 /* A control call (the words above). Unlike the macros it is a call each time. */
-static inline long patina_control(const char *words) {
+static PATINA__SDK_FN long patina_control(const char *words) {
     if (!patina_is_simulated()) return -38;
-    size_t n = strlen(words);
+    size_t n = patina__strlen(words, PATINA_TEXT_MAX + 1);
     if (n > PATINA_TEXT_MAX) return -22;
     long r;
     /* -EINTR: a signal ended settle's wait (its handler has run); ask again. */
@@ -267,5 +317,8 @@ static inline long patina_control(const char *words) {
         PATINA__SITE(PATINA_KIND_KNOB, label);                                                 \
         patina__state == 2 ? (int64_t)(def) : patina__knob(label, (def), (lo), (hi));          \
     })
+
+#define PATINA_QUIET_BEGIN() patina_quiet_begin()
+#define PATINA_QUIET_END() patina_quiet_end()
 
 #endif

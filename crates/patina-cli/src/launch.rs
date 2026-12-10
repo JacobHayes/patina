@@ -17,11 +17,12 @@ use proto::layout::*;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering::*;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The in-guest runtime, built by `build.rs`.
 static RT: &[u8] = include_bytes!(env!("PATINA_RT_EMBED"));
@@ -755,7 +756,8 @@ pub struct Start<'a> {
     pub shm: std::os::fd::RawFd,
     /// The run's plans, with load-time points (`launcher::plans`).
     pub planner: Option<std::sync::Arc<crate::launcher::plans::Planner>>,
-    /// Shared 64 KiB edge-coverage bitmap (`FD_COVERAGE`), one memfd per run when `--coverage` is set.
+    /// Shared edge-coverage bitmap (`FD_COVERAGE`, `proto::plan::COVERAGE_SIZE` bytes), one memfd
+    /// per run when `--coverage` is set.
     pub coverage: Option<std::os::fd::RawFd>,
 }
 
@@ -767,7 +769,8 @@ pub fn shm_carrier() -> Res<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The 64 KiB shared coverage bitmap memfd (`FD_COVERAGE`), made once per run.
+/// The shared coverage bitmap memfd (`FD_COVERAGE`, `proto::plan::COVERAGE_SIZE` bytes), made once
+/// per run.
 pub fn coverage_carrier() -> Res<OwnedFd> {
     let n = CString::new("patina-cov").unwrap();
     let fd = cvt_i(unsafe { libc::memfd_create(n.as_ptr(), libc::MFD_CLOEXEC) })
@@ -1161,6 +1164,721 @@ fn make_userns(uid: u32, gid: u32) -> Result<OwnedFd, String> {
     res
 }
 
+/// Whether ephemeral (`out: null`) batch runs use worker-reused memfds and skip
+/// `/work` start/end walks. Set `PATINA_NO_MEMFD_RUN=1` to force disk mode for
+/// digest-parity verification.
+pub fn memfd_runs_enabled() -> bool {
+    std::env::var_os("PATINA_NO_MEMFD_RUN").is_none()
+}
+
+/// Whether `ScanTab` entries are carried across batch jobs per worker.
+/// Set `PATINA_NO_SCAN_CACHE=1` to disable for digest-parity verification.
+pub fn scan_cache_enabled() -> bool {
+    std::env::var_os("PATINA_NO_SCAN_CACHE").is_none()
+}
+
+/// Whether the post-loader zygote fast path (`patina-rt --zygote`) is enabled inside
+/// persistent `SandboxWorker` processes. Set `PATINA_NO_ZYGOTE=1` to force normal `worker_pid1`
+/// boot for digest-parity verification.
+pub fn zygote_enabled() -> bool {
+    std::env::var_os("PATINA_NO_ZYGOTE").is_none()
+}
+
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_val(b[2 * i])?;
+        let lo = hex_val(b[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn coverage_filter_hash(filter: Option<&str>) -> u64 {
+    proto::rec::hash_bytes(0x636f_7666, filter.unwrap_or("").as_bytes())
+}
+
+/// True when a single-boot `out: null` run can execute entirely in worker-reused memfds
+/// without creating a run directory on disk.
+pub fn ephemeral_eligible(o: &Opts) -> bool {
+    memfd_runs_enabled()
+        && o.cfg.machines.is_empty()
+        && o.cfg.check.is_none()
+        && o.plan.faults.crash_kind == proto::faults::CRASH_NONE
+        && !o.cfg.observe
+        && o.cfg.profile_cpu_interval == 0
+        && o.cfg.debug_at.is_none()
+}
+
+fn recv_plan_req(fd: RawFd) -> std::io::Result<Option<(u64, String, Option<File>)>> {
+    let mut buf = [0u8; 16 + 4096];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut _,
+        iov_len: buf.len(),
+    };
+    let mut cbuf = [0u64; 8];
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &mut iov;
+    m.msg_iovlen = 1;
+    m.msg_control = cbuf.as_mut_ptr() as *mut _;
+    m.msg_controllen = std::mem::size_of_val(&cbuf) as _;
+    let r = unsafe { libc::recvmsg(fd, &mut m, libc::MSG_CMSG_CLOEXEC) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if r == 0 {
+        return Ok(None);
+    }
+    let mut got = None;
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let n = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                let p = libc::CMSG_DATA(c) as *const i32;
+                for i in 0..n {
+                    let f = File::from_raw_fd(std::ptr::read_unaligned(p.add(i)));
+                    if got.is_none() {
+                        got = Some(f);
+                    }
+                }
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+    }
+    let r = r as usize;
+    if r < 16 || buf[..8] != proto::plan::REQUEST {
+        return Ok(Some((0, String::new(), None)));
+    }
+    let off = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let path = String::from_utf8_lossy(&buf[16..r]).to_string();
+    Ok(Some((off, path, got)))
+}
+
+fn reply_plan(fd: RawFd, w: &[u64; proto::plan::REPLY_WORDS], plan: Option<&File>) {
+    let mut bytes = [0u8; 8 * proto::plan::REPLY_WORDS];
+    for (i, v) in w.iter().enumerate() {
+        bytes[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut _,
+        iov_len: bytes.len(),
+    };
+    let mut cbuf = [0u64; 4];
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &mut iov;
+    m.msg_iovlen = 1;
+    if let Some(f) = plan {
+        m.msg_control = cbuf.as_mut_ptr() as *mut _;
+        m.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&m);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut i32, f.as_raw_fd());
+        }
+    }
+    unsafe { libc::sendmsg(fd, &m, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+}
+
+struct BrokerPhase {
+    planner: Option<Arc<crate::launcher::plans::Planner>>,
+    planning: *const std::sync::atomic::AtomicU64,
+    busy: bool,
+}
+
+// SAFETY: `planning` points into the worker's `MAP_SHARED` `Ctl` mapping (`AtomicU64`),
+// only accessed while the worker owns it and synchronized by `BrokerState::phase`.
+unsafe impl Send for BrokerPhase {}
+
+struct BrokerState {
+    phase: Mutex<BrokerPhase>,
+    idle: Condvar,
+}
+
+/// Persistent plan broker thread + `SOCK_SEQPACKET` pair reused across batch jobs.
+struct PersistentBroker {
+    cpu: usize,
+    sandbox_end: OwnedFd,
+    our_end: OwnedFd,
+    state: Arc<BrokerState>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PersistentBroker {
+    fn start(cpu: usize) -> Res<Self> {
+        let (sandbox_end, our_end) = crate::launcher::plans::pair()?;
+        let fd = our_end.as_raw_fd();
+        let state = Arc::new(BrokerState {
+            phase: Mutex::new(BrokerPhase {
+                planner: None,
+                planning: std::ptr::null(),
+                busy: false,
+            }),
+            idle: Condvar::new(),
+        });
+        let st = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("patina-plans".into())
+            .spawn(move || {
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(cpu, &mut set);
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                }
+                let mut token = 0u64;
+                loop {
+                    let (off, path, file) = match recv_plan_req(fd) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    };
+                    let (planner, planning) = {
+                        let mut p = st.phase.lock().unwrap();
+                        p.busy = true;
+                        (p.planner.clone(), p.planning)
+                    };
+                    let mut w = [0u64; proto::plan::REPLY_WORDS];
+                    let reply_data = match (file, planner) {
+                        (Some(file), Some(planner)) => {
+                            token += 1;
+                            let size = file.metadata().map_or(0, |m| m.len());
+                            let budget = crate::rewrite::cache::planning_budget(size).as_secs();
+                            if !planning.is_null() {
+                                unsafe {
+                                    (*planning).store(
+                                        crate::sup::stall::planning_word(token, budget),
+                                        Relaxed,
+                                    );
+                                }
+                            }
+                            let answer = planner.answer(&file, off, &path);
+                            if !planning.is_null() {
+                                unsafe { (*planning).store(0, Relaxed) };
+                            }
+                            match answer {
+                                Ok((words, plan)) => (words, plan),
+                                Err(e) => {
+                                    eprintln!("patina: plan of {path}: {e}");
+                                    w[proto::plan::R_STATUS] = (-(libc::EIO as i64)) as u64;
+                                    (w, None)
+                                }
+                            }
+                        }
+                        (None, _) => {
+                            w[proto::plan::R_STATUS] = (-(libc::EINVAL as i64)) as u64;
+                            (w, None)
+                        }
+                        (_, None) => {
+                            w[proto::plan::R_STATUS] = (-(libc::EIO as i64)) as u64;
+                            (w, None)
+                        }
+                    };
+                    let mut p = st.phase.lock().unwrap();
+                    if p.planner.is_some() {
+                        reply_plan(fd, &reply_data.0, reply_data.1.as_ref());
+                    }
+                    p.busy = false;
+                    st.idle.notify_all();
+                }
+            })
+            .map_err(|e| format!("plan broker thread: {e}"))?;
+        Ok(Self {
+            cpu,
+            sandbox_end,
+            our_end,
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    fn sandbox_fd(&self) -> RawFd {
+        self.sandbox_end.as_raw_fd()
+    }
+
+    fn begin(
+        &self,
+        planner: Arc<crate::launcher::plans::Planner>,
+        planning: *const std::sync::atomic::AtomicU64,
+    ) {
+        let mut p = self.state.phase.lock().unwrap();
+        p.planner = Some(planner);
+        p.planning = planning;
+    }
+
+    /// End the active job and wait for any in-flight `planner.answer` to finish.
+    /// Returns `true` if the socket pair is clean and reusable for the next job.
+    fn end(&self) -> bool {
+        let mut p = self.state.phase.lock().unwrap();
+        p.planner = None;
+        p.planning = std::ptr::null();
+        while p.busy {
+            p = self.state.idle.wait(p).unwrap();
+        }
+        drop(p);
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.sandbox_end.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.our_end.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 0) };
+        r == 0 && pfds[0].revents == 0 && pfds[1].revents == 0
+    }
+}
+
+impl Drop for PersistentBroker {
+    fn drop(&mut self) {
+        {
+            let mut p = self.state.phase.lock().unwrap();
+            p.planner = None;
+            p.planning = std::ptr::null();
+        }
+        unsafe { libc::shutdown(self.our_end.as_raw_fd(), libc::SHUT_RDWR) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct BrokerGuard<'a> {
+    slot: &'a mut Option<PersistentBroker>,
+    force_drop: bool,
+}
+
+impl<'a> BrokerGuard<'a> {
+    fn new(slot: &'a mut Option<PersistentBroker>) -> Self {
+        Self {
+            slot,
+            force_drop: false,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.force_drop = true;
+    }
+}
+
+impl Drop for BrokerGuard<'_> {
+    fn drop(&mut self) {
+        let clean = self.slot.as_ref().is_some_and(|b| b.end());
+        if self.force_drop || !clean {
+            *self.slot = None;
+        }
+    }
+}
+
+fn alloc_empty_scan_tab() -> Box<proto::ctl::ScanTab> {
+    let layout = std::alloc::Layout::new::<proto::ctl::ScanTab>();
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut proto::ctl::ScanTab };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(ptr) }
+}
+
+fn make_memfd(name: &str) -> Res<OwnedFd> {
+    let n = CString::new(name).unwrap();
+    let fd = cvt_i(unsafe { libc::memfd_create(n.as_ptr(), libc::MFD_CLOEXEC) })
+        .map_err(|e| format!("memfd {name}: {e}"))?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn reset_memfd_empty(fd: RawFd, name: &str) -> Res<()> {
+    cvt_i(unsafe { libc::ftruncate(fd, 0) }).map_err(|e| format!("ftruncate {name}: {e}"))?;
+    if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+        return Err(format!("lseek {name}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn reset_sized_memfd(fd: RawFd, size: usize, name: &str) -> Res<()> {
+    // `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` discards only dirty tmpfs pages in O(dirty)
+    // without touching untouched pages or resizing the file under an active `MAP_SHARED` mapping.
+    let r = unsafe {
+        libc::fallocate(
+            fd,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            0,
+            size as i64,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    cvt_i(unsafe { libc::ftruncate(fd, 0) }).map_err(|e| format!("ftruncate {name} 0: {e}"))?;
+    cvt_i(unsafe { libc::ftruncate(fd, size as i64) })
+        .map_err(|e| format!("ftruncate {name}: {e}"))?;
+    Ok(())
+}
+
+fn page_round_up(n: usize) -> usize {
+    let p = PAGE as usize;
+    (n.max(p) + p - 1) & !(p - 1)
+}
+
+fn dup_cloexec_file(fd: RawFd, name: &str) -> Res<File> {
+    let d = cvt_i(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) })
+        .map_err(|e| format!("dup {name}: {e}"))?;
+    Ok(unsafe { File::from_raw_fd(d) })
+}
+
+fn read_fd_string(fd: RawFd, max_bytes: usize) -> String {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_size <= 0 {
+        return String::new();
+    }
+    let len = (st.st_size as usize).min(max_bytes);
+    let mut buf = vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        let r =
+            unsafe { libc::pread(fd, buf[done..].as_mut_ptr().cast(), len - done, done as i64) };
+        if r <= 0 {
+            break;
+        }
+        done += r as usize;
+    }
+    buf.truncate(done);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn fd_size(fd: RawFd) -> u64 {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_size > 0 {
+        st.st_size as u64
+    } else {
+        0
+    }
+}
+
+/// Persistent per-worker state for `patina batch` (owned by one batch worker thread):
+/// - reusable `SandboxWorker` (including `--coverage`)
+/// - persistent plan `Broker` thread + socket pair
+/// - reusable memfds + persistent mappings for `ctl`, `boundary.log`, `oplog.*`, `sandbox.log`,
+///   stdio, `shm`, and `coverage`
+/// - carried `ScanTab` across jobs
+pub struct BatchWorker {
+    sandbox: Option<sandbox::SandboxWorker>,
+    broker: Option<PersistentBroker>,
+    ctl_fd: Option<OwnedFd>,
+    ctl_ptr: *mut u8,
+    log_fd: Option<OwnedFd>,
+    log_ptr: *mut u8,
+    log_map_cap: usize,
+    log_file_cap: u64,
+    last_log_len: usize,
+    log_dirty: bool,
+    opmeta_fd: Option<OwnedFd>,
+    opdata_fd: Option<OwnedFd>,
+    sandbox_log_fd: Option<OwnedFd>,
+    stdin_empty_fd: Option<OwnedFd>,
+    stdout_fd: Option<OwnedFd>,
+    stderr_fd: Option<OwnedFd>,
+    shm_fd: Option<OwnedFd>,
+    cov_fd: Option<OwnedFd>,
+    cov_ptr: *mut u8,
+    cmplog_fd: Option<OwnedFd>,
+    cmplog_ptr: *mut u8,
+    restore_fd: Option<OwnedFd>,
+    scan_cache: Box<proto::ctl::ScanTab>,
+    scan_cache_flags: Option<(u64, u64)>,
+}
+
+// SAFETY: `BatchWorker` exclusively owns its `MAP_SHARED` mappings and file descriptors.
+unsafe impl Send for BatchWorker {}
+
+impl Default for BatchWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BatchWorker {
+    pub fn new() -> Self {
+        Self {
+            sandbox: None,
+            broker: None,
+            ctl_fd: None,
+            ctl_ptr: std::ptr::null_mut(),
+            log_fd: None,
+            log_ptr: std::ptr::null_mut(),
+            log_map_cap: 0,
+            log_file_cap: 0,
+            last_log_len: 0,
+            log_dirty: false,
+            opmeta_fd: None,
+            opdata_fd: None,
+            sandbox_log_fd: None,
+            stdin_empty_fd: None,
+            stdout_fd: None,
+            stderr_fd: None,
+            shm_fd: None,
+            cov_fd: None,
+            cov_ptr: std::ptr::null_mut(),
+            cmplog_fd: None,
+            cmplog_ptr: std::ptr::null_mut(),
+            restore_fd: None,
+            scan_cache: alloc_empty_scan_tab(),
+            scan_cache_flags: None,
+        }
+    }
+
+    /// Slice of the last ephemeral boot's `boundary.log` (`&[u8]` up to `log_len`), mapped
+    /// directly from the worker's reused memfd (zero disk I/O / zero allocation).
+    /// Valid until the next boot on this `BatchWorker`. Returns `&[]` if the last boot ran in
+    /// disk mode or wrote 0 bytes.
+    pub fn boundary_log(&self) -> &[u8] {
+        if self.log_ptr.is_null() || self.last_log_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.log_ptr, self.last_log_len) }
+        }
+    }
+
+    /// Slice of the worker's persistently mmapped coverage bitmap (`COVERAGE_SIZE` bytes).
+    /// Returns `&[]` if the coverage memfd has not been created yet.
+    pub fn coverage_bytes(&self) -> &[u8] {
+        if self.cov_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.cov_ptr, proto::plan::COVERAGE_SIZE as usize) }
+        }
+    }
+
+    /// Ensure and return the worker's reused coverage memfd (`RawFd`).
+    pub fn coverage_fd(&mut self) -> Res<RawFd> {
+        if self.cov_fd.is_none() {
+            let fd = make_memfd("patina-coverage")?;
+            cvt_i(unsafe { libc::ftruncate(fd.as_raw_fd(), proto::plan::COVERAGE_SIZE as i64) })
+                .map_err(|e| format!("ftruncate coverage: {e}"))?;
+            let ptr = map_shared(fd.as_raw_fd(), proto::plan::COVERAGE_SIZE as usize)
+                .map_err(|e| format!("map coverage: {e}"))?;
+            self.cov_fd = Some(fd);
+            self.cov_ptr = ptr;
+        }
+        Ok(self.cov_fd.as_ref().unwrap().as_raw_fd())
+    }
+
+    /// Slice of the worker's persistently mmapped runtime CmpLog ring buffer (`CMPLOG_SIZE` bytes).
+    /// Returns `&[]` if the CmpLog memfd has not been created yet.
+    pub fn cmplog_bytes(&self) -> &[u8] {
+        if self.cmplog_ptr.is_null() {
+            &[]
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(self.cmplog_ptr, proto::plan::CMPLOG_SIZE as usize)
+            }
+        }
+    }
+
+    /// Ensure and return the worker's reused runtime CmpLog memfd (`RawFd`).
+    pub fn cmplog_fd(&mut self) -> Res<RawFd> {
+        if self.cmplog_fd.is_none() {
+            let fd = make_memfd("patina-cmplog")?;
+            cvt_i(unsafe { libc::ftruncate(fd.as_raw_fd(), proto::plan::CMPLOG_SIZE as i64) })
+                .map_err(|e| format!("ftruncate cmplog: {e}"))?;
+            let ptr = map_shared(fd.as_raw_fd(), proto::plan::CMPLOG_SIZE as usize)
+                .map_err(|e| format!("map cmplog: {e}"))?;
+            self.cmplog_fd = Some(fd);
+            self.cmplog_ptr = ptr;
+        }
+        Ok(self.cmplog_fd.as_ref().unwrap().as_raw_fd())
+    }
+
+    /// Ensure and return the worker's reused `FD_SHM` memfd (`RawFd`).
+    pub fn shm_fd(&mut self) -> Res<RawFd> {
+        if self.shm_fd.is_none() {
+            self.shm_fd = Some(make_memfd("patina-shm")?);
+        }
+        Ok(self.shm_fd.as_ref().unwrap().as_raw_fd())
+    }
+
+    fn ensure_ctl(&mut self) -> Res<(RawFd, *mut u8)> {
+        if let Some(fd) = &self.ctl_fd {
+            reset_sized_memfd(fd.as_raw_fd(), CTL_SIZE, "ctl")?;
+            return Ok((fd.as_raw_fd(), self.ctl_ptr));
+        }
+        let fd = make_memfd("patina-ctl")?;
+        cvt_i(unsafe { libc::ftruncate(fd.as_raw_fd(), CTL_SIZE as i64) })
+            .map_err(|e| format!("ftruncate ctl: {e}"))?;
+        let ptr = map_shared(fd.as_raw_fd(), CTL_SIZE).map_err(|e| format!("map ctl: {e}"))?;
+        let raw = fd.as_raw_fd();
+        self.ctl_fd = Some(fd);
+        self.ctl_ptr = ptr;
+        Ok((raw, ptr))
+    }
+
+    fn ensure_stdin_empty(&mut self) -> Res<RawFd> {
+        if self.stdin_empty_fd.is_none() {
+            self.stdin_empty_fd = Some(stdio_memfd("patina-stdin", Some(&[]))?);
+        }
+        Ok(self.stdin_empty_fd.as_ref().unwrap().as_raw_fd())
+    }
+
+    fn prepare_restore(&mut self, encoded_tree: &[u8]) -> Res<RawFd> {
+        if self.restore_fd.is_none() {
+            self.restore_fd = Some(make_memfd("patina-restore")?);
+        }
+        let fd = self.restore_fd.as_ref().unwrap().as_raw_fd();
+        reset_memfd_empty(fd, "restore")?;
+        write_fd(fd, encoded_tree).map_err(|e| format!("write restore: {e}"))?;
+        Ok(fd)
+    }
+
+    fn prepare_ephemeral_log(&mut self) -> Res<RawFd> {
+        self.last_log_len = 0;
+        let init = LOG_INIT as usize;
+        if let Some(fd) = &self.log_fd {
+            let raw = fd.as_raw_fd();
+            if self.log_dirty || self.log_file_cap > LOG_INIT || self.log_map_cap != init {
+                if !self.log_ptr.is_null() {
+                    unsafe { libc::munmap(self.log_ptr.cast(), self.log_map_cap) };
+                    self.log_ptr = std::ptr::null_mut();
+                    self.log_map_cap = 0;
+                }
+                cvt_i(unsafe { libc::ftruncate(raw, 0) })
+                    .map_err(|e| format!("ftruncate boundary.log 0: {e}"))?;
+                cvt_i(unsafe { libc::ftruncate(raw, LOG_INIT as i64) })
+                    .map_err(|e| format!("ftruncate boundary.log: {e}"))?;
+                self.log_ptr =
+                    map_shared(raw, init).map_err(|e| format!("map boundary.log: {e}"))?;
+                self.log_map_cap = init;
+                self.log_file_cap = LOG_INIT;
+                self.log_dirty = false;
+            } else if !self.log_ptr.is_null() {
+                unsafe { std::ptr::write_bytes(self.log_ptr, 0, init) };
+            }
+            return Ok(raw);
+        }
+        let fd = make_memfd("patina-log")?;
+        let raw = fd.as_raw_fd();
+        cvt_i(unsafe { libc::ftruncate(raw, LOG_INIT as i64) })
+            .map_err(|e| format!("ftruncate boundary.log: {e}"))?;
+        let ptr = map_shared(raw, init).map_err(|e| format!("map boundary.log: {e}"))?;
+        self.log_fd = Some(fd);
+        self.log_ptr = ptr;
+        self.log_map_cap = init;
+        self.log_file_cap = LOG_INIT;
+        self.log_dirty = false;
+        Ok(raw)
+    }
+
+    fn finalize_ephemeral_log(&mut self, log_len: usize, log_cap: u64, dirty: bool) -> Res<()> {
+        self.log_dirty = dirty;
+        self.log_file_cap = self.log_file_cap.max(log_cap).max(log_len as u64);
+        if log_len > self.log_map_cap {
+            if let Some(fd) = &self.log_fd {
+                let raw = fd.as_raw_fd();
+                if !self.log_ptr.is_null() {
+                    unsafe { libc::munmap(self.log_ptr.cast(), self.log_map_cap) };
+                    self.log_ptr = std::ptr::null_mut();
+                    self.log_map_cap = 0;
+                }
+                let map_len = page_round_up(log_len);
+                self.log_ptr =
+                    map_shared(raw, map_len).map_err(|e| format!("remap boundary.log: {e}"))?;
+                self.log_map_cap = map_len;
+            }
+        }
+        self.last_log_len = log_len;
+        Ok(())
+    }
+
+    fn prepare_ephemeral_aux(&mut self) -> Res<(RawFd, RawFd, RawFd, RawFd, RawFd)> {
+        if self.opmeta_fd.is_none() {
+            self.opmeta_fd = Some(make_memfd("patina-opmeta")?);
+        }
+        if self.opdata_fd.is_none() {
+            self.opdata_fd = Some(make_memfd("patina-opdata")?);
+        }
+        if self.sandbox_log_fd.is_none() {
+            self.sandbox_log_fd = Some(make_memfd("patina-sandbox-log")?);
+        }
+        if self.stdout_fd.is_none() {
+            self.stdout_fd = Some(stdio_memfd("patina-stdout", None)?);
+        }
+        if self.stderr_fd.is_none() {
+            self.stderr_fd = Some(stdio_memfd("patina-stderr", None)?);
+        }
+        let opmeta = self.opmeta_fd.as_ref().unwrap().as_raw_fd();
+        let opdata = self.opdata_fd.as_ref().unwrap().as_raw_fd();
+        let sblog = self.sandbox_log_fd.as_ref().unwrap().as_raw_fd();
+        let stdout = self.stdout_fd.as_ref().unwrap().as_raw_fd();
+        let stderr = self.stderr_fd.as_ref().unwrap().as_raw_fd();
+        reset_memfd_empty(opmeta, "oplog.meta")?;
+        reset_memfd_empty(opdata, "oplog.data")?;
+        reset_memfd_empty(sblog, "sandbox.log")?;
+        reset_memfd_empty(stdout, "stdout")?;
+        reset_memfd_empty(stderr, "stderr")?;
+        Ok((opmeta, opdata, sblog, stdout, stderr))
+    }
+}
+
+impl Drop for BatchWorker {
+    fn drop(&mut self) {
+        // Stop broker first while `ctl_ptr` is still mapped.
+        self.broker.take();
+        self.sandbox.take();
+        if !self.ctl_ptr.is_null() {
+            unsafe { libc::munmap(self.ctl_ptr.cast(), CTL_SIZE) };
+            self.ctl_ptr = std::ptr::null_mut();
+        }
+        if !self.log_ptr.is_null() {
+            unsafe { libc::munmap(self.log_ptr.cast(), self.log_map_cap) };
+            self.log_ptr = std::ptr::null_mut();
+        }
+        if !self.cov_ptr.is_null() {
+            unsafe { libc::munmap(self.cov_ptr.cast(), proto::plan::COVERAGE_SIZE as usize) };
+            self.cov_ptr = std::ptr::null_mut();
+        }
+        if !self.cmplog_ptr.is_null() {
+            unsafe { libc::munmap(self.cmplog_ptr.cast(), proto::plan::CMPLOG_SIZE as usize) };
+            self.cmplog_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Run one boot using a persistent `BatchWorker`.
+/// - `bdir: Some(dir)`: disk mode (writes run artifacts including `live.tree` to `dir`), while
+///   still reusing `SandboxWorker`, persistent plan `Broker`, `ctl` memfd, and
+///   carried `ScanTab`.
+/// - `bdir: None`: ephemeral memfd mode (zero disk files/dirs; uses worker-reused memfds and
+///   skips `/work` start/end walks; `bw.boundary_log()` holds the boot's boundary log afterwards).
+///   When `o.cfg.coverage` is true and `start.coverage` is `None`, zeroes (on `start.k == 0`) and
+///   attaches the worker's persistently mmapped coverage memfd (readable via `bw.coverage_bytes()`).
+///   When `start.shm < 0`, truncates (on `start.k == 0`) and attaches the worker's reused shm memfd.
+pub fn run_boot_with_batch_worker(
+    o: &Opts,
+    bdir: Option<&Path>,
+    cpu: usize,
+    no_personality: bool,
+    start: &Start,
+    bw: &mut BatchWorker,
+) -> Res<BootEnd> {
+    run_boot_inner(o, bdir, cpu, no_personality, start, Some(bw), None)
+}
+
 /// Run one boot into `bdir` (created), optionally reusing a persistent `SandboxWorker` for
 /// single-machine first boots (`patina batch`).
 pub fn run_boot_with_worker(
@@ -1171,56 +1889,227 @@ pub fn run_boot_with_worker(
     start: &Start,
     worker: Option<&mut Option<sandbox::SandboxWorker>>,
 ) -> Res<BootEnd> {
+    run_boot_inner(o, Some(bdir), cpu, no_personality, start, None, worker)
+}
+
+fn run_boot_inner(
+    o: &Opts,
+    bdir: Option<&Path>,
+    cpu: usize,
+    no_personality: bool,
+    start: &Start,
+    mut bw: Option<&mut BatchWorker>,
+    legacy_worker: Option<&mut Option<sandbox::SandboxWorker>>,
+) -> Res<BootEnd> {
     let t_launch = mono_ns();
-    let bdir = bdir.to_path_buf();
-    fs::create_dir_all(&bdir).map_err(|e| format!("create {}: {e}", bdir.display()))?;
-
-    let create = |name: &str| -> Res<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(bdir.join(name))
-            .map_err(|e| format!("create {name}: {e}"))
-    };
-    let log = create("boundary.log")?;
-    // Blocks allocated eagerly (`LOG_INIT` first, growing geometrically in `rt::log::grow` and
-    // `sup::ensure_log` up to `LOG_STEP`): a full filesystem fails here or at an extension,
-    // never as a store through the mapping.
-    let r = unsafe { libc::fallocate(log.as_raw_fd(), 0, 0, LOG_INIT as i64) };
-    if r != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EOPNOTSUPP) {
-        return Err(format!("boundary.log: {}", std::io::Error::last_os_error()));
-    }
-    log.set_len(LOG_INIT)
-        .map_err(|e| format!("boundary.log: {e}"))?;
-    let opmeta = create("oplog.meta")?;
-    let opdata = create("oplog.data")?;
-    // The guest's stdio are sandbox objects, never host files: an empty read-only memfd
-    // for stdin and a memfd each for stdout and stderr. Their metadata is a function of the
-    // guest's own writes (no host filesystem, no preallocation or writeback, no host times),
-    // and the guest cannot truncate, chmod, lock or grow a host file through them. The
-    // launcher keeps its own references and copies the contents into the run directory when
-    // the sandbox is gone. The keeper's own stdout and stderr (and anything printed before the
-    // supervisor starts) go to `sandbox.log`.
-    let stdin_data = match &o.cfg.stdin {
-        Some(p) => fs::read(p).map_err(|e| format!("--stdin {}: {e}", p.display()))?,
-        None => vec![],
-    };
-    let stdin_mem = stdio_memfd("patina-stdin", Some(&stdin_data))?;
-    let stdout_mem = stdio_memfd("patina-stdout", None)?;
-    let stderr_mem = stdio_memfd("patina-stderr", None)?;
-    let sandbox_log = create("sandbox.log")?;
-    let export = create("live.tree")?;
-
-    // Control region.
-    let name = CString::new("patina-ctl").unwrap();
-    let memfd = cvt_i(unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) })
-        .map_err(|e| format!("memfd: {e}"))?;
-    let memfd = unsafe { OwnedFd::from_raw_fd(memfd) };
-    cvt_i(unsafe { libc::ftruncate(memfd.as_raw_fd(), CTL_SIZE as i64) })
-        .map_err(|e| format!("ftruncate ctl: {e}"))?;
-    let ctl_ptr = map_shared(memfd.as_raw_fd(), CTL_SIZE).map_err(|e| format!("map ctl: {e}"))?;
     let c = &o.cfg;
+    let ephemeral = bdir.is_none();
+    if ephemeral {
+        if bw.is_none() {
+            return Err("ephemeral boot requires a BatchWorker".into());
+        }
+        if !c.machines.is_empty() || c.observe || c.profile_cpu_interval > 0 || c.debug_at.is_some()
+        {
+            return Err(
+                "ephemeral boot does not support machines/observe/profile-cpu/debug".into(),
+            );
+        }
+    }
+
+    // Owned per-boot files/memfds when running in disk mode or without a `BatchWorker`.
+    let bdir_buf = bdir.map(Path::to_path_buf);
+    let mut disk_log: Option<File> = None;
+    let mut disk_opmeta: Option<File> = None;
+    let mut disk_opdata: Option<File> = None;
+    let mut disk_sandbox_log: Option<File> = None;
+    let mut disk_export: Option<File> = None;
+    let mut owned_stdin: Option<OwnedFd> = None;
+    let mut owned_stdout: Option<OwnedFd> = None;
+    let mut owned_stderr: Option<OwnedFd> = None;
+
+    let (log_fd, opmeta_fd, opdata_fd, sandbox_log_fd, export_fd, stdin_fd, stdout_fd, stderr_fd) =
+        if let Some(dir) = &bdir_buf {
+            if let Some(w) = bw.as_deref_mut() {
+                w.last_log_len = 0;
+            }
+            fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            let create = |name: &str| -> Res<File> {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join(name))
+                    .map_err(|e| format!("create {name}: {e}"))
+            };
+            let log = create("boundary.log")?;
+            // Blocks allocated eagerly (`LOG_INIT` first, growing geometrically in `rt::log::grow` and
+            // `sup::ensure_log` up to `LOG_STEP`): a full filesystem fails here or at an extension,
+            // never as a store through the mapping.
+            let r = unsafe { libc::fallocate(log.as_raw_fd(), 0, 0, LOG_INIT as i64) };
+            if r != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EOPNOTSUPP) {
+                return Err(format!("boundary.log: {}", std::io::Error::last_os_error()));
+            }
+            log.set_len(LOG_INIT)
+                .map_err(|e| format!("boundary.log: {e}"))?;
+            let opmeta = create("oplog.meta")?;
+            let opdata = create("oplog.data")?;
+            let stdin_fd = match &c.stdin {
+                Some(p) => {
+                    let data = fs::read(p).map_err(|e| format!("--stdin {}: {e}", p.display()))?;
+                    let f = stdio_memfd("patina-stdin", Some(&data))?;
+                    let raw = f.as_raw_fd();
+                    owned_stdin = Some(f);
+                    raw
+                }
+                None => {
+                    if let Some(w) = bw.as_deref_mut() {
+                        w.ensure_stdin_empty()?
+                    } else {
+                        let f = stdio_memfd("patina-stdin", Some(&[]))?;
+                        let raw = f.as_raw_fd();
+                        owned_stdin = Some(f);
+                        raw
+                    }
+                }
+            };
+            let stdout_mem = stdio_memfd("patina-stdout", None)?;
+            let stderr_mem = stdio_memfd("patina-stderr", None)?;
+            let sandbox_log = create("sandbox.log")?;
+            let export = create("live.tree")?;
+
+            let fds = (
+                log.as_raw_fd(),
+                opmeta.as_raw_fd(),
+                opdata.as_raw_fd(),
+                sandbox_log.as_raw_fd(),
+                Some(export.as_raw_fd()),
+                stdin_fd,
+                stdout_mem.as_raw_fd(),
+                stderr_mem.as_raw_fd(),
+            );
+            disk_log = Some(log);
+            disk_opmeta = Some(opmeta);
+            disk_opdata = Some(opdata);
+            disk_sandbox_log = Some(sandbox_log);
+            disk_export = Some(export);
+            owned_stdout = Some(stdout_mem);
+            owned_stderr = Some(stderr_mem);
+            fds
+        } else {
+            // Ephemeral memfd mode: zero disk files, zero `FD_EXPORT` (skips `/work` walks).
+            let w = bw.as_deref_mut().unwrap();
+            let log_fd = w.prepare_ephemeral_log()?;
+            let (opmeta_fd, opdata_fd, sandbox_log_fd, stdout_fd, stderr_fd) =
+                w.prepare_ephemeral_aux()?;
+            let stdin_fd = match &c.stdin {
+                Some(p) => {
+                    let data = fs::read(p).map_err(|e| format!("--stdin {}: {e}", p.display()))?;
+                    let f = stdio_memfd("patina-stdin", Some(&data))?;
+                    let raw = f.as_raw_fd();
+                    owned_stdin = Some(f);
+                    raw
+                }
+                None => w.ensure_stdin_empty()?,
+            };
+            (
+                log_fd,
+                opmeta_fd,
+                opdata_fd,
+                sandbox_log_fd,
+                None,
+                stdin_fd,
+                stdout_fd,
+                stderr_fd,
+            )
+        };
+
+    let shm_fd = if start.shm >= 0 {
+        start.shm
+    } else if let Some(w) = bw.as_deref_mut() {
+        let fd = w.shm_fd()?;
+        if start.k == 0 {
+            reset_memfd_empty(fd, "shm")?;
+        }
+        fd
+    } else {
+        return Err("missing FD_SHM".into());
+    };
+
+    let effective_cov: Option<RawFd> = if start.coverage.is_some() {
+        start.coverage
+    } else if c.coverage {
+        if let Some(w) = bw.as_deref_mut() {
+            let fd = w.coverage_fd()?;
+            if start.k == 0 {
+                // `ptr::write_bytes` (`memset` / arm64 `DC ZVA`) zeros 1 MiB in ~15 µs vs
+                // ~220–750 µs for `fallocate(PUNCH_HOLE)` (due to subsequent minor page faults).
+                unsafe {
+                    std::ptr::write_bytes(w.cov_ptr, 0, proto::plan::COVERAGE_SIZE as usize);
+                }
+            }
+            Some(fd)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cmplog_active = c.cmplog;
+    let mut owned_cmplog_fd: Option<OwnedFd> = None;
+    let effective_cmplog: Option<RawFd> = if cmplog_active {
+        if let Some(w) = bw.as_deref_mut() {
+            let fd = w.cmplog_fd()?;
+            if start.k == 0 {
+                // Zero only the 64-byte header (`traps` + `count` + reserved); entries are only
+                // read up to `count`.
+                unsafe {
+                    std::ptr::write_bytes(w.cmplog_ptr, 0, proto::plan::CMPLOG_HEADER_BYTES);
+                }
+            }
+            Some(fd)
+        } else {
+            let fd = make_memfd("patina-cmplog")?;
+            cvt_i(unsafe { libc::ftruncate(fd.as_raw_fd(), proto::plan::CMPLOG_SIZE as i64) })
+                .map_err(|e| format!("ftruncate cmplog: {e}"))?;
+            let raw = fd.as_raw_fd();
+            owned_cmplog_fd = Some(fd);
+            Some(raw)
+        }
+    } else {
+        None
+    };
+
+    // Control region: reused per `BatchWorker`, or fresh per boot otherwise.
+    let mut owned_ctl_fd: Option<OwnedFd> = None;
+    let (ctl_fd, ctl_ptr, ctl_owned) = if let Some(w) = bw.as_deref_mut() {
+        let (fd, ptr) = w.ensure_ctl()?;
+        (fd, ptr, false)
+    } else {
+        let fd = make_memfd("patina-ctl")?;
+        cvt_i(unsafe { libc::ftruncate(fd.as_raw_fd(), CTL_SIZE as i64) })
+            .map_err(|e| format!("ftruncate ctl: {e}"))?;
+        let ptr = map_shared(fd.as_raw_fd(), CTL_SIZE).map_err(|e| format!("map ctl: {e}"))?;
+        let raw = fd.as_raw_fd();
+        owned_ctl_fd = Some(fd);
+        (raw, ptr, true)
+    };
+    struct CtlUnmap {
+        ptr: *mut u8,
+        owned: bool,
+    }
+    impl Drop for CtlUnmap {
+        fn drop(&mut self) {
+            if self.owned && !self.ptr.is_null() {
+                unsafe { libc::munmap(self.ptr.cast(), CTL_SIZE) };
+            }
+        }
+    }
+    let _ctl_unmap = CtlUnmap {
+        ptr: ctl_ptr,
+        owned: ctl_owned,
+    };
+
     let mut cfg = Config::default_with_seed(c.seed ^ replay_perturb());
     cfg.preempt_permille = c.preempt_permille;
     cfg.vtime_limit_ns = c.time_limit * 1_000_000_000;
@@ -1233,12 +2122,17 @@ pub fn run_boot_with_worker(
     cfg.compute_walk = o.plan.compute_walk;
     cfg.compute_charge_ns = proto::compute::CHARGE_NS;
     cfg.log_limit = (c.log_limit << 20).saturating_sub(start.log_used);
-    // Every call's path and argument strings are in the log, for checkers and `explain`.
-    cfg.log_paths = 1;
+    // Lean log (`--lean-log`): only active on ephemeral (`out: null`) runs so persisted disk runs and
+    // replay reruns of failing seeds always keep full logs (`log_paths = 1`, `lean_log = 0`).
+    let lean_log = c.lean_log && bdir.is_none();
+    cfg.lean_log = u64::from(lean_log);
+    // Every call's path and argument strings are in the log, for checkers and `explain`,
+    // unless `--lean-log` is active on an ephemeral run.
+    cfg.log_paths = u64::from(!lean_log);
     cfg.observe = c.observe as u64;
     cfg.debug = c.debug_at.unwrap_or(0);
     cfg.profile_cpu_interval = c.profile_cpu_interval;
-    cfg.coverage = c.coverage as u64;
+    cfg.coverage = u64::from(c.coverage) | (u64::from(cmplog_active) << 1);
     if c.pause_points {
         cfg.sched |= proto::ctl::SCHED_PAUSE_POINTS;
     }
@@ -1261,6 +2155,21 @@ pub fn run_boot_with_worker(
         cfg.machines = c.machines.len() as u64 + 1;
     }
     unsafe { Ctl::init(ctl_ptr as *mut Ctl, cfg) };
+    // Seed carried ScanTab entries into the fresh control region (touching only the
+    // active prefix so untouched pages are never faulted in).
+    let scan_flags = (cfg.insn, cfg.sched & proto::ctl::SCHED_PAUSE_POINTS);
+    let use_scan_cache = scan_cache_enabled();
+    if use_scan_cache {
+        if let Some(w) = bw.as_deref_mut() {
+            if w.scan_cache_flags != Some(scan_flags) {
+                w.scan_cache = alloc_empty_scan_tab();
+                w.scan_cache_flags = Some(scan_flags);
+            }
+            if !w.scan_cache.is_empty() {
+                unsafe { Ctl::seed_scan_tab(ctl_ptr, &w.scan_cache) };
+            }
+        }
+    }
     if !c.machines.is_empty() {
         let t = unsafe { proto::machine::MachineTab::at(ctl_ptr) };
         t.set(
@@ -1357,24 +2266,56 @@ pub fn run_boot_with_worker(
     let work = c.disk_path();
     let personality = !no_personality;
     let perturb = PERTURB.load(Relaxed);
-    let reuse_eligible = worker.is_some()
-        && start.k == 0
+    // SandboxWorker reuse is enabled with `--coverage` (`FD_COVERAGE`) and crash-restart
+    // boots `start.k > 0` (`FD_RESTORE` carrying the encoded `Tree` archive via `SCM_RIGHTS`).
+    // Set `PATINA_NO_SANDBOX_REUSE=1` to force cold sandbox spawn for parity tests.
+    let has_worker_slot = bw.is_some() || legacy_worker.is_some();
+    let reuse_eligible = has_worker_slot
         && c.machines.is_empty()
         && !no_personality
         && !perturb
         && c.debug_at.is_none()
         && c.profile_cpu_interval == 0
-        && start.coverage.is_none()
         && std::env::var_os("PATINA_NO_SANDBOX_REUSE").is_none();
+
+    let mut owned_restore_fd: Option<OwnedFd> = None;
+    let restore_fd: Option<RawFd> = if reuse_eligible && start.k > 0 {
+        let tree = match start.root {
+            Some(dir) => crate::durability::tree::Tree::from_dir(dir)
+                .map_err(|e| format!("reading {}: {e}", dir.display()))?,
+            None => crate::durability::tree::Tree::default(),
+        };
+        let encoded = tree.encode();
+        if let Some(w) = bw.as_deref_mut() {
+            Some(w.prepare_restore(&encoded)?)
+        } else {
+            let f = sandbox::data_fd(&encoded)?;
+            let raw = f.as_raw_fd();
+            owned_restore_fd = Some(f);
+            Some(raw)
+        }
+    } else {
+        None
+    };
+
+    // Split `bw` into independent borrows of `sandbox` and `broker` when present so we can hold
+    // both simultaneously across dispatch and execution.
+    let (worker_slot, broker_slot) = match bw.as_deref_mut() {
+        Some(w) => (Some(&mut w.sandbox), Some(&mut w.broker)),
+        None => (legacy_worker, None),
+    };
 
     // Reuse an already-started worker's `copies` list without rebuilding `Layout` (avoids cloning
     // `/etc/ld.so.cache` and `/etc/alternatives` and re-opening `rt_file` on every hot batch job).
+    // When starting a worker lazily on `k > 0`, build its static layout from `c.disk` (not
+    // `start.root`) so its `/.patina/in` bind mount matches `k == 0` for future jobs while `k > 0`
+    // restores via `FD_RESTORE`.
     let mut cached_layout: Option<Layout> = None;
     let copies_ref: &[String] = if reuse_eligible {
-        if let Some(Some(w)) = worker.as_deref() {
+        if let Some(Some(w)) = worker_slot.as_deref() {
             w.copies()
         } else {
-            cached_layout = Some(layout(o, start.root)?);
+            cached_layout = Some(layout(o, c.disk.as_deref())?);
             &cached_layout.as_ref().unwrap().copies
         }
     } else {
@@ -1416,13 +2357,34 @@ pub fn run_boot_with_worker(
     sup_args.extend(c.cmd[1..].iter().cloned());
     // As root, the user namespace is joined from a descriptor at FD_USERNS.
     let userns = userns()?;
-    // The plan broker's sandbox end.
-    let (plan_sandbox, plan_ours) = match &start.planner {
-        Some(_) => {
-            let (a, b) = crate::launcher::plans::pair()?;
-            (Some(a), Some(b))
+
+    // Reuse the worker's persistent plan broker when available; otherwise allocate a
+    // one-shot socketpair + `Broker` per boot.
+    let mut persistent_guard: Option<BrokerGuard<'_>> = None;
+    let mut oneshot_plan_sandbox: Option<OwnedFd> = None;
+    let mut oneshot_plan_ours: Option<OwnedFd> = None;
+    let plan_sandbox_fd: Option<RawFd> = match (&start.planner, broker_slot) {
+        (Some(p), Some(bslot)) => {
+            if bslot.as_ref().is_none_or(|b| b.cpu != cpu) {
+                *bslot = Some(PersistentBroker::start(cpu)?);
+            }
+            let b = bslot.as_ref().unwrap();
+            let fd = b.sandbox_fd();
+            b.begin(
+                p.clone(),
+                &ctl.compute.planning as *const std::sync::atomic::AtomicU64,
+            );
+            persistent_guard = Some(BrokerGuard::new(bslot));
+            Some(fd)
         }
-        None => (None, None),
+        (Some(_), None) => {
+            let (a, b) = crate::launcher::plans::pair()?;
+            let fd = a.as_raw_fd();
+            oneshot_plan_sandbox = Some(a);
+            oneshot_plan_ours = Some(b);
+            Some(fd)
+        }
+        (None, _) => None,
     };
     let t_spec_ready = crate::profile::stamp();
 
@@ -1430,12 +2392,59 @@ pub fn run_boot_with_worker(
     let mut verdict_text = String::new();
     let mut outcome_r = outcome_r;
 
+    let zygote_meta = if reuse_eligible
+        && zygote_enabled()
+        && !o.program.copied
+        && !c.observe
+        && c.ready.is_empty()
+    {
+        parse_sha256_hex(&o.program.sha256).map(|exe_sha| {
+            let static_cfg = proto::zygote::ZygoteStaticCfg::from_config(
+                &cfg,
+                coverage_filter_hash(c.coverage_filter.as_deref()),
+                exe_sha,
+            );
+            let mut guest_env: Vec<String> =
+                crate::sup::BASE_ENV.iter().map(|s| s.to_string()).collect();
+            let set_env = |env: &mut Vec<String>, kv: &str| {
+                let k = kv.split('=').next().unwrap_or("");
+                env.retain(|e| e.split('=').next() != Some(k));
+                env.push(kv.to_string());
+            };
+            for kv in c.env.iter().chain(&c.main_env) {
+                set_env(&mut guest_env, kv);
+            }
+            set_env(&mut guest_env, "PATINA_MACHINE=main");
+            set_env(&mut guest_env, &format!("PATINA_BOOT={}", start.k + 1));
+            let mut guest_argv = Vec::with_capacity(c.cmd.len());
+            guest_argv.push(c.cmd[0].clone());
+            guest_argv.extend(c.cmd[1..].iter().cloned());
+            sandbox::ZygoteJobMeta {
+                exe: o.program.guest.clone(),
+                sched_bits: static_cfg.sched_bits,
+                insn_bits: static_cfg.insn_bits,
+                coverage: static_cfg.coverage,
+                filter_hash: static_cfg.filter_hash,
+                exe_sha: static_cfg.exe_sha,
+                guest_argv,
+                guest_env,
+            }
+        })
+    } else {
+        None
+    };
+
     let reuse_req = if reuse_eligible {
         let req = sandbox::JobReq {
             sup_args: sup_args.clone(),
             chdir: work.into(),
             main_disk_bytes: c.main_disk_bytes()?,
-            has_plan: plan_sandbox.is_some(),
+            has_export: export_fd.is_some(),
+            has_plan: plan_sandbox_fd.is_some(),
+            has_coverage: effective_cov.is_some(),
+            has_restore: restore_fd.is_some(),
+            has_cmplog: effective_cmplog.is_some(),
+            zygote: zygote_meta,
         };
         let bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         (bytes.len() <= sandbox::WORKER_REQ_MAX).then_some(bytes)
@@ -1443,23 +2452,35 @@ pub fn run_boot_with_worker(
         None
     };
 
-    let (t_spawn, t_verdict, t_waited, sandbox_status) =
-        if let (Some(slot), Some(req_bytes)) = (worker, reuse_req) {
-            let mut job_fds = vec![
-                memfd.as_raw_fd(),
-                log.as_raw_fd(),
-                opmeta.as_raw_fd(),
-                opdata.as_raw_fd(),
+    let (t_spawn, t_verdict, t_waited, sandbox_status, timed_out, worker_dirty) =
+        if let (Some(slot), Some(req_bytes)) = (worker_slot, reuse_req) {
+            let mut job_fds = Vec::with_capacity(15);
+            job_fds.extend_from_slice(&[
+                ctl_fd,
+                log_fd,
+                opmeta_fd,
+                opdata_fd,
                 outcome_w.as_raw_fd(),
-                export.as_raw_fd(),
-                stdin_mem.as_raw_fd(),
-                stdout_mem.as_raw_fd(),
-                stderr_mem.as_raw_fd(),
-                start.shm,
-                sandbox_log.as_raw_fd(),
-            ];
-            if let Some(f) = &plan_sandbox {
-                job_fds.push(f.as_raw_fd());
+                stdin_fd,
+                stdout_fd,
+                stderr_fd,
+                shm_fd,
+                sandbox_log_fd,
+            ]);
+            if let Some(fd) = export_fd {
+                job_fds.push(fd);
+            }
+            if let Some(fd) = plan_sandbox_fd {
+                job_fds.push(fd);
+            }
+            if let Some(fd) = effective_cov {
+                job_fds.push(fd);
+            }
+            if let Some(fd) = restore_fd {
+                job_fds.push(fd);
+            }
+            if let Some(fd) = effective_cmplog {
+                job_fds.push(fd);
             }
 
             let t_spawn = mono_ns();
@@ -1474,7 +2495,7 @@ pub fn run_boot_with_worker(
             if !dispatched {
                 let lay = match cached_layout.take() {
                     Some(l) => l,
-                    None => layout(o, start.root)?,
+                    None => layout(o, c.disk.as_deref())?,
                 };
                 let rt_file = rt_file()?;
                 let w = sandbox::SandboxWorker::start(
@@ -1490,9 +2511,10 @@ pub fn run_boot_with_worker(
                 *slot = Some(w);
             }
             drop(outcome_w);
-            drop(plan_sandbox);
+            drop(oneshot_plan_sandbox);
+            drop(owned_restore_fd);
 
-            let plan_broker = match (plan_ours, &start.planner) {
+            let plan_broker = match (oneshot_plan_ours, &start.planner) {
                 (Some(ours), Some(p)) => Some(crate::launcher::plans::Broker::start(
                     ours,
                     p.clone(),
@@ -1526,6 +2548,12 @@ pub fn run_boot_with_worker(
             if dirty || waited == Waited::Terminated {
                 *slot = None;
             }
+            if timed_out || dirty {
+                if let Some(g) = persistent_guard.as_mut() {
+                    g.mark_dirty();
+                }
+            }
+            drop(persistent_guard);
             if waited == Waited::Terminated {
                 exit_terminated();
             }
@@ -1544,9 +2572,20 @@ pub fn run_boot_with_worker(
                 b.stop();
             }
             let t_waited = mono_ns();
-            (t_spawn, t_verdict, t_waited, format!("exit status: {code}"))
+            (
+                t_spawn,
+                t_verdict,
+                t_waited,
+                format!("exit status: {code}"),
+                timed_out,
+                dirty,
+            )
         } else {
-            let lay = match cached_layout.take() {
+            drop(owned_restore_fd);
+            let lay = match cached_layout
+                .take()
+                .filter(|_| start.k == 0 || !reuse_eligible)
+            {
                 Some(l) => l,
                 None => layout(o, start.root)?,
             };
@@ -1569,18 +2608,20 @@ pub fn run_boot_with_worker(
 
             // Descriptors to place at fixed numbers in the child.
             let mut place: Vec<(i32, i32)> = vec![
-                (memfd.as_raw_fd(), FD_CTL),
-                (log.as_raw_fd(), FD_LOG),
-                (opmeta.as_raw_fd(), FD_OPLOG_META),
-                (opdata.as_raw_fd(), FD_OPLOG_DATA),
+                (ctl_fd, FD_CTL),
+                (log_fd, FD_LOG),
+                (opmeta_fd, FD_OPLOG_META),
+                (opdata_fd, FD_OPLOG_DATA),
                 (rt_file.as_raw_fd(), FD_RT),
                 (outcome_w.as_raw_fd(), FD_OUTCOME),
-                (export.as_raw_fd(), FD_EXPORT),
-                (stdin_mem.as_raw_fd(), FD_STDIN),
-                (stdout_mem.as_raw_fd(), FD_STDOUT),
-                (stderr_mem.as_raw_fd(), FD_STDERR),
-                (start.shm, FD_SHM),
+                (stdin_fd, FD_STDIN),
+                (stdout_fd, FD_STDOUT),
+                (stderr_fd, FD_STDERR),
+                (shm_fd, FD_SHM),
             ];
+            if let Some(fd) = export_fd {
+                place.push((fd, FD_EXPORT));
+            }
             for (i, f) in etc_fds.iter().enumerate() {
                 place.push((f.as_raw_fd(), sandbox::FD_DATA0 + i as i32));
             }
@@ -1603,11 +2644,11 @@ pub fn run_boot_with_worker(
                 }
                 machine_stdio.push(fds);
             }
-            if let Some(f) = &plan_sandbox {
-                place.push((f.as_raw_fd(), FD_PLAN));
+            if let Some(fd) = plan_sandbox_fd {
+                place.push((fd, FD_PLAN));
             }
             let cpu_profile = if c.profile_cpu_interval > 0 {
-                let path = bdir.join("cpu_profile.bin");
+                let path = bdir_buf.as_ref().unwrap().join("cpu_profile.bin");
                 let mut f = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1629,8 +2670,11 @@ pub fn run_boot_with_worker(
             } else {
                 None
             };
-            if let Some(fd) = start.coverage {
+            if let Some(fd) = effective_cov {
                 place.push((fd, FD_COVERAGE));
+            }
+            if let Some(fd) = effective_cmplog {
+                place.push((fd, proto::zygote::FD_CMPLOG));
             }
 
             let mut cmd = sandbox::command(place, move || unsafe {
@@ -1655,16 +2699,16 @@ pub fn run_boot_with_worker(
                 Ok(())
             });
             cmd.stdin(Stdio::null())
-                .stdout(sandbox_log.try_clone().map_err(|e| e.to_string())?)
-                .stderr(sandbox_log.try_clone().map_err(|e| e.to_string())?);
+                .stdout(dup_cloexec_file(sandbox_log_fd, "sandbox.log")?)
+                .stderr(dup_cloexec_file(sandbox_log_fd, "sandbox.log")?);
             let t_spawn = mono_ns();
             let mut child = cmd.spawn().map_err(|e| format!("sandbox: {e}"))?;
             drop(outcome_w);
             drop(etc_fds);
             drop(spec_fd);
-            drop(plan_sandbox);
+            drop(oneshot_plan_sandbox);
             drop(cpu_profile);
-            let plan_broker = match (plan_ours, &start.planner) {
+            let plan_broker = match (oneshot_plan_ours, &start.planner) {
                 (Some(ours), Some(p)) => Some(crate::launcher::plans::Broker::start(
                     ours,
                     p.clone(),
@@ -1679,7 +2723,10 @@ pub fn run_boot_with_worker(
                 crate::debug::Watch::start(
                     ctl_ptr as usize,
                     child.id() as i32,
-                    bdir.parent().unwrap_or(Path::new(".")),
+                    bdir_buf
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .unwrap_or(Path::new(".")),
                 )
             });
             let waited = wait_fd(outcome_r.as_raw_fd(), start.deadline);
@@ -1696,6 +2743,12 @@ pub fn run_boot_with_worker(
             let status = child
                 .wait()
                 .map_err(|e| format!("wait for the sandbox: {e}"))?;
+            if timed_out {
+                if let Some(g) = persistent_guard.as_mut() {
+                    g.mark_dirty();
+                }
+            }
+            drop(persistent_guard);
             if waited == Waited::Terminated {
                 // Stopped (a sweep interrupted): the sandbox is gone; no result is written.
                 exit_terminated();
@@ -1715,83 +2768,131 @@ pub fn run_boot_with_worker(
                 b.stop();
             }
             let t_waited = mono_ns();
-            (t_spawn, t_verdict, t_waited, status.to_string())
+            (
+                t_spawn,
+                t_verdict,
+                t_waited,
+                status.to_string(),
+                timed_out,
+                false,
+            )
         };
     let stdio_max = std::env::var("PATINA_TEST_STDIO_MAX")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(STDIO_MAX);
     let mut truncated = vec![];
-    for (mem, name) in [(&stdout_mem, "stdout"), (&stderr_mem, "stderr")] {
-        if copy_stdio(mem, &create(name)?, stdio_max).map_err(|e| format!("copy {name}: {e}"))? {
-            truncated.push(name);
-        }
-    }
-    // Each machine's stdio: `machine/NAME/boot-K/` for its boot K (main's is `boot-1/`), each
-    // the part of the machine's output from where the boot started to where the next did.
-    let tab: Option<&proto::machine::MachineTab> =
-        (!c.machines.is_empty()).then(|| &*unsafe { proto::machine::MachineTab::at(ctl_ptr) });
-    for (i, (n, fds)) in c.machines.iter().zip(&machine_stdio).enumerate() {
-        let k = i + 1;
-        let boots = tab.map_or(1, |t| {
-            (t.boots[k] as usize).clamp(1, proto::machine::BOOTS_MAX)
-        });
-        for b in 0..boots {
-            let dir = bdir
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("machine")
-                .join(&n.name)
-                .join(crate::durability::check::boot_dir(b as u64));
-            fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-            let off = |b: usize, j: usize| -> u64 {
-                match tab {
-                    Some(t) if b < boots => [t.boot[k][b].out_off, t.boot[k][b].err_off][j],
-                    _ if b == 0 => 0,
-                    _ => u64::MAX,
-                }
-            };
-            for (j, (mem, name)) in [(&fds[1], "stdout"), (&fds[2], "stderr")]
-                .into_iter()
-                .enumerate()
+    if let Some(dir) = &bdir_buf {
+        let create = |name: &str| -> Res<File> {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(dir.join(name))
+                .map_err(|e| format!("create {name}: {e}"))
+        };
+        for (mem, name) in [
+            (owned_stdout.as_ref().unwrap(), "stdout"),
+            (owned_stderr.as_ref().unwrap(), "stderr"),
+        ] {
+            if copy_stdio(mem, &create(name)?, stdio_max)
+                .map_err(|e| format!("copy {name}: {e}"))?
             {
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dir.join(name))
-                    .map_err(|e| format!("create machine {} {name}: {e}", n.name))?;
-                if copy_stdio_part(mem, &f, off(b, j), off(b + 1, j), stdio_max)
-                    .map_err(|e| format!("copy {name}: {e}"))?
+                truncated.push(name);
+            }
+        }
+        // Each machine's stdio: `machine/NAME/boot-K/` for its boot K (main's is `boot-1/`), each
+        // the part of the machine's output from where the boot started to where the next did.
+        let tab: Option<&proto::machine::MachineTab> =
+            (!c.machines.is_empty()).then(|| &*unsafe { proto::machine::MachineTab::at(ctl_ptr) });
+        for (i, (n, fds)) in c.machines.iter().zip(&machine_stdio).enumerate() {
+            let k = i + 1;
+            let boots = tab.map_or(1, |t| {
+                (t.boots[k] as usize).clamp(1, proto::machine::BOOTS_MAX)
+            });
+            for b in 0..boots {
+                let mdir = dir
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("machine")
+                    .join(&n.name)
+                    .join(crate::durability::check::boot_dir(b as u64));
+                fs::create_dir_all(&mdir).map_err(|e| format!("create {}: {e}", mdir.display()))?;
+                let off = |b: usize, j: usize| -> u64 {
+                    match tab {
+                        Some(t) if b < boots => [t.boot[k][b].out_off, t.boot[k][b].err_off][j],
+                        _ if b == 0 => 0,
+                        _ => u64::MAX,
+                    }
+                };
+                for (j, (mem, name)) in [(&fds[1], "stdout"), (&fds[2], "stderr")]
+                    .into_iter()
+                    .enumerate()
                 {
-                    truncated.push(name);
+                    let f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(mdir.join(name))
+                        .map_err(|e| format!("create machine {} {name}: {e}", n.name))?;
+                    if copy_stdio_part(mem, &f, off(b, j), off(b + 1, j), stdio_max)
+                        .map_err(|e| format!("copy {name}: {e}"))?
+                    {
+                        truncated.push(name);
+                    }
                 }
             }
         }
-    }
-    drop(machine_stdio);
-    // Truncate preallocated oplog files back to their written lengths before any reader sees them.
-    opmeta
-        .set_len(ctl.oplog_len.load(Relaxed))
-        .map_err(|e| format!("truncate oplog.meta: {e}"))?;
-    opdata
-        .set_len(ctl.opdata_len.load(Relaxed))
-        .map_err(|e| format!("truncate oplog.data: {e}"))?;
-    // Each machine's disks: their parts of the shared operation log (`machine/NAME/boot-K/`, K the
-    // boot a disk began with).
-    if !c.machines.is_empty() {
-        let run = bdir.parent().unwrap_or(Path::new("."));
-        crate::durability::log::split_machines(&bdir, |k, b| {
-            c.machines.get(k.wrapping_sub(1)).map(|n| {
-                run.join("machine")
-                    .join(&n.name)
-                    .join(crate::durability::check::boot_dir(b))
-            })
-        })?;
+        drop(machine_stdio);
+        // Truncate preallocated oplog files back to their written lengths before any reader sees them.
+        disk_opmeta
+            .as_ref()
+            .unwrap()
+            .set_len(ctl.oplog_len.load(Relaxed))
+            .map_err(|e| format!("truncate oplog.meta: {e}"))?;
+        disk_opdata
+            .as_ref()
+            .unwrap()
+            .set_len(ctl.opdata_len.load(Relaxed))
+            .map_err(|e| format!("truncate oplog.data: {e}"))?;
+        // Each machine's disks: their parts of the shared operation log (`machine/NAME/boot-K/`, K the
+        // boot a disk began with).
+        if !c.machines.is_empty() {
+            let run = dir.parent().unwrap_or(Path::new("."));
+            crate::durability::log::split_machines(dir, |k, b| {
+                c.machines.get(k.wrapping_sub(1)).map(|n| {
+                    run.join("machine")
+                        .join(&n.name)
+                        .join(crate::durability::check::boot_dir(b))
+                })
+            })?;
+        }
+    } else {
+        drop(machine_stdio);
+        if fd_size(stdout_fd) > stdio_max {
+            truncated.push("stdout");
+        }
+        if fd_size(stderr_fd) > stdio_max {
+            truncated.push("stderr");
+        }
     }
 
+    let read_stderr = || -> String {
+        if let Some(dir) = &bdir_buf {
+            fs::read_to_string(dir.join("stderr")).unwrap_or_default()
+        } else {
+            read_fd_string(stderr_fd, stdio_max.min(64 << 20) as usize)
+        }
+    };
+    let read_sandbox_log = || -> String {
+        if let Some(dir) = &bdir_buf {
+            fs::read_to_string(dir.join("sandbox.log")).unwrap_or_default()
+        } else {
+            read_fd_string(sandbox_log_fd, 4 << 20)
+        }
+    };
+
     let mut verdict = Verdict::decode(&verdict_text).unwrap_or_else(|| {
-        let err = fs::read_to_string(bdir.join("stderr")).unwrap_or_default()
-            + &fs::read_to_string(bdir.join("sandbox.log")).unwrap_or_default();
+        let err = read_stderr() + &read_sandbox_log();
         let last = err
             .lines()
             .rev()
@@ -1814,10 +2915,9 @@ pub fn run_boot_with_worker(
         )
     });
     if verdict.class == "failed" {
-        if let Ok(err) = fs::read_to_string(bdir.join("stderr")) {
-            if let Some(l) = err.lines().find(|l| l.starts_with("INVARIANT ")) {
-                verdict.detail = l.to_string();
-            }
+        let err = read_stderr();
+        if let Some(l) = err.lines().find(|l| l.starts_with("INVARIANT ")) {
+            verdict.detail = l.to_string();
         }
     }
 
@@ -1832,11 +2932,28 @@ pub fn run_boot_with_worker(
         );
     }
     let log_len = ctl.log_len.load(Relaxed);
-    log.set_len(log_len)
-        .map_err(|e| format!("truncate boundary.log: {e}"))?;
-    if c.observe {
-        crate::log::take_observations(&bdir)?;
+    if let Some(dir) = &bdir_buf {
+        disk_log
+            .as_ref()
+            .unwrap()
+            .set_len(log_len)
+            .map_err(|e| format!("truncate boundary.log: {e}"))?;
+        if c.observe {
+            crate::log::take_observations(dir)?;
+        }
+    } else if let Some(w) = bw.as_deref_mut() {
+        let log_cap = ctl.log_cap.load(Relaxed);
+        w.finalize_ephemeral_log(log_len as usize, log_cap, timed_out || worker_dirty)?;
     }
+    // Capture any newly scanned RO mappings into the worker's carried ScanTab.
+    if use_scan_cache && !timed_out && !worker_dirty && verdict.class != "infra" {
+        if let Some(w) = bw {
+            unsafe { Ctl::capture_scan_tab(ctl_ptr, &mut w.scan_cache) };
+        }
+    }
+    drop(disk_export);
+    drop(disk_sandbox_log);
+    drop(owned_stdin);
     let t_stdio_done = crate::profile::stamp();
     let mut refused: Vec<String> = ctl
         .denied_nrs()
@@ -1944,8 +3061,9 @@ pub fn run_boot_with_worker(
             mono_ns()
         );
     }
-    unsafe { libc::munmap(ctl_ptr as *mut _, CTL_SIZE) };
-    drop(memfd);
+    drop(_ctl_unmap);
+    drop(owned_ctl_fd);
+    drop(owned_cmplog_fd);
     Ok(end)
 }
 
@@ -2151,9 +3269,148 @@ pub fn native_main(args: &[String]) -> Res<std::process::ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn rt_id_is_hash_bytes() {
         let h = proto::rec::hash_bytes(0x7274, super::RT);
         assert_eq!(super::RT_ID, format!("{h:016x}"));
+    }
+
+    #[test]
+    fn batch_worker_ctl_reset_and_scan_tab_carryover() {
+        let mut bw = BatchWorker::new();
+        let (_fd1, ptr1) = bw.ensure_ctl().expect("ensure_ctl 1");
+        let cfg = Config::default_with_seed(42);
+        unsafe { Ctl::init(ptr1 as *mut Ctl, cfg) };
+        let key = proto::ctl::ScanKey {
+            dev: 1,
+            ino: 2,
+            off: 0,
+            len: 4096,
+            zero: 4096,
+            size: 4096,
+            mtime_ns: 123,
+            ctime_ns: 456,
+        };
+        unsafe {
+            let st = proto::ctl::ScanTab::at(ptr1);
+            assert!(st.record(0, (0x10 << 8) | 4));
+            st.commit(key, 1);
+            assert_eq!(Ctl::capture_scan_tab(ptr1, &mut bw.scan_cache), 1);
+        }
+        assert_eq!(bw.scan_cache.len(), 1);
+
+        // Second boot on same BatchWorker: ctl must be zeroed, then ScanTab seeded back.
+        let (_fd2, ptr2) = bw.ensure_ctl().expect("ensure_ctl 2");
+        assert_eq!(ptr1, ptr2);
+        unsafe {
+            // Ctl magic must be cleared before Ctl::init.
+            assert_eq!(Ctl::at(ptr2).magic.load(Relaxed), 0);
+            assert_eq!(proto::ctl::ScanTab::at(ptr2).len(), 0);
+            Ctl::init(ptr2 as *mut Ctl, cfg);
+            Ctl::seed_scan_tab(ptr2, &bw.scan_cache);
+            assert_eq!(
+                proto::ctl::ScanTab::at(ptr2).find(&key),
+                Some(&[(0x10 << 8) | 4][..])
+            );
+        }
+    }
+
+    #[test]
+    fn batch_worker_ephemeral_log_and_coverage_reuse() {
+        let mut bw = BatchWorker::new();
+        let log_fd = bw.prepare_ephemeral_log().expect("prepare log 1");
+        let sample = b"hello-boundary-log";
+        unsafe {
+            std::ptr::copy_nonoverlapping(sample.as_ptr(), bw.log_ptr, sample.len());
+        }
+        bw.finalize_ephemeral_log(sample.len(), LOG_INIT, false)
+            .expect("finalize log 1");
+        assert_eq!(bw.boundary_log(), sample);
+
+        // Next boot clears the buffer and reuses the same memfd.
+        let log_fd2 = bw.prepare_ephemeral_log().expect("prepare log 2");
+        assert_eq!(log_fd, log_fd2);
+        assert_eq!(bw.boundary_log(), b"");
+        let first_bytes = unsafe { std::slice::from_raw_parts(bw.log_ptr, sample.len()) };
+        assert!(first_bytes.iter().all(|&b| b == 0));
+
+        // Coverage memfd is persistently mmapped and zeroable in place.
+        let cov_fd = bw.coverage_fd().expect("cov fd");
+        assert_eq!(
+            bw.coverage_bytes().len(),
+            proto::plan::COVERAGE_SIZE as usize
+        );
+        unsafe { *bw.cov_ptr = 7 };
+        assert_eq!(bw.coverage_bytes()[0], 7);
+        assert_eq!(bw.coverage_fd().expect("cov fd 2"), cov_fd);
+    }
+
+    #[test]
+    fn persistent_broker_clean_cycle() {
+        let cpu = default_cpu();
+        let b = PersistentBroker::start(cpu).expect("start broker");
+        assert!(b.end());
+        drop(b);
+    }
+
+    #[test]
+    fn batch_worker_restore_memfd_reuse_and_decode() {
+        use crate::durability::content::Content;
+        use crate::durability::tree::{Kind, Node, Tree};
+        use std::collections::BTreeMap;
+
+        let mut bw = BatchWorker::new();
+        let mut t1 = Tree::default();
+        t1.nodes.insert(
+            b"a.txt".to_vec(),
+            Node {
+                kind: Kind::File,
+                mode: 0o644,
+                uid: 1000,
+                gid: 1000,
+                ino: 2,
+                data: Content::from_slice(b"first-boot-state"),
+                xattrs: BTreeMap::new(),
+                mtime: None,
+            },
+        );
+        let enc1 = t1.encode();
+        let fd1 = bw.prepare_restore(&enc1).expect("prepare_restore 1");
+        assert_eq!(fd_size(fd1), enc1.len() as u64);
+
+        // Reuse the same memfd for a smaller second tree (verifies truncation + offset reset).
+        let t2 = Tree::default();
+        let enc2 = t2.encode();
+        assert!(enc2.len() < enc1.len());
+        let fd2 = bw.prepare_restore(&enc2).expect("prepare_restore 2");
+        assert_eq!(fd1, fd2);
+        assert_eq!(fd_size(fd2), enc2.len() as u64);
+
+        let mut buf = vec![0u8; enc2.len()];
+        let n = unsafe { libc::pread(fd2, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert_eq!(n as usize, enc2.len());
+        assert_eq!(Tree::decode(&buf).expect("decode t2"), t2);
+    }
+
+    #[test]
+    fn batch_worker_cmplog_memfd_and_sha256_parse() {
+        let mut bw = BatchWorker::new();
+        assert!(bw.cmplog_bytes().is_empty());
+        let fd1 = bw.cmplog_fd().expect("cmplog fd 1");
+        assert_eq!(bw.cmplog_bytes().len(), proto::plan::CMPLOG_SIZE as usize);
+        unsafe { *bw.cmplog_ptr.add(4) = 3 };
+        assert_eq!(bw.cmplog_bytes()[4], 3);
+        assert_eq!(bw.cmplog_fd().expect("cmplog fd 2"), fd1);
+
+        let hex = "0123456789abcdefABCDEF01234567890123456789abcdef0123456789abcdef";
+        let sha = parse_sha256_hex(hex).expect("valid sha256");
+        assert_eq!(sha[0], 0x01);
+        assert_eq!(sha[1], 0x23);
+        assert_eq!(sha[8], 0xab);
+        assert_eq!(sha[31], 0xef);
+        assert!(parse_sha256_hex("short").is_none());
+        assert!(parse_sha256_hex(&"z".repeat(64)).is_none());
     }
 }

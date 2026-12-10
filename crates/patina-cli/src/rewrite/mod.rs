@@ -27,6 +27,7 @@ pub mod cache;
 mod class;
 #[cfg(target_arch = "x86_64")]
 mod code;
+pub mod dict;
 pub(crate) mod elf;
 #[cfg(target_arch = "x86_64")]
 mod flags;
@@ -34,6 +35,7 @@ pub mod par;
 mod plan;
 #[cfg(target_arch = "x86_64")]
 mod points;
+mod scan;
 mod standalone;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
@@ -50,18 +52,32 @@ pub const HOST_MACHINE: u16 = elf::EM_X86_64;
 #[cfg(target_arch = "aarch64")]
 pub const HOST_MACHINE: u16 = elf::EM_AARCH64;
 
+#[allow(unused_imports)]
+pub use dict::parse_cmplog_tokens;
+
 /// The plan for the file `elf`, made by patina build `build`. A pure function of both: the
 /// same bytes on any number of threads (`par`). An x86_64 file is planned on an x86_64 host
 /// (its decoder is built there only); an arm64 file on any host.
 pub fn make_plan(elf: &elf::Elf, build: &str, par: &par::Par) -> Res<Plan> {
-    make_plan_with(elf, build, false, par)
+    make_plan_full(elf, build, false, false, par)
 }
 
+#[allow(dead_code)]
 pub fn make_plan_with(elf: &elf::Elf, build: &str, coverage: bool, par: &par::Par) -> Res<Plan> {
+    make_plan_full(elf, build, coverage, false, par)
+}
+
+pub fn make_plan_full(
+    elf: &elf::Elf,
+    build: &str,
+    coverage: bool,
+    cmplog: bool,
+    par: &par::Par,
+) -> Res<Plan> {
     match elf.machine {
         #[cfg(target_arch = "x86_64")]
-        elf::EM_X86_64 => x86::make_plan(elf, build, coverage, par),
-        elf::EM_AARCH64 => a64::make_plan_with(elf, build, coverage, par),
+        elf::EM_X86_64 => x86::make_plan(elf, build, coverage, cmplog, par),
+        elf::EM_AARCH64 => a64::make_plan_full(elf, build, coverage, cmplog, par),
         _ => Err("unsupported architecture: x86_64 files are planned on x86_64 hosts".into()),
     }
 }
@@ -75,20 +91,31 @@ pub fn plan_verified(
     build: &str,
     par: &par::Par,
 ) -> Res<(Plan, Vec<u8>, Vec<String>)> {
-    plan_verified_with(elf, build, false, par)
+    plan_verified_full(elf, build, false, false, par)
 }
 
+#[allow(dead_code)]
 pub fn plan_verified_with(
     elf: &elf::Elf,
     build: &str,
     coverage: bool,
     par: &par::Par,
 ) -> Res<(Plan, Vec<u8>, Vec<String>)> {
+    plan_verified_full(elf, build, coverage, false, par)
+}
+
+pub fn plan_verified_full(
+    elf: &elf::Elf,
+    build: &str,
+    coverage: bool,
+    cmplog: bool,
+    par: &par::Par,
+) -> Res<(Plan, Vec<u8>, Vec<String>)> {
     match elf.machine {
         #[cfg(target_arch = "x86_64")]
         elf::EM_X86_64 => {
             let (plan, found) = par.join(
-                || make_plan_with(elf, build, coverage, par),
+                || make_plan_full(elf, build, coverage, cmplog, par),
                 || verify::Found::new(elf),
             );
             let plan = plan?;
@@ -97,7 +124,7 @@ pub fn plan_verified_with(
         }
         elf::EM_AARCH64 => {
             let (plan, found) = par.join(
-                || make_plan_with(elf, build, coverage, par),
+                || make_plan_full(elf, build, coverage, cmplog, par),
                 || a64::verify::Found::new(elf),
             );
             let plan = plan?;
@@ -370,10 +397,10 @@ mod x86 {
     use std::collections::{btree_map::Entry, BTreeMap};
 
     /// The plan for the file `elf`, made by patina build `build`. A pure function of both.
-    pub fn make_plan(elf: &Elf, build: &str, coverage: bool, par: &Par) -> Res<Plan> {
+    pub fn make_plan(elf: &Elf, build: &str, coverage: bool, cmplog: bool, par: &Par) -> Res<Plan> {
         let text: Vec<(u64, &[u8])> = elf.text.iter().map(|t| (t.addr, elf.bytes(t))).collect();
         let code = Code::analyze(&text, &elf.anchors, &elf.extents, elf.exec, par);
-        let (choices, patches) = points::select_with(&code, coverage, par);
+        let (choices, patches) = points::select_with(&code, coverage, &elf.sdk_ranges, par);
         let tramp_vaddr = elf.image_end().next_multiple_of(PAGE);
         let cov_sha = coverage.then_some(&elf.sha256);
         let mut em = points::emit_with(&code, &patches, tramp_vaddr, cov_sha, par);
@@ -418,6 +445,8 @@ mod x86 {
                 _ => runs.push(Pages { vaddr: p, bytes }),
             }
         }
+        let (has_scans, scans) = super::scan::bake(elf);
+        let dict = super::dict::extract(elf);
         let c = code.census(par);
         let f = code.refusals;
         let mut counts: Vec<(String, u64)> = [
@@ -435,6 +464,15 @@ mod x86 {
             ("refused-extent", f.extent),
             ("refused-read", f.read),
             ("patches", em.sites.len() as u64),
+            (
+                "cov-only-sites",
+                em.sites
+                    .iter()
+                    .filter(|s| proto::plan::is_cov_only_kind(s.kind))
+                    .count() as u64,
+            ),
+            ("baked-scans", scans.len() as u64),
+            ("dict-tokens", dict.len() as u64),
             ("groups", em.groups),
             ("group-interiors", em.entries.len() as u64 - cpuid.0),
             ("cpuid-patched", cpuid.0),
@@ -468,6 +506,8 @@ mod x86 {
         Ok(Plan {
             machine: elf.machine,
             coverage,
+            cmplog,
+            has_scans,
             sha256: elf.sha256,
             build: build.to_string(),
             cell: CELL,
@@ -476,7 +516,9 @@ mod x86 {
             tramp: em.tramp,
             sites: em.sites,
             entries: em.entries,
+            scans,
             counts,
+            dict,
         })
     }
 }
@@ -504,5 +546,57 @@ mod x86_cov_tests {
         let decoded = Plan::from_bytes(&bytes).expect("decode coverage plan");
         assert!(decoded.coverage);
         assert_eq!(decoded.sites.len(), plan.sites.len());
+    }
+}
+
+#[cfg(test)]
+mod cov_saturation_tests {
+    /// Cross-platform verification of the Plan v3 x86_64 coverage prefix encoding
+    /// (`inc byte [abs32]; jnz +7; dec byte [abs32]`) — saturates at 255 in 16 bytes while
+    /// preserving `CF` so plain and `--coverage` select identical compute switch sites.
+    #[test]
+    fn x86_coverage_encoding_and_saturation_at_255() {
+        let addr = (proto::plan::COVERAGE_MAP + 0x1234) as u32;
+        let mut prefix = Vec::with_capacity(proto::plan::X86_COV_LEN as usize);
+        // inc byte ptr [abs32]  (opcode 0xfe, /0 => ModRM 0x04, SIB 0x25 = [disp32])
+        prefix.extend_from_slice(&[0xfe, 0x04, 0x25]);
+        prefix.extend_from_slice(&addr.to_le_bytes());
+        // jnz +7                (skip 7-byte dec when result != 0)
+        prefix.extend_from_slice(&[0x75, 0x07]);
+        // dec byte ptr [abs32]  (opcode 0xfe, /1 => ModRM 0x0c, SIB 0x25 = [disp32])
+        prefix.extend_from_slice(&[0xfe, 0x0c, 0x25]);
+        prefix.extend_from_slice(&addr.to_le_bytes());
+        assert_eq!(prefix.len(), proto::plan::X86_COV_LEN as usize);
+        assert_eq!(prefix[0..3], [0xfe, 0x04, 0x25]);
+        assert_eq!(prefix[7..9], [0x75, 0x07]);
+        assert_eq!(prefix[9..12], [0xfe, 0x0c, 0x25]);
+        assert_eq!(prefix[3..7], prefix[12..16]);
+
+        // Model `inc byte [m]; jnz +7; dec byte [m]` on all 256 byte values and 1,000 hits.
+        let step_inc_jnz_dec = |b: u8| -> u8 {
+            let v = b.wrapping_add(1);
+            if v == 0 {
+                v.wrapping_sub(1)
+            } else {
+                v
+            }
+        };
+        for v in 0u8..=255 {
+            assert_eq!(
+                step_inc_jnz_dec(v),
+                v.saturating_add(1),
+                "transition from {v}"
+            );
+        }
+        let mut ctr = 0u8;
+        for hit in 1..=1000u32 {
+            ctr = step_inc_jnz_dec(ctr);
+            assert_eq!(ctr, hit.min(255) as u8, "after {hit} hits");
+            assert_ne!(ctr, 0, "counter must never wrap to 0");
+            if hit >= 2 {
+                assert_ne!(ctr, 1, "counter must never wrap to 1");
+            }
+        }
+        assert_eq!(ctr, 255);
     }
 }

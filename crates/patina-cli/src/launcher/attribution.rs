@@ -142,9 +142,24 @@ pub struct Faults {
     /// With machines: the link faults' chances on the links they act on (`faulted_links`), which
     /// replace the run-wide counters as their eligible counts.
     link_elig: Option<[u64; 5]>,
+    /// Deduplicated injected-fault novelty keys `hash(kind, class, caller_site)`.
+    fault_keys: Vec<u64>,
+    /// Deduplicated preemption interleaving novelty keys `hash(rip_out, rip_in)`.
+    interleaving_keys: Vec<u64>,
 }
 
 impl Faults {
+    /// Feedback keys collected across all boots in this run: `(fault_keys, interleaving_keys)`.
+    pub fn feedback_keys(&self) -> (Vec<u64>, Vec<u64>) {
+        let mut fk = self.fault_keys.clone();
+        fk.sort_unstable();
+        fk.dedup();
+        let mut ik = self.interleaving_keys.clone();
+        ik.sort_unstable();
+        ik.dedup();
+        (fk, ik)
+    }
+
     fn push(&mut self, v: Value) {
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -152,13 +167,18 @@ impl Faults {
         self.recent.push_back(v);
     }
 
-    /// Fold boot `k`: its counters and the `Injected` records of its boundary log.
+    /// Fold boot `k`: its counters and the `Injected` records of its boundary log on disk.
     pub fn add_boot(&mut self, bdir: &Path, k: u64, end: &BootEnd) {
+        let b = std::fs::read(bdir.join("boundary.log")).unwrap_or_default();
+        self.add_boot_bytes(&b, k, end);
+    }
+
+    /// Fold boot `k`: its counters and the `Injected` records of an in-memory boundary log slice.
+    pub fn add_boot_bytes(&mut self, b: &[u8], k: u64, end: &BootEnd) {
         for (a, b) in self.eligible.iter_mut().zip(end.eligible) {
             *a += b;
         }
         self.crash_points += end.crash_points;
-        let b = std::fs::read(bdir.join("boundary.log")).unwrap_or_default();
         // Decoded as needed, never all at once: a log can be as large as [run] log-limit.
         let chunks = b.as_chunks::<REC_SIZE>().0;
         let rec = |i: usize| chunks.get(i).map(|c| Rec::from_bytes(c));
@@ -178,12 +198,44 @@ impl Faults {
                 }
             }
         }
+        let mut last_preempt: Option<(u16, u64)> = None;
         for (i, c) in chunks.iter().enumerate() {
             let r = &Rec::from_bytes(c);
+            if r.kind == RecKind::Preempt as u8 && (r.nr == proto::compute::PREEMPT_NR || r.nr == 2)
+            {
+                let rip = r.args[0];
+                if let Some((prev_slot, prev_rip)) = last_preempt {
+                    if prev_slot != r.slot && (prev_rip != 0 || rip != 0) {
+                        self.interleaving_keys
+                            .push(batch_proto::interleaving_novelty_key(prev_rip, rip));
+                    }
+                }
+                last_preempt = Some((r.slot, rip));
+                continue;
+            }
             if r.kind != RecKind::Injected as u8 {
                 continue;
             }
-            let (fault, mut e) = injected(r, rec(i + 1), rec(i + 2));
+            let n1 = rec(i + 1);
+            let n2 = rec(i + 2);
+            // Record injected-fault novelty key `(kind, class, caller/site)`.
+            {
+                let kind = r.args[0];
+                let class = r.args[1];
+                let site_id = match n1.filter(|n| n.kind == RecKind::Name as u8 && n.seq == r.seq) {
+                    Some(n) => {
+                        let (bytes, len, _) = n.name_bytes();
+                        batch_proto::fnv1a_bytes(
+                            (r.nr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                            &bytes[..len],
+                        )
+                    }
+                    None => ((r.nr as u64) << 32) ^ r.args[2] ^ r.out_hash,
+                };
+                self.fault_keys
+                    .push(batch_proto::fault_novelty_key(kind, class, site_id));
+            }
+            let (fault, mut e) = injected(r, n1, n2);
             name_link(&mut e, &self.machines);
             if r.args[0] == INJ_NET_CUT {
                 // The sides by name.
@@ -586,4 +638,94 @@ pub fn line(f: &Value) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec_bytes(r: &Rec) -> Vec<u8> {
+        let mut out = vec![0u8; REC_SIZE];
+        unsafe {
+            std::ptr::copy_nonoverlapping(r as *const Rec as *const u8, out.as_mut_ptr(), REC_SIZE);
+        }
+        out
+    }
+
+    #[test]
+    fn extracts_fault_and_interleaving_keys_from_boundary_bytes() {
+        let mut inj: Rec = unsafe { std::mem::zeroed() };
+        inj.seq = 1;
+        inj.kind = RecKind::Injected as u8;
+        inj.nr = 1;
+        inj.args[0] = INJ_ERROR;
+        inj.args[1] = 2;
+        inj.args[2] = libc::EIO as u64;
+
+        let mut p1: Rec = unsafe { std::mem::zeroed() };
+        p1.seq = 2;
+        p1.kind = RecKind::Preempt as u8;
+        p1.slot = 0;
+        p1.nr = proto::compute::PREEMPT_NR;
+        p1.args[0] = 0x401000;
+
+        let mut p2: Rec = unsafe { std::mem::zeroed() };
+        p2.seq = 3;
+        p2.kind = RecKind::Preempt as u8;
+        p2.slot = 1;
+        p2.nr = proto::compute::PREEMPT_NR;
+        p2.args[0] = 0x402000;
+
+        let mut p3: Rec = unsafe { std::mem::zeroed() };
+        p3.seq = 4;
+        p3.kind = RecKind::Preempt as u8;
+        p3.slot = 1; // same slot: should not emit an interleaving edge
+        p3.nr = proto::compute::PREEMPT_NR;
+        p3.args[0] = 0x403000;
+
+        let mut bytes = Vec::new();
+        for r in [&inj, &p1, &p2, &p3] {
+            bytes.extend_from_slice(&rec_bytes(r));
+        }
+
+        let end = BootEnd {
+            verdict: crate::outcome::Verdict::new("ok", ""),
+            digest: 0,
+            seq: 4,
+            vclock_ns: 0,
+            traps: 0,
+            switches: 0,
+            log_bytes: bytes.len() as u64,
+            crash_points: 0,
+            eligible: [0; proto::faults::NKIND],
+            io: [0; 5],
+            insn: Default::default(),
+            net: [0; NET_FIELDS],
+            unix_sockets: 0,
+            tmpfs_full: 0,
+            shadow_bytes: 0,
+            sdk: Default::default(),
+            fault_after_seq: 0,
+            fault_until_seq: 0,
+            settle: [0; 2],
+            ready_ns: [0; proto::machine::MAX_MACHINES],
+            sched: [0; proto::ctl::SCHED_FIELDS],
+            plans: [0; proto::ctl::PLAN_FIELDS],
+            compute: [0; 5],
+            compute_images: Default::default(),
+            refused: vec![],
+            missing: vec![],
+            machines: None,
+            timing: None,
+        };
+
+        let mut faults = Faults::default();
+        faults.add_boot_bytes(&bytes, 0, &end);
+        let (fkeys, ikeys) = faults.feedback_keys();
+        assert_eq!(fkeys.len(), 1);
+        assert_eq!(
+            ikeys,
+            vec![batch_proto::interleaving_novelty_key(0x401000, 0x402000)]
+        );
+    }
 }

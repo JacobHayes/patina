@@ -30,6 +30,7 @@ pub mod swap;
 pub mod table;
 pub mod vfs;
 pub mod wire;
+pub mod zygote;
 
 pub use ctl::{Config, Ctl, Op, Reply, Request, Slot};
 pub use draw::{draw, fill, fill_from, Stream};

@@ -48,8 +48,21 @@ pub fn replay(args: &Args) -> Res<Replayed> {
     if let Some(n) = crate::config::parse_profile_cpu(args)? {
         cfg.profile_cpu_interval = n;
     }
-    if args.has("--coverage") {
+    if args.has("--coverage") && args.has("--no-coverage") {
+        return Err("--coverage and --no-coverage cannot be combined".into());
+    }
+    if args.has("--no-coverage") {
+        cfg.coverage = false;
+    } else if args.has("--coverage") {
         cfg.coverage = true;
+    }
+    if args.has("--cmplog") && args.has("--no-cmplog") {
+        return Err("--cmplog and --no-cmplog cannot be combined".into());
+    }
+    if args.has("--no-cmplog") {
+        cfg.cmplog = false;
+    } else if args.has("--cmplog") {
+        cfg.cmplog = true;
     }
     let recorded = read_json(&rundir.join("result.json"))?;
     let out = match args.last("--out") {

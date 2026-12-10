@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 pub const MAGIC: u64 = 0x7461_705f_6c74_6321; // "!ctl_pat"
 #[cfg(not(feature = "profile"))]
-pub const LAYOUT_VERSION: u64 = 33;
+pub const LAYOUT_VERSION: u64 = 37;
 #[cfg(feature = "profile")]
-pub const LAYOUT_VERSION: u64 = 33 | (1 << 32);
+pub const LAYOUT_VERSION: u64 = 37 | (1 << 32);
 pub const MAX_THREADS: usize = 1024;
 
 /// `Ctl::sup_fast` capability bits published by the supervisor on each `reply`:
@@ -87,6 +87,9 @@ pub struct Config {
     /// Black-box ELF-rewriter edge-coverage bitmap (`--coverage`). 0: off, 1: active at
     /// `plan::COVERAGE_MAP` backed by `FD_COVERAGE`.
     pub coverage: u64,
+    /// Lean boundary logging (`--lean-log`): skip `log_paths` `Str` records and use a faster
+    /// wide buffer hash while preserving `log_limit` semantics and determinism. 0: off, 1: on.
+    pub lean_log: u64,
 }
 
 /// The longest disk path, with its NUL.
@@ -173,6 +176,7 @@ impl Config {
             debug: 0,
             profile_cpu_interval: 0,
             coverage: 0,
+            lean_log: 0,
         }
     }
 }
@@ -269,6 +273,12 @@ pub struct Ctl {
     pub runnable_pos: AtomicU64,
     /// 64-bit Bloom filter of parked futex addresses (`futex_bloom_mask`); 0 when none parked.
     pub futex_bloom: AtomicU64,
+    /// Post-loader zygote 2-step barrier futex (`proto::zygote::ZYGOTE_READY_*`):
+    /// `0` (initial) -> `1` (`GUEST_UP`, set by `G` after `map_shared`) ->
+    /// `2` (`SUP_GO`, set by `P1` after `wire`/`udp`/`write_base`/`slot(0)`/`pidfd_open(2)`),
+    /// or `3` (`ABORT`).
+    pub zygote_ready: AtomicU32,
+    pub _zygote_pad: u32,
 }
 
 /// Where `patina ctl settle` stopped the faults: its sequence number and virtual time (0: no
@@ -442,13 +452,13 @@ pub const TM_SANDBOX_PID1: usize = 6;
 pub const TM_SANDBOX_SETUP: usize = 7;
 
 /// Site kinds counted in `InsnCtl::patched` (index 0 unused).
-pub const INSN_KINDS: usize = 5;
+pub const INSN_KINDS: usize = 6;
 
 /// Instruction-channel counters, summed over every process of the run.
 #[repr(C)]
 pub struct InsnCtl {
     /// Sites patched, by `proto::insn::SiteKind` (x86_64: 1 rdrand, 2 rdseed, 4 pause; arm64:
-    /// 1 rndr, 2 rndrrs, 4 pause).
+    /// 1 rndr, 2 rndrrs, 4 pause, 5 set_tls).
     pub patched: [AtomicU64; INSN_KINDS],
     /// Emulated executions, by `INSN_*` index.
     pub emulated: [AtomicU64; 8],
@@ -626,10 +636,11 @@ impl ComputeTab {
 pub const SCAN_ENTRIES: usize = 64;
 pub const SCAN_VERDICTS: usize = 16384;
 
-/// What a scan's bytes are a function of: the file (device and inode, on a read-only mount, so
-/// its bytes cannot change during the run), the part of it mapped (file offset, length) and
-/// where the mapping's bytes stop being the file's (`zero`: the loader zeroes the tail of an
-/// image's last file page before its `.bss`; the length when nothing was zeroed).
+/// What a scan's bytes are a function of: the file (device, inode, size, mtime and ctime, on a
+/// read-only mount, so its bytes cannot change during the run or falsely hit across carried-over
+/// batch jobs if modified in place), the part of it mapped (file offset, length) and where the
+/// mapping's bytes stop being the file's (`zero`: the loader zeroes the tail of an image's last
+/// file page before its `.bss`; the length when nothing was zeroed).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ScanKey {
@@ -638,6 +649,9 @@ pub struct ScanKey {
     pub off: u64,
     pub len: u64,
     pub zero: u64,
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
 }
 
 #[repr(C)]
@@ -665,7 +679,46 @@ pub struct ScanTab {
 pub const SCAN_TAB_OFFSET: usize = (COMPUTE_TAB_OFFSET + COMPUTE_TAB_SIZE + 0xFFF) & !0xFFF;
 pub const SCAN_TAB_SIZE: usize = core::mem::size_of::<ScanTab>();
 
+impl Default for ScanTab {
+    fn default() -> ScanTab {
+        ScanTab::empty()
+    }
+}
+
 impl ScanTab {
+    /// An empty `ScanTab` (all zero).
+    pub const fn empty() -> ScanTab {
+        ScanTab {
+            n: 0,
+            used: 0,
+            entries: [ScanEntry {
+                key: ScanKey {
+                    dev: 0,
+                    ino: 0,
+                    off: 0,
+                    len: 0,
+                    zero: 0,
+                    size: 0,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                },
+                first: 0,
+                n: 0,
+            }; SCAN_ENTRIES],
+            verdicts: [0; SCAN_VERDICTS],
+        }
+    }
+
+    /// Number of valid entries stored in this table.
+    pub fn len(&self) -> usize {
+        (self.n as usize).min(SCAN_ENTRIES)
+    }
+
+    /// Whether no scan entries are stored.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
     /// # Safety
     /// `ctl_base` must point at a full control region of `CTL_SIZE` bytes.
     #[allow(clippy::mut_from_ref)]
@@ -707,6 +760,79 @@ impl ScanTab {
         };
         self.used += n as u64;
         self.n += 1;
+    }
+
+    /// Replace `self` with all valid entries and verdicts from `src`, touching only the
+    /// active prefix (`n` entries and `used` verdicts) so untouched pages in a fresh
+    /// control memfd are never faulted in.
+    pub fn copy_from(&mut self, src: &ScanTab) {
+        self.n = 0;
+        self.used = 0;
+        self.merge_from(src);
+    }
+
+    /// Append any valid entries from `src` whose `ScanKey` is not already present in `self`,
+    /// stopping cleanly if `self` runs out of entry or verdict capacity. Returns the number
+    /// of newly added entries.
+    pub fn merge_from(&mut self, src: &ScanTab) -> usize {
+        let src_n = (src.n as usize).min(SCAN_ENTRIES);
+        let src_used = (src.used as usize).min(SCAN_VERDICTS);
+        let mut added = 0;
+        for e in &src.entries[..src_n] {
+            if e.key.len == 0 {
+                continue;
+            }
+            let first = e.first as usize;
+            let count = e.n as usize;
+            let Some(end) = first.checked_add(count) else {
+                continue;
+            };
+            if end > src_used {
+                continue;
+            }
+            if self.find(&e.key).is_some() {
+                continue;
+            }
+            let dst_n = self.n as usize;
+            let dst_used = self.used as usize;
+            if dst_n >= SCAN_ENTRIES || dst_used + count > SCAN_VERDICTS {
+                continue;
+            }
+            self.verdicts[dst_used..dst_used + count].copy_from_slice(&src.verdicts[first..end]);
+            self.entries[dst_n] = ScanEntry {
+                key: e.key,
+                first: dst_used as u32,
+                n: count as u32,
+            };
+            self.used = (dst_used + count) as u64;
+            self.n = (dst_n + 1) as u64;
+            added += 1;
+        }
+        added
+    }
+
+    /// Seed `self`'s cached scans into a freshly initialized control region at `ctl_base`
+    /// (after `Ctl::init`). Touches only the active prefix of `ScanTab`.
+    ///
+    /// # Safety
+    /// `ctl_base` must point at a mapped, writable control region of `CTL_SIZE` bytes
+    /// that no guest or supervisor is accessing yet.
+    pub unsafe fn seed_into(&self, ctl_base: *mut u8) {
+        if self.n == 0 {
+            return;
+        }
+        ScanTab::at(ctl_base).copy_from(self);
+    }
+
+    /// Merge any newly scanned entries from a finished control region at `ctl_base`
+    /// into `self`. Returns the number of newly captured entries.
+    ///
+    /// # Safety
+    /// `ctl_base` must point at a mapped control region of `CTL_SIZE` bytes that no
+    /// guest or supervisor is mutating.
+    pub unsafe fn capture_from(&mut self, ctl_base: *mut u8) -> usize {
+        let src = ScanTab::at(ctl_base);
+        self.merge_from(src)
     }
 }
 
@@ -1397,6 +1523,24 @@ impl Ctl {
         self.magic.load(Ordering::Acquire) == MAGIC
             && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
     }
+    /// Seed a cached `ScanTab` into a freshly initialized control region (after `Ctl::init`),
+    /// touching only the active prefix of entries and verdicts.
+    ///
+    /// # Safety
+    /// `ctl_base` must point at a mapped, writable control region of `CTL_SIZE` bytes
+    /// that no guest or supervisor is accessing yet.
+    pub unsafe fn seed_scan_tab(ctl_base: *mut u8, cached: &ScanTab) {
+        cached.seed_into(ctl_base);
+    }
+    /// Capture any newly scanned entries from a finished control region into `dst`.
+    /// Returns the number of newly added entries.
+    ///
+    /// # Safety
+    /// `ctl_base` must point at a mapped control region of `CTL_SIZE` bytes that no
+    /// guest or supervisor is mutating.
+    pub unsafe fn capture_scan_tab(ctl_base: *mut u8, dst: &mut ScanTab) -> usize {
+        dst.capture_from(ctl_base)
+    }
 }
 
 #[cfg(test)]
@@ -1437,5 +1581,139 @@ mod tests {
         assert_eq!(t.used().len(), IMAGES_MAX);
         assert_eq!(t.dropped as usize, total - listed);
         assert!(t.used()[3..].iter().all(|e| e.starts == 1));
+    }
+
+    #[test]
+    fn scan_key_rejects_modified_file_metadata() {
+        let mut t = ScanTab::empty();
+        let base = ScanKey {
+            dev: 1,
+            ino: 2,
+            off: 0x1000,
+            len: 0x4000,
+            zero: 0x4000,
+            size: 0x5000,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: 1_700_000_000_000_000_000,
+        };
+        assert!(t.record(0, (0x10 << 8) | 4));
+        assert!(t.record(1, (0x24 << 8) | 4));
+        t.commit(base, 2);
+
+        assert_eq!(t.find(&base), Some(&[(0x10 << 8) | 4, (0x24 << 8) | 4][..]));
+        // Changing size, mtime_ns, or ctime_ns invalidates the cache hit.
+        assert_eq!(
+            t.find(&ScanKey {
+                size: base.size + 4,
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            t.find(&ScanKey {
+                mtime_ns: base.mtime_ns + 1,
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            t.find(&ScanKey {
+                ctime_ns: base.ctime_ns + 1,
+                ..base
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn scan_tab_carryover_merges_and_validates() {
+        extern crate std;
+        let alloc_ctl = || std::vec![0u64; CTL_SIZE.div_ceil(8)];
+        let alloc_scan = || {
+            let mut v = std::vec![0u64; SCAN_TAB_SIZE.div_ceil(8)];
+            // SAFETY: ScanTab is plain integers and arrays, aligned to u64.
+            let _ = &mut v;
+            v
+        };
+        let as_scan =
+            |v: &mut [u64]| -> &mut ScanTab { unsafe { &mut *(v.as_mut_ptr() as *mut ScanTab) } };
+
+        let mut cache_mem = alloc_scan();
+        let cache = as_scan(&mut cache_mem);
+
+        let mut ctl1_mem = alloc_ctl();
+        let ctl1_ptr = ctl1_mem.as_mut_ptr() as *mut u8;
+        unsafe { Ctl::init(ctl1_ptr as *mut Ctl, Config::default_with_seed(1)) };
+
+        let k1 = ScanKey {
+            dev: 7,
+            ino: 100,
+            off: 0,
+            len: 0x2000,
+            zero: 0x2000,
+            size: 0x2000,
+            mtime_ns: 11,
+            ctime_ns: 22,
+        };
+        let k2 = ScanKey { ino: 101, ..k1 };
+        let k3 = ScanKey { ino: 102, ..k1 };
+
+        // Job 1 scans k1 (2 verdicts) and k2 (0 verdicts: clean mapping).
+        unsafe {
+            let st1 = ScanTab::at(ctl1_ptr);
+            assert!(st1.record(0, 0x1004));
+            assert!(st1.record(1, 0x2004));
+            st1.commit(k1, 2);
+            st1.commit(k2, 0);
+        }
+
+        assert_eq!(unsafe { Ctl::capture_scan_tab(ctl1_ptr, cache) }, 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used, 2);
+        assert_eq!(cache.find(&k1), Some(&[0x1004, 0x2004][..]));
+        assert_eq!(cache.find(&k2), Some(&[][..]));
+
+        // Job 2 initializes a fresh Ctl, seeds cached ScanTab, and discovers k3.
+        let mut ctl2_mem = alloc_ctl();
+        let ctl2_ptr = ctl2_mem.as_mut_ptr() as *mut u8;
+        unsafe {
+            Ctl::init(ctl2_ptr as *mut Ctl, Config::default_with_seed(2));
+            Ctl::seed_scan_tab(ctl2_ptr, cache);
+            let st2 = ScanTab::at(ctl2_ptr);
+            assert_eq!(st2.find(&k1), Some(&[0x1004, 0x2004][..]));
+            assert_eq!(st2.find(&k2), Some(&[][..]));
+            assert!(st2.record(0, 0x3004));
+            st2.commit(k3, 1);
+        }
+
+        // Capturing ctl2 back into cache adds only k3 (no duplicates).
+        assert_eq!(unsafe { Ctl::capture_scan_tab(ctl2_ptr, cache) }, 1);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.used, 3);
+        assert_eq!(cache.find(&k3), Some(&[0x3004][..]));
+
+        // Corrupted/out-of-bounds entries and zeroed trailing entries are safely ignored.
+        let mut bad_mem = alloc_scan();
+        let bad = as_scan(&mut bad_mem);
+        bad.n = (SCAN_ENTRIES + 5) as u64;
+        bad.used = (SCAN_VERDICTS + 10) as u64;
+        bad.entries[0] = ScanEntry {
+            key: ScanKey { ino: 999, ..k1 },
+            first: SCAN_VERDICTS as u32,
+            n: 4,
+        };
+        bad.entries[1] = ScanEntry {
+            key: ScanKey { ino: 1000, ..k1 },
+            first: u32::MAX,
+            n: 2,
+        };
+        assert_eq!(cache.merge_from(bad), 0);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn config_lean_log_defaults_off() {
+        let cfg = Config::default_with_seed(7);
+        assert_eq!(cfg.lean_log, 0);
     }
 }

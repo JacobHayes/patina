@@ -253,6 +253,17 @@ pub fn movz_hi(rd: u32, v: u64) -> u32 {
     0xd2a0_0000 | ((v >> 16) as u32) << 5 | rd
 }
 
+/// `movz xd, #((addr >> 16) & 0xffff), lsl #16`: upper 16 bits of a 32-bit address (< 4 GiB).
+pub fn movz_hi16(rd: u32, addr: u64) -> u32 {
+    assert!(addr < (1 << 32), "address fits in 32 bits");
+    0xd2a0_0000 | (((addr >> 16) as u32) & 0xffff) << 5 | rd
+}
+
+/// `movk xd, #(addr & 0xffff)`: low 16 bits of a 32-bit address after `movz_hi16`.
+pub fn movk_lo16(rd: u32, addr: u64) -> u32 {
+    0xf280_0000 | ((addr as u32) & 0xffff) << 5 | rd
+}
+
 /// `adrp xd, page(to)` at `pc`, if in reach (±4 GiB).
 pub fn adrp(rd: u32, pc: u64, to: u64) -> Option<u32> {
     let d = ((to & !0xfff) as i64).wrapping_sub((pc & !0xfff) as i64) >> 12;

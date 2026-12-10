@@ -37,7 +37,7 @@ impl KernelStart {
             }
         }
     }
-    fn arg(&self, i: usize) -> &'static [u8] {
+    pub fn arg(&self, i: usize) -> &'static [u8] {
         unsafe { cstr(*self.argv.add(i)) }
     }
     pub fn aux(&self, t: u64) -> Option<u64> {
@@ -156,15 +156,42 @@ fn gnu_property(fd: u64, ph: &[Phdr], pr_type: u32) -> u32 {
 
 /// Map an ELF image. `path` must be NUL-terminated. `interp`: this is the interpreter.
 pub fn load(path: &[u8], dyn_base: u64, interp: bool) -> Image {
+    load_from(None, path, dyn_base, interp)
+}
+
+/// Map an ELF image, opening `path` via `openat2(dirfd, path, RESOLVE_IN_ROOT)` when
+/// `dirfd` is `Some` (zygote `Z` warmup inside `/newroot`), or `openat(AT_FDCWD, ...)` when `None`.
+pub fn load_from(dirfd: Option<i32>, path: &[u8], dyn_base: u64, interp: bool) -> Image {
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_IN_ROOT: u64 = 0x10;
     unsafe {
-        let fd = crate::fdlim::transient(|| {
-            sc4(
+        let fd = crate::fdlim::transient(|| match dirfd {
+            Some(dfd) => {
+                let how = OpenHow {
+                    flags: 0o2000000, // O_RDONLY | O_CLOEXEC
+                    mode: 0,
+                    resolve: RESOLVE_IN_ROOT,
+                };
+                sc4(
+                    nr::OPENAT2,
+                    dfd as u64,
+                    path.as_ptr() as u64,
+                    &how as *const OpenHow as u64,
+                    core::mem::size_of::<OpenHow>() as u64,
+                )
+            }
+            None => sc4(
                 nr::OPENAT,
                 (-100i64) as u64,
                 path.as_ptr() as u64,
                 0o2000000,
                 0,
-            )
+            ),
         }); // O_RDONLY|O_CLOEXEC
         if fd < 0 {
             fail(Setup::OpenImage, fd);
@@ -309,21 +336,25 @@ pub fn load(path: &[u8], dyn_base: u64, interp: bool) -> Image {
                                 p.offset - off_in_page,
                                 &path[..plen],
                             );
-                            crate::plans::on_map(
+                            let as_file = if p.memsz > p.filesz { flen } else { fmap };
+                            let applied_scans = crate::plans::on_map(
                                 va,
                                 fmap,
                                 prot,
                                 prot | PROT_WRITE,
                                 fd,
                                 p.offset - off_in_page,
+                                as_file,
                             );
-                            // instruction channels: patch rdrand/rdseed while the segment is still writable.
-                            let file = crate::insn::scan::FileId {
-                                fd,
-                                off: p.offset - off_in_page,
-                                as_file: Some(if p.memsz > p.filesz { flen } else { fmap }),
-                            };
-                            crate::insn::scan::scan_exec(va, fmap, Some(file), true, prot);
+                            if !applied_scans {
+                                // instruction channels: patch rdrand/rdseed while the segment is still writable.
+                                let file = crate::insn::scan::FileId {
+                                    fd,
+                                    off: p.offset - off_in_page,
+                                    as_file: Some(as_file),
+                                };
+                                crate::insn::scan::scan_exec(va, fmap, Some(file), true, prot);
+                            }
                         }
                         if prot & PROT_WRITE == 0 {
                             let kept = crate::insn::scan::kept_prot(va, fmap, prot);
@@ -632,8 +663,186 @@ pub fn start(k: &KernelStart) -> ! {
     crate::arch::enter_guest(start_sp, entry)
 }
 
+/// Snapshot of host-stable kernel auxv values captured once by zygote `Z` at startup.
+/// UID/GID entries (`AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`) are read live in `G` after
+/// `setns(FD_GUESTS_USERNS)` so they match normal boot's mapped guest UID/GID (1000).
+pub struct HostAux {
+    pub copied: [(u64, u64, bool); COPIED.len()],
+    pub platform: [u8; 64],
+    pub platform_len: usize,
+    pub base_platform: [u8; 64],
+    pub base_platform_len: usize,
+}
+
+impl HostAux {
+    pub fn capture(k: &KernelStart) -> Self {
+        let mut copied = [(0u64, 0u64, false); COPIED.len()];
+        for (i, &t) in COPIED.iter().enumerate() {
+            if let Some(v) = k.aux(t) {
+                copied[i] = (t, v, true);
+            }
+        }
+        let mut platform = [0u8; 64];
+        let mut platform_len = 0;
+        if let Some(v) = k.aux(AT_PLATFORM) {
+            let s = unsafe { cstr(v as *const u8) };
+            platform_len = s.len().min(63);
+            platform[..platform_len].copy_from_slice(&s[..platform_len]);
+        }
+        let mut base_platform = [0u8; 64];
+        let mut base_platform_len = 0;
+        if let Some(v) = k.aux(AT_BASE_PLATFORM) {
+            let s = unsafe { cstr(v as *const u8) };
+            base_platform_len = s.len().min(63);
+            base_platform[..base_platform_len].copy_from_slice(&s[..base_platform_len]);
+        }
+        Self {
+            copied,
+            platform,
+            platform_len,
+            base_platform,
+            base_platform_len,
+        }
+    }
+}
+
+/// Build the initial guest stack on the already-mapped `STACK` (`STACK_TOP`) for a zygote child `G`
+/// from concatenated NUL-terminated `argv_blob` (`argc` entries) and `envp_blob` (`envc` entries),
+/// using the exact same byte layout, `AT_RANDOM` draw, and `procfs::note_strings` as `start()`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_guest_stack_from_blobs(
+    exe: &Image,
+    ibase: u64,
+    exec_path: &[u8],
+    host_aux: &HostAux,
+    argv_blob: &[u8],
+    argc: usize,
+    envp_blob: &[u8],
+    envc: usize,
+) -> u64 {
+    let mut sb = StackBuilder {
+        top: STACK_TOP,
+        sp: STACK_TOP - 16,
+    };
+    let mut rnd = [0u8; 16];
+    fill(
+        config().seed,
+        Stream::Entropy,
+        ctl().seq.load(core::sync::atomic::Ordering::Relaxed),
+        &mut rnd,
+    );
+    let at_random = sb.push_bytes(&rnd);
+    let execfn = sb.push_cstr(exec_path);
+    let platform = (host_aux.platform_len > 0)
+        .then(|| sb.push_cstr(&host_aux.platform[..host_aux.platform_len]));
+    let base_platform = (host_aux.base_platform_len > 0)
+        .then(|| sb.push_cstr(&host_aux.base_platform[..host_aux.base_platform_len]));
+
+    let uid = unsafe { sc0(nr::GETUID) } as u64;
+    let euid = unsafe { sc0(nr::GETEUID) } as u64;
+    let gid = unsafe { sc0(nr::GETGID) } as u64;
+    let egid = unsafe { sc0(nr::GETEGID) } as u64;
+
+    let mut aux = [[0u64; 2]; 32];
+    let mut na = 0;
+    let mut put = |t: u64, v: u64| {
+        aux[na] = [t, v];
+        na += 1;
+    };
+    put(AT_PHDR, exe.phdr);
+    put(AT_PHENT, 56);
+    put(AT_PHNUM, exe.phnum);
+    put(AT_BASE, ibase);
+    put(AT_FLAGS, 0);
+    put(AT_ENTRY, exe.entry);
+    put(AT_SECURE, 0);
+    put(AT_RANDOM, at_random);
+    put(AT_EXECFN, execfn);
+    if let Some(v) = platform {
+        put(AT_PLATFORM, v);
+    }
+    if let Some(v) = base_platform {
+        put(AT_BASE_PLATFORM, v);
+    }
+    for &(t, raw_v, present) in &host_aux.copied {
+        if !present {
+            continue;
+        }
+        let v = match t {
+            AT_UID => uid,
+            AT_EUID => euid,
+            AT_GID => gid,
+            AT_EGID => egid,
+            _ => raw_v,
+        };
+        put(t, crate::arch::aux_value(t, v));
+    }
+    put(AT_NULL, 0);
+
+    let mut bytes = 0usize;
+    let mut off = 0usize;
+    for _ in 0..argc {
+        let rem = &argv_blob[off..];
+        let n = rem.iter().position(|&c| c == 0).unwrap_or(rem.len());
+        bytes += n + 1;
+        off += (n + 1).min(rem.len());
+    }
+    let mut eoff = 0usize;
+    for _ in 0..envc {
+        let rem = &envp_blob[eoff..];
+        let n = rem.iter().position(|&c| c == 0).unwrap_or(rem.len());
+        bytes += n + 1;
+        eoff += (n + 1).min(rem.len());
+    }
+
+    let args_hi = sb.sp;
+    let words = 1 + argc + 1 + envc + 1 + 2 * na;
+    let mut start_sp = (sb.sp - bytes as u64) & !15;
+    if words % 2 == 1 {
+        start_sp -= 8;
+    }
+    start_sp -= (words * 8) as u64;
+    let argp = start_sp + 8;
+    let envp = argp + 8 * (argc as u64 + 1);
+    let mut ap = argp;
+    let mut off = 0usize;
+    for _ in 0..argc {
+        let rem = &argv_blob[off..];
+        let n = rem.iter().position(|&c| c == 0).unwrap_or(rem.len());
+        place(&mut sb, &mut ap, &rem[..n]);
+        off += (n + 1).min(rem.len());
+    }
+    let args_lo = sb.sp;
+    let mut ep = envp;
+    let mut eoff = 0usize;
+    for _ in 0..envc {
+        let rem = &envp_blob[eoff..];
+        let n = rem.iter().position(|&c| c == 0).unwrap_or(rem.len());
+        place(&mut sb, &mut ep, &rem[..n]);
+        eoff += (n + 1).min(rem.len());
+    }
+    crate::sys::procfs::note_strings(
+        [args_lo, args_hi, argc as u64],
+        [sb.sp, args_lo, envc as u64],
+    );
+    unsafe {
+        let w = start_sp as *mut u64;
+        *w = argc as u64;
+        *w.add(1 + argc) = 0;
+        *w.add(2 + argc + envc) = 0;
+        let mut x = w.add(3 + argc + envc);
+        for a in &aux[..na] {
+            *x = a[0];
+            *x.add(1) = a[1];
+            x = x.add(2);
+        }
+    }
+    let _ = sb.top;
+    start_sp
+}
+
 /// Remove the kernel's vDSO and its data pages, found by name in /proc/self/maps.
-fn unmap_vdso() {
+pub fn unmap_vdso() {
     let mut buf = [0u8; 16384];
     let n = read_file(b"/proc/self/maps\0", &mut buf);
     let text = &buf[..n];

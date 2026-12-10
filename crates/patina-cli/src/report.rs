@@ -494,6 +494,8 @@ pub fn rerun_command(run: &Value, seed: u64, dir: &Path) -> String {
         "ok-exit",
         "profile-cpu-interval",
         "coverage",
+        "cmplog",
+        "sdk-always",
     ];
     // A case's checker gets its case, and a checker its timeout, only from run.json.
     let config_only = have
@@ -557,11 +559,21 @@ pub fn rerun_command(run: &Value, seed: u64, dir: &Path) -> String {
             let l: Vec<String> = cfg.ok_exit.iter().map(|x| x.to_string()).collect();
             flag("--ok-exit", l.join(","));
         }
+        if cfg.sdk_always != d.sdk_always {
+            let mode = match cfg.sdk_always {
+                crate::config::SdkAlways::Stop => "stop",
+                crate::config::SdkAlways::Record => "record",
+            };
+            flag("--sdk-always", mode.into());
+        }
         if cfg.profile_cpu_interval > 0 {
             a.push(format!("--profile-cpu={}", cfg.profile_cpu_interval));
         }
-        if cfg.coverage {
-            a.push("--coverage".into());
+        if !cfg.coverage {
+            a.push("--no-coverage".into());
+        }
+        if !cfg.cmplog {
+            a.push("--no-cmplog".into());
         }
     }
     a.push("--".into());

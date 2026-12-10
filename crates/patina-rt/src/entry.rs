@@ -63,6 +63,13 @@ extern "C" fn rt_main(ksp: u64) -> ! {
     );
     // The kernel clears the runtime's tid word when this task is gone (thread reclamation).
     unsafe { sc1(nr::SET_TID_ADDRESS, &ts.ktid as *const u32 as u64) };
+    let k = crate::loader::KernelStart::parse(ksp);
+    if k.argc >= 3 && k.arg(1) == b"--zygote" {
+        crate::zygote::run(&k);
+    }
+    // Under Yama `ptrace_scope=1`, allow PID 1 (`__sup`) to `process_vm_readv` any process
+    // descended from a Zero-Exec zygote guest (harmless no-op if Yama is off or PID 1 is ancestor).
+    unsafe { sc2(nr::PRCTL, 0x5961_6d61, 1) };
     map_shared();
     if !ctl().check() {
         crate::fatal(proto::ctl::Setup::CtlCheck, 0);
@@ -77,13 +84,12 @@ extern "C" fn rt_main(ksp: u64) -> ! {
     install_filter();
     crate::fdlim::start();
     hello();
-    let k = crate::loader::KernelStart::parse(ksp);
     // The host facts the instruction rule depends on, before any image is scanned.
     crate::arch::insn::init(k.aux(26)); // AT_HWCAP2
     crate::loader::start(&k)
 }
 
-fn install_handlers() {
+pub(crate) fn install_handlers() {
     let alt = thread() as *mut ThreadState as u64;
     unsafe {
         let st: [u64; 3] = [alt, 0, ALT_SIZE];
@@ -131,7 +137,7 @@ struct SockFprog {
 /// Trap every syscall but the runtime's own, made by its one system-call instruction
 /// (`raw::stub_ip`; the same address in every image, the runtime being linked at a fixed base).
 /// Installed once per process tree: the filter is inherited by fork and kept across execve.
-fn install_filter() {
+pub(crate) fn install_filter() {
     const PR_SET_NO_NEW_PRIVS: u64 = 38;
     const PR_SET_SECCOMP: u64 = 22;
     let ip = crate::raw::stub_ip();
@@ -182,7 +188,7 @@ fn install_filter() {
 }
 
 /// Find this task's slot (reserved by the supervisor) and its machine.
-fn claim_slot() {
+pub(crate) fn claim_slot() {
     let ts = thread();
     let c = ctl();
     let mut found = None;
@@ -215,7 +221,7 @@ fn claim_slot() {
 }
 
 /// Announce this task's slot.
-fn hello() {
+pub(crate) fn hello() {
     let ts = thread();
     let c = ctl();
     let i = ts.slot as usize;
@@ -317,6 +323,20 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
         }
         crate::sup::containment(proto::ctl::CONTAIN_SYSCALL, insn, insn, false);
     }
+    // Zero-perturbation fast path for passive SDK telemetry and quiet regions:
+    // never touches compute::enter/exit, charge, seq, vclock, log_hash, or maybe_yield.
+    if frame.nr() == proto::sdk::SYSCALL {
+        if let Some(r) = crate::sys::sdk::try_passive(frame) {
+            frame.set_ret(r);
+            check_real_mask(frame_of(uc));
+            let dt = crate::profile::now_ns().saturating_sub(t0);
+            crate::profile::record_sigsys(dt);
+            crate::profile::record_syscall(proto::sdk::SYSCALL, dt);
+            return;
+        }
+    }
+    // Any real syscall auto-exits an active quiet region and restores CELL before compute::enter.
+    crate::compute::quiet_abort_before_enter();
     crate::spin::enter(ts, Some(frame), true);
     crate::compute::enter(ts);
     if frame.nr() == proto::sdk::SYSCALL

@@ -54,17 +54,31 @@ fn try_fast_sup(op: Op, args: [u64; 6]) -> Option<Reply> {
             }
         }
         Op::FutexWake => {
+            let zero_cnt = args[1] == 0 && (args[3] == 0 || args[4] == 0);
+            if !zero_cnt {
+                let b = c.futex_bloom.load(Relaxed);
+                if b != 0 {
+                    if args[1] != 0 {
+                        let m0 = futex_bloom_mask(args[0]);
+                        if b & m0 == m0 {
+                            return None;
+                        }
+                    }
+                    if args[3] != 0 && args[4] != 0 {
+                        let m3 = futex_bloom_mask(args[3]);
+                        if b & m3 == m3 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Op::FutexRequeue => {
             let b = c.futex_bloom.load(Relaxed);
             if b != 0 {
                 let m0 = futex_bloom_mask(args[0]);
                 if b & m0 == m0 {
                     return None;
-                }
-                if args[3] != 0 {
-                    let m3 = futex_bloom_mask(args[3]);
-                    if b & m3 == m3 {
-                        return None;
-                    }
                 }
             }
         }
@@ -127,7 +141,7 @@ pub fn call_sup(op: Op, args: [u64; 6]) -> Reply {
         return rep;
     }
     let check = crate::state::config().debug != 0
-        || (ctl().seq.load(Relaxed) & 63) == 0
+        || (ctl().seq.load(Relaxed) & 1023) == 0
         || matches!(
             op,
             Op::Hello

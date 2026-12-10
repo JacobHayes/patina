@@ -77,6 +77,126 @@ pub struct ImageReport {
     pub ms: u64,
 }
 
+/// Per-image coverage filter (`--coverage-filter`). Filtered-out images still receive their
+/// normal compute-only plan (never unplanned), while matching images receive `--coverage`
+/// instrumentation (`PLAN_FLAG_COVERAGE`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverageFilter {
+    /// If non-empty, only images matching at least one include pattern receive coverage.
+    pub include: Vec<String>,
+    /// Images matching any exclude pattern receive compute-only plans (no coverage).
+    pub exclude: Vec<String>,
+}
+
+/// Default system-library basename patterns excluded by `CoverageFilter::default_sut_only()`.
+pub const DEFAULT_SYSLIB_EXCLUDES: &[&str] = &[
+    "ld-linux*",
+    "libc.so*",
+    "libm.so*",
+    "libpthread.so*",
+    "libdl.so*",
+    "librt.so*",
+    "libgcc_s.so*",
+    "libstdc++.so*",
+    "libresolv.so*",
+    "libnss_*",
+];
+
+impl CoverageFilter {
+    /// Instrument every image (matches `--coverage-filter=*`).
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Default SUT-focused coverage filter: excludes standard system libraries (`libc`, `libm`,
+    /// `ld-linux`, `libpthread`, `libdl`, `librt`, `libgcc_s`, `libstdc++`, `libresolv`,
+    /// `libnss_*`) so coverage bitmaps, plan-build time, and static dictionaries stay focused on the SUT.
+    pub fn default_sut_only() -> Self {
+        Self {
+            include: vec![],
+            exclude: DEFAULT_SYSLIB_EXCLUDES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+
+    /// True if `path` matches one of the default excluded system libraries.
+    pub fn is_default_syslib(path: &str) -> bool {
+        let base = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        DEFAULT_SYSLIB_EXCLUDES
+            .iter()
+            .any(|pat| glob_match(pat, base) || glob_match(pat, path))
+    }
+
+    /// Parse a comma-separated filter spec: patterns prefixed with `!` exclude matching images;
+    /// other patterns form an include allowlist. Empty or `"all"` matches every image.
+    /// Patterns support `*` wildcards and match against both basename and full path.
+    pub fn parse(spec: &str) -> Self {
+        let mut out = Self::default();
+        for raw in spec.split(',') {
+            let s = raw.trim();
+            if s.is_empty() || s == "all" || s == "*" {
+                continue;
+            }
+            if let Some(ex) = s.strip_prefix('!') {
+                let ex = ex.trim();
+                if !ex.is_empty() {
+                    out.exclude.push(ex.to_string());
+                }
+            } else {
+                out.include.push(s.to_string());
+            }
+        }
+        out
+    }
+
+    /// True if an image at `path` should receive `--coverage` instrumentation.
+    pub fn matches(&self, path: &str) -> bool {
+        let base = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let hits = |pat: &str| glob_match(pat, base) || glob_match(pat, path);
+        if !self.include.is_empty() && !self.include.iter().any(|p| hits(p)) {
+            return false;
+        }
+        if self.exclude.iter().any(|p| hits(p)) {
+            return false;
+        }
+        true
+    }
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// What the broker answers for one file.
 #[derive(Clone)]
 enum Entry {
@@ -85,6 +205,8 @@ enum Entry {
         hdr: [u64; REPLY_WORDS],
         /// (link address, file offset, file size) of each load segment.
         loads: Arc<Vec<(u64, u64, u64)>>,
+        /// Host-only static auto-dictionary tokens.
+        dict: Arc<Vec<Vec<u8>>>,
         report: ImageReport,
     },
     None(u64, ImageReport),
@@ -112,13 +234,17 @@ pub struct Planner {
     dir: PathBuf,
     build: String,
     coverage: bool,
+    cmplog: bool,
+    filter: CoverageFilter,
     par: Par,
     notice: Arc<Notice>,
-    known: Arc<Mutex<HashMap<Key, Entry>>>,
+    known: KnownPlans,
     /// Files the runtime asked for, in the order first asked.
     reported: Mutex<Vec<ImageReport>>,
-    seen: Mutex<std::collections::HashSet<Key>>,
+    seen: Mutex<std::collections::HashSet<(Key, bool, bool)>>,
 }
+
+type KnownPlans = Arc<Mutex<HashMap<(Key, bool, bool), Entry>>>;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -130,46 +256,51 @@ fn le(d: &[u8], o: usize, n: usize) -> u64 {
     u64::from_le_bytes(v)
 }
 
-/// The fixed part of a plan's header: magic 8, version 4, machine 4, SHA-256 32, cell,
-/// trampolines' address and span 8 each, then the counts of page runs, trampoline runs, sites,
-/// entries, counts and the build's bytes, 4 each.
-const FIXED: usize = 96;
+/// The fixed part of a Plan v3 header: magic 8, version 4, machine|flags 4, SHA-256 32, cell,
+/// trampolines' address and span 8 each, then counts of page runs, trampoline runs, sites,
+/// entries, baked scans, counts, build bytes and dict tokens, 4 each (104 bytes total).
+const FIXED: usize = 104;
 
 /// Check the header of the plan file `f` (length `len`) for the file `sha` and build `build`,
-/// and find what the runtime needs: the reply's words but `R_STATUS` and `R_VADDR`, and where
-/// the counts start.
+/// and find what the runtime needs: the reply's words but `R_STATUS` and `R_VADDR`, where
+/// the counts+dict start, and `(nc, nd)`.
 fn header(
     f: &File,
     len: u64,
     sha: &[u8; 32],
     build: &str,
     coverage: bool,
-) -> Res<([u64; REPLY_WORDS], u64)> {
+    cmplog: bool,
+) -> Res<([u64; REPLY_WORDS], u64, u32, u32)> {
     let mut h = [0u8; FIXED];
     f.read_exact_at(&mut h, 0).map_err(|e| e.to_string())?;
-    let (np, nt, ns, ne, nb) = (
+    let (np, nt, ns, ne, nsc, nc, nb, nd) = (
         le(&h, 72, 4),
         le(&h, 76, 4),
         le(&h, 80, 4),
         le(&h, 84, 4),
-        le(&h, 92, 4),
+        le(&h, 88, 4),
+        le(&h, 92, 4) as u32,
+        le(&h, 96, 4),
+        le(&h, 100, 4) as u32,
     );
     let span = le(&h, 64, 8);
-    let want_machine = (super::HOST_MACHINE as u64)
-        | if coverage {
-            (PLAN_FLAG_COVERAGE as u64) << 16
-        } else {
-            0
-        };
+    let machine_flags = le(&h, 12, 4);
+    let machine = machine_flags & 0xffff;
+    let flags = (machine_flags >> 16) as u16;
     if &h[..8] != MAGIC
         || le(&h, 8, 4) != VERSION as u64
-        || le(&h, 12, 4) != want_machine
+        || machine != super::HOST_MACHINE as u64
+        || flags & !PLAN_FLAGS_KNOWN != 0
+        || (flags & PLAN_FLAG_COVERAGE != 0) != coverage
+        || (flags & PLAN_FLAG_CMPLOG != 0) != cmplog
         || h[16..48] != sha[..]
         || le(&h, 48, 8) != CELL
         || nb != build.len() as u64
         || np + nt > len / PAGE
         || ns > len
         || ne > len
+        || nsc > len
         || !span.is_multiple_of(PAGE)
     {
         return Err("header".into());
@@ -184,7 +315,8 @@ fn header(
     let truns = runs + (RUN_BYTES as u64) * np;
     let sites = truns + (RUN_BYTES as u64) * nt;
     let entries = sites + (SITE_BYTES as u64) * ns;
-    let counts = entries + (ENTRY_BYTES as u64) * ne;
+    let scans = entries + (ENTRY_BYTES as u64) * ne;
+    let counts = scans + (SCAN_BYTES as u64) * nsc;
     let mut end = counts;
     let mut hdr = None;
     let mut tlast = 0;
@@ -222,26 +354,51 @@ fn header(
     w[R_NTRUNS] = nt;
     w[R_ENTRIES] = entries;
     w[R_NENTRIES] = ne;
-    Ok((w, counts))
+    w[R_SCANS] = scans;
+    w[R_NSCANS] = nsc;
+    w[R_FLAGS] = flags as u64;
+    Ok((w, counts, nc, nd))
 }
 
-fn read_counts(f: &File, from: u64, to: u64) -> Vec<(String, u64)> {
+fn read_counts_and_dict(
+    f: &File,
+    from: u64,
+    to: u64,
+    nc: u32,
+    nd: u32,
+) -> (Vec<(String, u64)>, Vec<Vec<u8>>) {
     let mut b = vec![0u8; to.saturating_sub(from) as usize];
     if f.read_exact_at(&mut b, from).is_err() {
-        return vec![];
+        return (vec![], vec![]);
     }
-    let mut out = vec![];
+    let mut counts = Vec::with_capacity(nc as usize);
     let mut p = 0;
-    while p + 2 <= b.len() {
+    for _ in 0..nc {
+        if p + 2 > b.len() {
+            break;
+        }
         let n = le(&b, p, 2) as usize;
         if n == 0 || p + 2 + n + 8 > b.len() {
             break;
         }
         let k = String::from_utf8_lossy(&b[p + 2..p + 2 + n]).to_string();
-        out.push((k, le(&b, p + 2 + n, 8)));
+        counts.push((k, le(&b, p + 2 + n, 8)));
         p += 2 + n + 8;
     }
-    out
+    let mut dict = Vec::with_capacity(nd as usize);
+    for _ in 0..nd {
+        if p >= b.len() {
+            break;
+        }
+        let n = b[p] as usize;
+        p += 1;
+        if p + n > b.len() {
+            break;
+        }
+        dict.push(b[p..p + n].to_vec());
+        p += n;
+    }
+    (counts, dict)
 }
 
 /// The executable load segments of an ELF file of this host's machine: (link address, file offset, file size). Only
@@ -570,6 +727,8 @@ impl Planner {
             dir: dir(),
             build: build.to_string(),
             coverage,
+            cmplog: false,
+            filter: CoverageFilter::all(),
             par: Par::new(threads).on(crate::launch::allowed_cpus()),
             notice: Arc::new(Notice {
                 state: Mutex::new(NoticeState::default()),
@@ -581,6 +740,20 @@ impl Planner {
         }
     }
 
+    /// Enable or disable Runtime CmpLog comparison hooks (`PLAN_FLAG_CMPLOG`) for images
+    /// matching `self.filter` (opt-in; zero overhead when false).
+    pub fn with_cmplog(mut self, cmplog: bool) -> Self {
+        self.cmplog = cmplog;
+        self
+    }
+
+    /// Configure a per-image coverage filter: filtered-out libraries still receive their
+    /// compute-only plan (never unplanned), without `PLAN_FLAG_COVERAGE` or `PLAN_FLAG_CMPLOG`.
+    pub fn with_coverage_filter(mut self, filter: CoverageFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
     /// A per-run view sharing the in-memory plan lookup cache (`known`), with isolated
     /// `reported` and `seen` state so concurrent or sequential runs never mix image reports.
     pub fn session(&self) -> Planner {
@@ -588,6 +761,8 @@ impl Planner {
             dir: self.dir.clone(),
             build: self.build.clone(),
             coverage: self.coverage,
+            cmplog: self.cmplog,
+            filter: self.filter.clone(),
             par: self.par.clone(),
             notice: Arc::clone(&self.notice),
             known: Arc::clone(&self.known),
@@ -596,12 +771,63 @@ impl Planner {
         }
     }
 
-    fn base(&self, sha: &str) -> PathBuf {
+    /// Priority-ordered, deduplicated static auto-dictionary tokens across
+    /// non-system-library planned images loaded in this `Planner` (capped at `dict::MAX_TOKENS`).
+    ///
+    /// Preserves each image's Tier 1 -> Tier 5 ranking (never alphabetically re-sorts) and
+    /// excludes standard system libraries (`libc`, `ld-linux`, `libm`, etc.) so SUT tokens
+    /// are never diluted.
+    pub fn dict_tokens(&self) -> Vec<Vec<u8>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(super::dict::MAX_TOKENS);
+        let known = self.known.lock().unwrap();
+        let mut sut_entries: Vec<(&str, &Arc<Vec<Vec<u8>>>)> = Vec::new();
+        for entry in known.values() {
+            if let Entry::Plan { dict, report, .. } = entry {
+                if !CoverageFilter::is_default_syslib(&report.path) {
+                    sut_entries.push((report.path.as_str(), dict));
+                }
+            }
+        }
+        // Deterministic ordering: non-`.so` main executable(s) first, then other non-syslib
+        // images sorted by path so dict order is reproducible across runs.
+        sut_entries.sort_by(|(pa, _), (pb, _)| {
+            let a_so = pa.contains(".so");
+            let b_so = pb.contains(".so");
+            a_so.cmp(&b_so).then_with(|| pa.cmp(pb))
+        });
+        for (_, dict) in sut_entries {
+            for tok in dict.iter() {
+                if out.len() >= super::dict::MAX_TOKENS {
+                    return out;
+                }
+                if seen.insert(tok.clone()) {
+                    out.push(tok.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Static auto-dictionary tokens for `path` (loading/building its plan via cache).
+    #[allow(dead_code)]
+    pub fn dict_for_path(&self, path: &Path) -> Vec<Vec<u8>> {
+        let Ok(f) = File::open(path) else {
+            return vec![];
+        };
+        let Ok((_, Entry::Plan { dict, .. })) = self.lookup(&f, &path.to_string_lossy()) else {
+            return vec![];
+        };
+        (*dict).clone()
+    }
+
+    fn base(&self, sha: &str, img_cov: bool, img_cmplog: bool) -> PathBuf {
         let b: String = hex(&Sha256::digest(self.build.as_bytes()))[..16].to_string();
-        if self.coverage {
-            self.dir.join(format!("{sha}-{b}-cov"))
-        } else {
-            self.dir.join(format!("{sha}-{b}"))
+        match (img_cov, img_cmplog) {
+            (false, false) => self.dir.join(format!("{sha}-{b}")),
+            (true, false) => self.dir.join(format!("{sha}-{b}-cov")),
+            (false, true) => self.dir.join(format!("{sha}-{b}-cmplog")),
+            (true, true) => self.dir.join(format!("{sha}-{b}-cov-cmplog")),
         }
     }
 
@@ -633,12 +859,19 @@ impl Planner {
     }
 
     /// The cached plan at `base`, if its entry is sound.
-    fn cached(&self, base: &Path, sha: &[u8; 32]) -> Option<(File, [u64; REPLY_WORDS], u64)> {
+    fn cached(
+        &self,
+        base: &Path,
+        sha: &[u8; 32],
+        img_cov: bool,
+        img_cmplog: bool,
+    ) -> Option<(File, [u64; REPLY_WORDS], u64, u32, u32)> {
         let f = File::open(base.with_extension("plan")).ok()?;
         let m = f.metadata().ok()?;
         let ok = fs::read_to_string(base.with_extension("ok")).ok()?;
         let w: Vec<&str> = ok.split_whitespace().collect();
-        let (hdr, counts) = header(&f, m.size(), sha, &self.build, self.coverage).ok()?;
+        let (hdr, counts, nc, nd) =
+            header(&f, m.size(), sha, &self.build, img_cov, img_cmplog).ok()?;
         let same = w.len() == 4
             && w[0] == m.ino().to_string()
             && w[1] == m.size().to_string()
@@ -657,7 +890,7 @@ impl Planner {
             .append(true)
             .open(base.with_extension("ok"))
             .and_then(|o| o.set_modified(std::time::SystemTime::now()));
-        Some((f, hdr, counts))
+        Some((f, hdr, counts, nc, nd))
     }
 
     /// Write the `.ok` of the plan `f` at `base` (its identity and digest), whole then renamed.
@@ -676,10 +909,17 @@ impl Planner {
 
     /// Make, verify and (with `keep`, under the entry's lock) keep the plan of `elf`; the plan
     /// file, opened read-only.
-    fn make(&self, base: &Path, elf: &Elf, keep: bool) -> Result<(File, u128), (u64, String)> {
+    fn make(
+        &self,
+        base: &Path,
+        elf: &Elf,
+        img_cov: bool,
+        img_cmplog: bool,
+        keep: bool,
+    ) -> Result<(File, u128), (u64, String)> {
         let t0 = Instant::now();
         let (plan, bytes, bad) =
-            super::plan_verified_with(elf, &self.build, self.coverage, &self.par)
+            super::plan_verified_full(elf, &self.build, img_cov, img_cmplog, &self.par)
                 .map_err(|e| (NONE_REFUSED, e))?;
         if plan.sites.is_empty() && plan.entries.is_empty() {
             return Err((NONE_EMPTY, "no site".into()));
@@ -785,7 +1025,14 @@ impl Planner {
         }
     }
 
-    fn entry(&self, f: &File, m: &fs::Metadata, path: &str) -> Res<Entry> {
+    fn entry(
+        &self,
+        f: &File,
+        m: &fs::Metadata,
+        path: &str,
+        img_cov: bool,
+        img_cmplog: bool,
+    ) -> Res<Entry> {
         // Nothing is read whole before the file is a 64-bit ELF file with executable load
         // segments, of a size the host reads.
         let loads = loads(f).filter(|_| m.size() <= FILE_MAX);
@@ -827,7 +1074,7 @@ impl Planner {
             );
             return Ok(none(NONE_NOT_ELF, why, report));
         };
-        let base = self.base(&report.sha256);
+        let base = self.base(&report.sha256, img_cov, img_cmplog);
         let known = |report: &ImageReport| -> Option<Res<Entry>> {
             let t = fs::read_to_string(base.with_extension("none")).ok()?;
             let (w, text) = t.split_once(' ')?;
@@ -837,7 +1084,7 @@ impl Planner {
         if let Some(e) = known(&report) {
             return e;
         }
-        let mut found = self.cached(&base, &sha);
+        let mut found = self.cached(&base, &sha, img_cov, img_cmplog);
         // A miss: made here while this process holds the entry's lock, unless another process
         // that held it first made it meanwhile.
         let mut _held = None;
@@ -862,12 +1109,12 @@ impl Planner {
             if let Some(e) = known(&report) {
                 return e;
             }
-            found = self.cached(&base, &sha);
+            found = self.cached(&base, &sha, img_cov, img_cmplog);
             if found.is_none() {
                 busy.begin(path, &self.dir);
             }
         }
-        let (file, hdr, counts) = match found {
+        let (file, hdr, counts, nc, nd) = match found {
             Some(c) => c,
             None => {
                 if !keep {
@@ -898,13 +1145,14 @@ impl Planner {
                     Ok(e) => e,
                     Err(e) => return Ok(none(NONE_NOT_ELF, e, report)),
                 };
-                match self.make(&base, &elf, keep) {
+                match self.make(&base, &elf, img_cov, img_cmplog, keep) {
                     Ok((file, ms)) => {
                         report.ms = ms as u64;
                         let len = file.metadata().map_err(|e| e.to_string())?.len();
-                        let (hdr, counts) = header(&file, len, &sha, &self.build, self.coverage)
-                            .map_err(|e| format!("{path}: the plan just made: {e}"))?;
-                        (file, hdr, counts)
+                        let (hdr, counts, nc, nd) =
+                            header(&file, len, &sha, &self.build, img_cov, img_cmplog)
+                                .map_err(|e| format!("{path}: the plan just made: {e}"))?;
+                        (file, hdr, counts, nc, nd)
                     }
                     Err((why, text)) => {
                         if keep {
@@ -917,22 +1165,27 @@ impl Planner {
                 }
             }
         };
-        report.counts = read_counts(&file, counts, hdr[R_HDR]);
+        let (counts_vec, dict_vec) = read_counts_and_dict(&file, counts, hdr[R_HDR], nc, nd);
+        report.counts = counts_vec;
         Ok(Entry::Plan {
             file: Arc::new(file),
             hdr,
             loads: Arc::new(loads),
+            dict: Arc::new(dict_vec),
             report,
         })
     }
 
-    fn lookup(&self, f: &File, path: &str) -> Res<(Key, Entry)> {
+    fn lookup(&self, f: &File, path: &str) -> Res<((Key, bool, bool), Entry)> {
         let m = f.metadata().map_err(|e| format!("{path}: {e}"))?;
-        let k = key(&m);
+        let matched = self.filter.matches(path);
+        let img_cov = self.coverage && matched;
+        let img_cmplog = self.cmplog && matched;
+        let k = (key(&m), img_cov, img_cmplog);
         if let Some(e) = self.known.lock().unwrap().get(&k) {
             return Ok((k, e.clone()));
         }
-        let e = self.entry(f, &m, path)?;
+        let e = self.entry(f, &m, path, img_cov, img_cmplog)?;
         self.known.lock().unwrap().insert(k, e.clone());
         Ok((k, e))
     }

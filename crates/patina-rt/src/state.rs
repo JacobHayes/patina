@@ -28,6 +28,11 @@ pub fn ctl_mapped() -> bool {
     CTL_RW.load(Relaxed) != 0
 }
 
+/// Temporarily point `ctl_base()` at a staging `Ctl` during zygote warmup (or clear to 0).
+pub fn set_ctl_base(base: u64) {
+    CTL_RW.store(base, Relaxed);
+}
+
 /// The boundary log's read-write mapping (its first byte; `log::ensure` extends it).
 #[inline]
 pub fn log_base() -> u64 {
@@ -317,6 +322,9 @@ pub struct Proc {
     pub plans: crate::plans::Plans,
     /// The hard `RLIMIT_NOFILE` the program is shown (`fdlim`; its soft one is the real one).
     pub nofile_hard: u64,
+    /// True when this image was forked from a post-loader zygote (`EXE_BASE`/`INTERP_BASE`
+    /// VMAs were mapped before `pivot_root("/newroot", ".")` so kernel `d_path` prepends `/newroot`).
+    pub from_zygote: bool,
 }
 
 pub struct Global<T>(UnsafeCell<T>);
@@ -356,6 +364,7 @@ static PROC: Global<Proc> = Global(UnsafeCell::new(Proc {
     compute: crate::compute::Compute::new(),
     plans: crate::plans::Plans::new(),
     nofile_hard: proto::layout::NOFILE_HARD,
+    from_zygote: false,
 }));
 
 #[allow(clippy::mut_from_ref)]

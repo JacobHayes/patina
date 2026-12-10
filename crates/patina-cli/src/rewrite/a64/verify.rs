@@ -25,8 +25,10 @@ use crate::rewrite::elf::Elf;
 use crate::rewrite::par::Par;
 use crate::rewrite::plan::{Plan, Site, CELL, PAGE};
 use proto::plan::{
-    A64_COUNT, A64_COUNT_COV, A64_TRAP, COVERAGE_MAP, COVERAGE_SIZE, KIND_BEFORE, KIND_COND,
-    KIND_FAR, KIND_JUMP,
+    a64_cmplog_kind, is_cmplog_kind, is_cov_only_kind, scan_off, A64_CMPLOG_PREFIX,
+    A64_COND_FALL_COV, A64_COUNT, A64_COUNT_COV, A64_COV_ONLY, A64_TRAP, CMPLOG_MAP, CMPLOG_SIZE,
+    COVERAGE_MAP, COVERAGE_SIZE, KIND_BEFORE, KIND_CMPLOG, KIND_COND, KIND_COV_COND, KIND_COV_FAR,
+    KIND_COV_JUMP, KIND_FAR, KIND_JUMP, NO_TRAP,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,10 +45,11 @@ pub struct Found<'a> {
     funcs: BTreeSet<u64>,
     /// `funcs` in order, once found.
     starts: Vec<u64>,
-    /// The words inside exclusive pairs, those on the way back from a failed store-exclusive,
+    /// The words inside exclusive pairs, those on the way back from a failed store-exclusive
+    /// (sorted deduplicated `Vec<u64>` for O(1) empty checks and cache-friendly lookups),
     /// and the tainted spans (`tainted`) as a sorted union of disjoint spans.
-    pairs: BTreeSet<u64>,
-    retries: BTreeSet<u64>,
+    pairs: Vec<u64>,
+    retries: Vec<u64>,
     tainted: Vec<(u64, u64)>,
 }
 
@@ -334,13 +337,13 @@ impl<'a> Found<'a> {
             refused: vec![],
             funcs: BTreeSet::new(),
             starts: vec![],
-            pairs: BTreeSet::new(),
-            retries: BTreeSet::new(),
+            pairs: vec![],
+            retries: vec![],
             tainted: vec![],
         };
         f.walk();
-        f.pairs = f.pairs();
-        f.retries = f.retries();
+        f.pairs = f.pairs().into_iter().collect();
+        f.retries = f.retries().into_iter().collect();
         let mut spans = f.tainted();
         spans.sort_unstable();
         for (lo, hi) in spans {
@@ -356,6 +359,32 @@ impl<'a> Found<'a> {
     fn in_tainted(&self, a: u64) -> bool {
         let k = self.tainted.partition_point(|&(lo, _)| lo <= a);
         k > 0 && a < self.tainted[k - 1].1
+    }
+
+    #[inline]
+    fn in_pairs(&self, a: u64) -> bool {
+        !self.pairs.is_empty() && self.pairs.binary_search(&a).is_ok()
+    }
+
+    #[inline]
+    fn in_retries(&self, a: u64) -> bool {
+        !self.retries.is_empty() && self.retries.binary_search(&a).is_ok()
+    }
+
+    /// Combined single-lookup `(flags, word)` for `a`.
+    #[inline]
+    fn mark_and_word(&self, a: u64) -> Option<(u8, u32)> {
+        if !a.is_multiple_of(4) {
+            return None;
+        }
+        let (i, k) = self.slot(a)?;
+        let t = &self.elf.text[i];
+        let o = 4 * k;
+        let b = self.elf.bytes(t).get(o..o + 4)?;
+        Some((
+            self.marks[i][k],
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        ))
     }
 }
 
@@ -420,8 +449,23 @@ pub fn check(f: &Found, plan: &Plan, par: &Par) -> Vec<String> {
             bad.push(format!("coverage bitmap at {COVERAGE_MAP:#x} is not free"));
         }
     }
+    if plan.cmplog {
+        let over_cl = elf.exec
+            && CMPLOG_MAP < span.0.saturating_add(span.1)
+            && span.0 < CMPLOG_MAP + CMPLOG_SIZE;
+        if (elf.exec && in_image(CMPLOG_MAP, CMPLOG_SIZE)) || over_cl {
+            bad.push(format!("cmplog buffer at {CMPLOG_MAP:#x} is not free"));
+        }
+    }
     if !plan.entries.is_empty() {
         bad.push("an arm64 plan with entry rows".into());
+    }
+    if plan
+        .scans
+        .windows(2)
+        .any(|w| scan_off(w[0]) > scan_off(w[1]))
+    {
+        bad.push("the baked scan rows are not sorted by file offset".into());
     }
     if plan
         .pages
@@ -430,57 +474,64 @@ pub fn check(f: &Found, plan: &Plan, par: &Par) -> Vec<String> {
     {
         bad.push("the page runs are not in address order".into());
     }
-    let mut sites: Vec<u64> = vec![];
-    let mut tramps: Vec<(u64, u64)> = vec![];
+    let mut sites: Vec<u64> = Vec::with_capacity(plan.sites.len());
+    let mut tramps: Vec<(u64, u64)> = Vec::with_capacity(plan.sites.len());
     if plan.sites.windows(2).any(|w| w[0].tramp > w[1].tramp) {
         bad.push("the site rows are not in order of their trampolines".into());
     }
     let checked = par.parts(plan.sites.len(), |part| {
-        plan.sites[part]
-            .iter()
-            .map(|s| {
-                let mut bad = vec![];
-                let (t0, t1) = (s.tramp as u64, s.tramp as u64 + s.tramp_len as u64);
-                if t1 > span.1 || s.tramp_len % 4 != 0 || t0 % 4 != 0 {
-                    bad.push(format!("site {:#x}: trampoline outside the span", s.addr));
-                    return (false, bad);
-                }
-                if in_image(plan.tramp_vaddr.wrapping_add(t0), t1 - t0) {
-                    bad.push(format!("site {:#x}: trampoline over the image", s.addr));
-                }
-                if f.in_tainted(s.addr) {
-                    bad.push(format!(
-                        "site {:#x}: between the function starts around a word that is not code",
-                        s.addr
-                    ));
-                }
-                if f.retries.contains(&s.addr) {
-                    bad.push(format!(
-                        "site {:#x}: on the way back from a failed store-exclusive",
-                        s.addr
-                    ));
-                }
-                if let Err(e) = check_site(f, &f.pairs, plan, s) {
-                    bad.push(format!("site {:#x}: {e}", s.addr));
-                }
-                (true, bad)
-            })
-            .collect::<Vec<_>>()
-    });
-    for (s, (inside, b)) in plan.sites.iter().zip(checked.into_iter().flatten()) {
-        sites.push(s.addr);
-        if inside {
-            tramps.push((s.tramp as u64, s.tramp as u64 + s.tramp_len as u64));
+        let mut part_bad: Vec<String> = vec![];
+        let mut inside: Vec<bool> = Vec::with_capacity(part.len());
+        for s in &plan.sites[part] {
+            let (t0, t1) = (s.tramp as u64, s.tramp as u64 + s.tramp_len as u64);
+            if t1 > span.1 || s.tramp_len % 4 != 0 || t0 % 4 != 0 {
+                part_bad.push(format!("site {:#x}: trampoline outside the span", s.addr));
+                inside.push(false);
+                continue;
+            }
+            if in_image(plan.tramp_vaddr.wrapping_add(t0), t1 - t0) {
+                part_bad.push(format!("site {:#x}: trampoline over the image", s.addr));
+            }
+            if f.in_tainted(s.addr) {
+                part_bad.push(format!(
+                    "site {:#x}: between the function starts around a word that is not code",
+                    s.addr
+                ));
+            }
+            if f.in_retries(s.addr) {
+                part_bad.push(format!(
+                    "site {:#x}: on the way back from a failed store-exclusive",
+                    s.addr
+                ));
+            }
+            if let Err(e) = check_site(f, plan, s) {
+                part_bad.push(format!("site {:#x}: {e}", s.addr));
+            }
+            inside.push(true);
         }
-        bad.extend(b);
+        (inside, part_bad)
+    });
+    let mut idx = 0;
+    for (ins, part_bad) in checked {
+        for ok in ins {
+            let s = &plan.sites[idx];
+            idx += 1;
+            sites.push(s.addr);
+            if ok {
+                tramps.push((s.tramp as u64, s.tramp as u64 + s.tramp_len as u64));
+            }
+        }
+        bad.extend(part_bad);
     }
     sites.sort_unstable();
     if sites.windows(2).any(|w| w[0] + 4 > w[1]) {
         bad.push("two patches overlap".into());
     }
-    tramps.sort_unstable();
     if tramps.windows(2).any(|w| w[0].1 > w[1].0) {
-        bad.push("two trampolines overlap".into());
+        tramps.sort_unstable();
+        if tramps.windows(2).any(|w| w[0].1 > w[1].0) {
+            bad.push("two trampolines overlap".into());
+        }
     }
     // Every changed word is a site's.
     let pages: Vec<(u64, &[u8])> = plan
@@ -496,15 +547,43 @@ pub fn check(f: &Found, plan: &Plan, par: &Par) -> Vec<String> {
     let paged = par.parts(pages.len(), |part| {
         let mut bad = vec![];
         for &(v, page) in &pages[part] {
-            let Some(orig) = elf.original_page(v) else {
+            let Some(orig_slice) = elf.original_page_slice(v) else {
                 bad.push(format!("page {v:#x}: not in an executable segment"));
                 continue;
             };
-            for (o, (a, b)) in orig.chunks(4).zip(page.chunks(4)).enumerate() {
-                let at = v + 4 * o as u64;
-                if a != b && sites.binary_search(&at).is_err() {
-                    bad.push(format!("word {at:#x}: changed outside every site"));
-                    break;
+            let mut si = sites.partition_point(|&a| a < v);
+            for (o, b) in page.as_chunks::<4>().0.iter().enumerate() {
+                let off = 4 * o;
+                let a = if off + 4 <= orig_slice.len() {
+                    &orig_slice[off..off + 4]
+                } else {
+                    let mut z = [0u8; 4];
+                    if off < orig_slice.len() {
+                        let rem = orig_slice.len() - off;
+                        z[..rem].copy_from_slice(&orig_slice[off..]);
+                    }
+                    if *b == z {
+                        continue;
+                    }
+                    let at = v + off as u64;
+                    while si < sites.len() && sites[si] < at {
+                        si += 1;
+                    }
+                    if si >= sites.len() || sites[si] != at {
+                        bad.push(format!("word {at:#x}: changed outside every site"));
+                        break;
+                    }
+                    continue;
+                };
+                if a != b.as_slice() {
+                    let at = v + off as u64;
+                    while si < sites.len() && sites[si] < at {
+                        si += 1;
+                    }
+                    if si >= sites.len() || sites[si] != at {
+                        bad.push(format!("word {at:#x}: changed outside every site"));
+                        break;
+                    }
                 }
             }
         }
@@ -514,17 +593,18 @@ pub fn check(f: &Found, plan: &Plan, par: &Par) -> Vec<String> {
     bad
 }
 
-fn check_site(f: &Found, pairs: &BTreeSet<u64>, plan: &Plan, s: &Site) -> Result<(), String> {
+fn check_site(f: &Found, plan: &Plan, s: &Site) -> Result<(), String> {
     let a = s.addr;
-    let orig = f
-        .has(a, CODE)
-        .then(|| f.word(a))
-        .flatten()
-        .ok_or("not a word found by control flow")?;
     if s.len != 4 || !a.is_multiple_of(4) {
         return Err("not one word".into());
     }
-    if f.has(a, READ | ADDR) || f.data(a) || insn::landing_pad(orig) {
+    let Some((marks, orig)) = f.mark_and_word(a) else {
+        return Err("not a word found by control flow".into());
+    };
+    if marks & CODE == 0 {
+        return Err("not a word found by control flow".into());
+    }
+    if marks & (READ | ADDR) != 0 || f.data(a) || insn::landing_pad(orig) {
         return Err(
             "code reads it or takes its address, it is marked data, or it is a landing pad".into(),
         );
@@ -534,19 +614,30 @@ fn check_site(f: &Found, pairs: &BTreeSet<u64>, plan: &Plan, s: &Site) -> Result
         Flow::Direct { target, .. } | Flow::Cond { target, .. } => Some(target),
         _ => None,
     };
-    if pairs.contains(&a) || target.is_some_and(|t| pairs.contains(&t)) {
+    if f.in_pairs(a) || target.is_some_and(|t| f.in_pairs(t)) {
         return Err("inside an exclusive pair, or a branch into one".into());
     }
+    let cov_only_site = is_cov_only_kind(s.kind);
+    if cov_only_site && !plan.coverage {
+        return Err("coverage-only site in a non-coverage plan".into());
+    }
+    let cmplog_site = is_cmplog_kind(s.kind);
+    if cmplog_site && !plan.cmplog {
+        return Err("cmplog site in a non-cmplog plan".into());
+    }
     let fits = match (s.kind, flow) {
-        (KIND_JUMP, Flow::Direct { .. }) => true,
-        (KIND_FAR, Flow::Direct { target, .. }) => {
+        (KIND_JUMP | KIND_COV_JUMP, Flow::Direct { .. }) => true,
+        (KIND_FAR | KIND_COV_FAR, Flow::Direct { target, .. }) => {
             f.funcs.contains(&target)
                 && !f.elf.one_function(&f.starts, target, a)
                 && (!f.elf.bti || f.word(target).is_some_and(insn::x16_pad))
         }
-        (KIND_COND, Flow::Cond { hinted: false, .. }) => true,
+        (KIND_COND | KIND_COV_COND, Flow::Cond { hinted: false, .. }) => true,
         (KIND_BEFORE, Flow::Indirect(Ind::Jump)) => true,
         (KIND_BEFORE, Flow::Plain) => insn::atomic(orig),
+        (KIND_CMPLOG, Flow::Plain) => {
+            !insn::atomic(orig) && matches!(insn::pc_rel(a, orig), None | Some(PcRel::Page { .. }))
+        }
         _ => false,
     };
     if !fits {
@@ -564,6 +655,7 @@ fn check_site(f: &Found, pairs: &BTreeSet<u64>, plan: &Plan, s: &Site) -> Result
             .get(o..o + 4)
             .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
     };
+    let cell_movz = 0xd2a0_0000 | ((CELL >> 16) as u32) << 5 | 16;
     // A branch at `off` of the trampoline to `to`.
     let goes = |off: u64, to: u64| {
         insn::flow(t.wrapping_add(off), tw(off))
@@ -572,8 +664,79 @@ fn check_site(f: &Found, pairs: &BTreeSet<u64>, plan: &Plan, s: &Site) -> Result
                 link: false,
             }
     };
-    let c = if s.kind == KIND_COND {
-        // The same condition (only its offset field differs), 8 bytes on; else the next word.
+    if cmplog_site {
+        let cmplog_movz = 0xd2a0_0000 | ((CMPLOG_MAP >> 16) as u32) << 5 | 16;
+        let prefix_ok = CELL & !0xffff_0000 == 0
+            && CMPLOG_MAP & !0xffff_0000 == 0
+            && tw(0) == 0xd51b_d050
+            && tw(4) == cell_movz
+            && tw(8) == 0xf900_0a11
+            && tw(12) == 0xd53b_d051
+            && tw(16) == 0xf900_0e11
+            && tw(20) == 0xf940_0611
+            && tw(24) == 0xd51b_d051
+            && tw(28) == cmplog_movz
+            && tw(32) == 0xb940_0211
+            && tw(36) == 0x530a_7e31
+            && tw(40) == 0x3500_0051
+            && a64_cmplog_kind(tw(44)).is_some()
+            && tw(48) == cell_movz
+            && tw(52) == 0xf940_0a11
+            && tw(56) == 0xf940_0e10;
+        if !prefix_ok {
+            return Err("the cmplog trampoline prefix is malformed".into());
+        }
+        let r = A64_CMPLOG_PREFIX;
+        let copied_ok = match insn::pc_rel(a, orig) {
+            None => tw(r) == orig,
+            Some(PcRel::Page { page, rd }) => {
+                insn::pc_rel(t.wrapping_add(r), tw(r)) == Some(PcRel::Page { page, rd })
+            }
+            _ => false,
+        };
+        if !copied_ok || !goes(r + 4, a + 4) {
+            return Err("the cmplog row does not copy/relocate the word and branch back".into());
+        }
+        if s.copy as u64 != r || s.trap != NO_TRAP || s.tramp_len as u64 != r + 8 {
+            return Err("the cmplog site row's offsets are not its trampoline's".into());
+        }
+        return Ok(());
+    }
+    // Verify 6-word saturating coverage increment (`movz x16, #hi16, lsl 16; movk x16, #lo16;
+    // ldrb w17, [x16]; add w17, w17, #1; sub w17, w17, w17, lsr #8; strb w17, [x16]`) targeting
+    // an address strictly inside `[COVERAGE_MAP, COVERAGE_MAP + COVERAGE_SIZE)`.
+    let check_cov_body = |off: u64| -> bool {
+        let movz = tw(off);
+        let movk = tw(off + 4);
+        if movz & 0xffe0_001f != 0xd2a0_0010 || movk & 0xffe0_001f != 0xf280_0010 {
+            return false;
+        }
+        let hi = ((movz >> 5) & 0xffff) as u64;
+        let lo = ((movk >> 5) & 0xffff) as u64;
+        let addr = (hi << 16) | lo;
+        (COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&addr)
+            && tw(off + 8) == 0x3940_0211
+            && tw(off + 12) == 0x1100_0631
+            && tw(off + 16) == 0x4b51_2231
+            && tw(off + 20) == 0x3900_0211
+    };
+    // Verify 16-word zero-stack coverage-only stub (`TPIDR_EL0` + `CELL+{8,16,24}` scratch + `<cov_body>`).
+    let check_cov_only = |off: u64| -> bool {
+        CELL & !0xffff_0000 == 0
+            && tw(off) == 0xd51b_d050
+            && tw(off + 4) == cell_movz
+            && tw(off + 8) == 0xf900_0a11
+            && tw(off + 12) == 0xd53b_d051
+            && tw(off + 16) == 0xf900_0e11
+            && tw(off + 20) == 0xf940_0611
+            && tw(off + 24) == 0xd51b_d051
+            && check_cov_body(off + 28)
+            && tw(off + 52) == cell_movz
+            && tw(off + 56) == 0xf940_0a11
+            && tw(off + 60) == 0xf940_0e10
+    };
+    let c = if matches!(s.kind, KIND_COND | KIND_COV_COND) {
+        let fall_end = if plan.coverage { A64_COND_FALL_COV } else { 8 };
         let w = tw(0);
         let field = if orig & 0x7e00_0000 == 0x3600_0000 {
             0x3fff << 5
@@ -583,76 +746,83 @@ fn check_site(f: &Found, pairs: &BTreeSet<u64>, plan: &Plan, s: &Site) -> Result
         if w & !field != orig & !field
             || insn::flow(t, w)
                 != (Flow::Cond {
-                    target: t.wrapping_add(8),
+                    target: t.wrapping_add(fall_end),
                     hinted: false,
                 })
-            || !goes(4, a + 4)
         {
             return Err("the trampoline does not test the same condition first".into());
         }
-        8
+        if plan.coverage {
+            if !check_cov_only(4) || !goes(4 + A64_COV_ONLY, a + 4) {
+                return Err("the conditional fall-through coverage arm is malformed".into());
+            }
+        } else if !goes(4, a + 4) {
+            return Err("the trampoline does not test the same condition first".into());
+        }
+        fall_end
     } else {
         0
     };
-    let r = c + if plan.coverage {
+    let r = c + if cov_only_site {
+        A64_COV_ONLY
+    } else if plan.coverage {
         A64_COUNT_COV
     } else {
         A64_COUNT
     };
-    let rs = r + match s.kind {
+    let row_len = match s.kind {
         KIND_BEFORE => 8,
-        KIND_FAR => 12,
+        KIND_FAR | KIND_COV_FAR => 12,
         _ => 4,
     };
-    // The count, as this verifier spells it: save x16 and x17 32 bytes down, optional 6-word
-    // coverage increment, x16 = the cell, x17 = [x16] - 1 stored back, zero to the restore
-    // before the trap, restore.
-    let cell_off = if plan.coverage {
-        let edge_idx = proto::plan::coverage_index(&plan.sha256, a);
-        let cov_words = [
-            0xa9be_47f0,
-            0xd2a0_0000 | ((COVERAGE_MAP >> 16) as u32) << 5 | 16,
-            0xf280_0000 | ((edge_idx as u32) << 5) | 16,
-            0x3940_0211,
-            0x1100_0631,
-            0x2a51_2231,
-            0x3900_0211,
-        ];
-        if (0..7).any(|k| tw(c + 4 * k) != cov_words[k as usize]) {
-            return Err("the coverage trampoline does not record its edge".into());
+    let rs = r + row_len;
+    if cov_only_site {
+        if !check_cov_only(c) {
+            return Err("the coverage-only trampoline does not record its edge".into());
         }
-        c + 28
     } else {
-        if tw(c) != 0xa9be_47f0 {
+        // The count, as this verifier spells it: save x16 and x17 32 bytes down, optional 6-word
+        // coverage increment, x16 = the cell, x17 = [x16] - 1 stored back, zero to the restore
+        // before the trap, restore.
+        let cell_off = if plan.coverage {
+            if tw(c) != 0xa9be_47f0 || !check_cov_body(c + 4) {
+                return Err("the coverage trampoline does not record its edge".into());
+            }
+            c + 28
+        } else {
+            if tw(c) != 0xa9be_47f0 {
+                return Err("the trampoline does not count in the cell".into());
+            }
+            c + 4
+        };
+        let words = [
+            0xd2a0_0000 | ((CELL >> 16) as u32) << 5 | 16,
+            0xf940_0211,
+            0xd100_0631,
+            0xf900_0211,
+        ];
+        if CELL & !0xffff_0000 != 0 || (0..4).any(|k| tw(cell_off + 4 * k) != words[k as usize]) {
             return Err("the trampoline does not count in the cell".into());
         }
-        c + 4
-    };
-    let words = [
-        0xd2a0_0000 | ((CELL >> 16) as u32) << 5 | 16,
-        0xf940_0211,
-        0xd100_0631,
-        0xf900_0211,
-    ];
-    if CELL & !0xffff_0000 != 0 || (0..4).any(|k| tw(cell_off + 4 * k) != words[k as usize]) {
-        return Err("the trampoline does not count in the cell".into());
-    }
-    let cbz_off = cell_off + 16;
-    let cbz = tw(cbz_off);
-    if cbz & 0xff00_001f != 0xb400_0011
-        || insn::flow(t.wrapping_add(cbz_off), cbz)
-            != (Flow::Cond {
-                target: t.wrapping_add(rs),
-                hinted: false,
-            })
-        || tw(cbz_off + 4) != 0xa8c2_47f0
-    {
-        return Err("the count does not branch to the restore before its trap, or restore".into());
+        let cbz_off = cell_off + 16;
+        let cbz = tw(cbz_off);
+        if cbz & 0xff00_001f != 0xb400_0011
+            || insn::flow(t.wrapping_add(cbz_off), cbz)
+                != (Flow::Cond {
+                    target: t.wrapping_add(rs),
+                    hinted: false,
+                })
+            || tw(cbz_off + 4) != 0xa8c2_47f0
+        {
+            return Err(
+                "the count does not branch to the restore before its trap, or restore".into(),
+            );
+        }
     }
     let row_ok = match s.kind {
         KIND_BEFORE => tw(r) == orig && goes(r + 4, a + 4),
         // adrp x16, target; add x16, x16, #lo12; br x16
-        KIND_FAR => {
+        KIND_FAR | KIND_COV_FAR => {
             let to = target.unwrap();
             let adrp = tw(r);
             adrp & 0x9f00_001f == 0x9000_0010
@@ -671,11 +841,17 @@ fn check_site(f: &Found, pairs: &BTreeSet<u64>, plan: &Plan, s: &Site) -> Result
             "the row does not go on to the original target, or copy the word exactly".into(),
         );
     }
-    if tw(rs) != 0xa8c2_47f0 || tw(rs + 4) != A64_TRAP || !goes(rs + 8, t.wrapping_add(r)) {
-        return Err("the trap is not a restore, `udf`, and a branch back to the row".into());
-    }
-    if s.copy as u64 != r || s.trap as u64 != rs + 4 || s.tramp_len as u64 != rs + 12 {
-        return Err("the site row's offsets are not its trampoline's".into());
+    if cov_only_site {
+        if s.copy as u64 != r || s.trap != NO_TRAP || s.tramp_len as u64 != rs {
+            return Err("the coverage-only site row's offsets are not its trampoline's".into());
+        }
+    } else {
+        if tw(rs) != 0xa8c2_47f0 || tw(rs + 4) != A64_TRAP || !goes(rs + 8, t.wrapping_add(r)) {
+            return Err("the trap is not a restore, `udf`, and a branch back to the row".into());
+        }
+        if s.copy as u64 != r || s.trap as u64 != rs + 4 || s.tramp_len as u64 != rs + 12 {
+            return Err("the site row's offsets are not its trampoline's".into());
+        }
     }
     Ok(())
 }

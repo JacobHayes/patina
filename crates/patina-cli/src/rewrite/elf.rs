@@ -45,8 +45,11 @@ pub struct Elf<'a> {
     /// `ET_EXEC`: loaded at its link-time addresses, so code may name its addresses absolutely.
     pub exec: bool,
     pub loads: Vec<Load>,
-    /// Sorted by address, not overlapping.
+    /// Sorted by address, not overlapping (excludes `.text.patina_sdk*`).
     pub text: Vec<Text>,
+    /// Virtual address ranges `[lo, hi)` of `.text.patina_sdk` / `.text.patina_sdk.*` sections
+    /// excluded from compute/coverage instrumentation. Sorted, disjoint.
+    pub sdk_ranges: Vec<(u64, u64)>,
     /// Function starts inside `text`, sorted, without duplicates.
     pub anchors: Vec<u64>,
     /// Function extents `[start, end)` from unwind entries and sized symbols, sorted.
@@ -179,6 +182,7 @@ impl<'a> Elf<'a> {
             exec: u16_at(data, 0x10)? == 2,
             loads,
             text: vec![],
+            sdk_ranges: vec![],
             anchors: vec![],
             extents: vec![],
             asm_data: vec![],
@@ -196,6 +200,11 @@ impl<'a> Elf<'a> {
         // SHF_ALLOC | SHF_EXECINSTR, SHT_PROGBITS
         for s in &secs {
             if s.typ == 1 && s.flags & 6 == 6 && s.size > 0 && s.off + s.size <= data.len() {
+                if is_sdk_section(name(s)) {
+                    e.sdk_ranges
+                        .push((s.addr, s.addr.saturating_add(s.size as u64)));
+                    continue;
+                }
                 e.text.push(Text {
                     addr: s.addr,
                     off: s.off,
@@ -203,6 +212,7 @@ impl<'a> Elf<'a> {
                 });
             }
         }
+        e.sdk_ranges.sort_unstable();
         // Without section headers, the executable segments; their relocated pointers are not
         // anchors then (below), as the segments may hold read-only data too.
         if secs.is_empty() {
@@ -236,7 +246,13 @@ impl<'a> Elf<'a> {
                         let o = s.off + k * 24;
                         let (info, shndx) = (data[o + 4], u16_at(data, o + 6)?);
                         let (value, size) = (u64_at(data, o + 8)?, u64_at(data, o + 16)?);
-                        if machine == EM_AARCH64 && info & 0xf == 0 && shndx != 0 {
+                        if machine == EM_AARCH64
+                            && info & 0xf == 0
+                            && shndx != 0
+                            && secs
+                                .get(shndx as usize)
+                                .is_some_and(|sec| sec.typ == 1 && sec.flags & 6 == 6)
+                        {
                             let n = names
                                 .and_then(|t| t.checked_add(u32_at(data, o).ok()? as usize))
                                 .and_then(|n| data.get(n..n + 3));
@@ -341,6 +357,237 @@ impl<'a> Elf<'a> {
 
     pub fn in_text(&self, a: u64) -> bool {
         self.text_at(a).is_some()
+    }
+
+    /// True if `a` lies inside an uninstrumented `.text.patina_sdk` section.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn in_sdk(&self, a: u64) -> bool {
+        in_ranges(&self.sdk_ranges, a)
+    }
+
+    /// File-offset ranges `(off, len)` of every executable (`SHF_EXECINSTR`, non-`SHT_NOBITS`)
+    /// section in the ELF (or every executable `PT_LOAD` segment if stripped of section headers),
+    /// matching `patina-rt`'s instruction-scan coverage (baked instruction scans).
+    pub fn exec_file_ranges(&self) -> Vec<(usize, usize)> {
+        let secs = self.sections().unwrap_or_default();
+        let mut ranges = vec![];
+        if secs.is_empty() {
+            for l in &self.loads {
+                if l.flags & PF_X != 0 && l.filesz > 0 {
+                    ranges.push((l.off as usize, l.filesz as usize));
+                }
+            }
+        } else {
+            for s in &secs {
+                // SHF_EXECINSTR (4), not SHT_NOBITS (8)
+                if s.flags & 4 != 0 && s.typ != 8 && s.size > 0 && s.off + s.size <= self.data.len()
+                {
+                    ranges.push((s.off, s.size));
+                }
+            }
+        }
+        ranges.sort_unstable();
+        ranges
+    }
+
+    /// Read-only allocated data sections `(vaddr, bytes)` (`.rodata*`, non-writable,
+    /// non-executable `SHT_PROGBITS`) for static auto-dictionary extraction.
+    pub fn rodata_sections(&self) -> Vec<(u64, &'a [u8])> {
+        let secs = self.sections().unwrap_or_default();
+        let mut out = vec![];
+        for s in &secs {
+            // SHT_PROGBITS (1), SHF_ALLOC (2), !SHF_WRITE (1), !SHF_EXECINSTR (4)
+            if s.typ == 1 && s.flags & 7 == 2 && s.size > 0 && s.off + s.size <= self.data.len() {
+                out.push((s.addr, &self.data[s.off..s.off + s.size]));
+            }
+        }
+        out.sort_by_key(|&(va, _)| va);
+        out
+    }
+
+    /// All executable `PT_LOAD` segments `(vaddr, file_off, filesz)` for x86_64 baked scanning.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn exec_loads(&self) -> Vec<(u64, usize, usize)> {
+        self.loads
+            .iter()
+            .filter(|l| l.flags & PF_X != 0 && l.filesz > 0)
+            .map(|l| (l.vaddr, l.off as usize, l.filesz as usize))
+            .collect()
+    }
+
+    /// Compare-function entry points `(vaddr, cmplog_kind)` from both `.plt` stubs (resolved via
+    /// `.rela.plt` `JUMP_SLOT` relocations) and defined `.symtab`/`.dynsym` symbols for
+    /// `memcmp`/`bcmp` (`CMPLOG_KIND_MEMCMP`), `strcmp`/`strcasecmp` (`CMPLOG_KIND_STRCMP`),
+    /// and `strncmp`/`strncasecmp` (`CMPLOG_KIND_STRNCMP`). Sorted by `vaddr`, deduplicated.
+    pub fn compare_entries(&self) -> Vec<(u64, u8)> {
+        let mut out: Vec<(u64, u8)> = vec![];
+        // 1. Defined symbols in .symtab/.dynsym (covers static binaries and internal helpers).
+        for (va, _sz, name) in self.symbols() {
+            if let Some(kind) = cmplog_symbol_kind(&name) {
+                if self.in_text(va) {
+                    out.push((va, kind));
+                }
+            }
+        }
+        // 2. Dynamic PLT stubs via SHT_RELA (R_AARCH64_JUMP_SLOT = 1026, R_X86_64_JUMP_SLOT = 7).
+        if let Ok(secs) = self.sections() {
+            let jump_slot_type: u64 = if self.machine == EM_AARCH64 { 1026 } else { 7 };
+            let mut got_map: std::collections::HashMap<u64, u8> = std::collections::HashMap::new();
+            for s in &secs {
+                if s.typ != 4 || s.size < 24 {
+                    continue;
+                }
+                let Some(symtab) = secs.get(s.link as usize) else {
+                    continue;
+                };
+                let Some(strtab) = secs.get(symtab.link as usize) else {
+                    continue;
+                };
+                for k in 0..s.size / 24 {
+                    let o = s.off + k * 24;
+                    let (Ok(r_off), Ok(r_info)) = (u64_at(self.data, o), u64_at(self.data, o + 8))
+                    else {
+                        continue;
+                    };
+                    if (r_info & 0xffff_ffff) != jump_slot_type {
+                        continue;
+                    }
+                    let sym_idx = (r_info >> 32) as usize;
+                    let sym_off = symtab.off.saturating_add(sym_idx.saturating_mul(24));
+                    let Ok(name_off) = u32_at(self.data, sym_off) else {
+                        continue;
+                    };
+                    let Some(raw) = self
+                        .data
+                        .get(strtab.off.saturating_add(name_off as usize)..)
+                    else {
+                        continue;
+                    };
+                    let Some(end) = raw.iter().position(|&b| b == 0) else {
+                        continue;
+                    };
+                    let sym_name = String::from_utf8_lossy(&raw[..end]);
+                    if let Some(kind) = cmplog_symbol_kind(&sym_name) {
+                        got_map.insert(r_off, kind);
+                    }
+                }
+            }
+            if !got_map.is_empty() {
+                let shstr = secs
+                    .get(u16_at(self.data, 0x3e).unwrap_or(0) as usize)
+                    .map(|s| s.off);
+                for s in &secs {
+                    if s.typ != 1 || s.flags & 6 != 6 || s.size == 0 {
+                        continue;
+                    }
+                    let sec_name = shstr
+                        .and_then(|t| self.data.get(t.saturating_add(s.name as usize)..))
+                        .map(|n| &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())])
+                        .unwrap_or(b"");
+                    if !sec_name.starts_with(b".plt") {
+                        continue;
+                    }
+                    let bytes = &self.data[s.off..s.off + s.size];
+                    if self.machine == EM_AARCH64 {
+                        let nwords = bytes.len() / 4;
+                        let word = |idx: usize| -> u32 {
+                            let o = idx * 4;
+                            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+                        };
+                        for k in 0..nwords {
+                            let w = word(k);
+                            // adrp x16, page
+                            if w & 0x9f00_001f != 0x9000_0010 {
+                                continue;
+                            }
+                            let pc = s.addr + 4 * k as u64;
+                            let imm21 = (((((w >> 5) & 0x7_ffff) << 2 | ((w >> 29) & 3)) as i64)
+                                << 43)
+                                >> 43;
+                            let page = (pc & !0xfff).wrapping_add((imm21 << 12) as u64);
+                            // Look ahead 1..=2 words for `ldr x17, [x16, #off]` or `add x16, x16, #off`.
+                            for j in 1..=2 {
+                                if k + j >= nwords {
+                                    break;
+                                }
+                                let nw = word(k + j);
+                                let got_va = if nw & 0xffc0_03ff == 0xf940_0211 {
+                                    // ldr x17, [x16, #imm12*8]
+                                    Some(page.wrapping_add((((nw >> 10) & 0xfff) as u64) << 3))
+                                } else if nw & 0xff80_03ff == 0x9100_0210 {
+                                    // add x16, x16, #imm12
+                                    let imm = ((nw >> 10) & 0xfff) as u64;
+                                    let imm = if (nw >> 22) & 1 != 0 { imm << 12 } else { imm };
+                                    Some(page.wrapping_add(imm))
+                                } else {
+                                    None
+                                };
+                                if let Some(va) = got_va {
+                                    if let Some(&kind) = got_map.get(&va) {
+                                        // Include leading `bti c` landing pad as entry if present.
+                                        let entry = if k > 0 && word(k - 1) == 0xd503_245f {
+                                            pc - 4
+                                        } else {
+                                            pc
+                                        };
+                                        out.push((entry, kind));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if self.machine == EM_X86_64 {
+                        // Look for `ff 25 <disp32>` (`jmp qword ptr [rip + disp32]`).
+                        let mut i = 0;
+                        while i + 6 <= bytes.len() {
+                            if bytes[i] == 0xff && bytes[i + 1] == 0x25 {
+                                let disp = i32::from_le_bytes([
+                                    bytes[i + 2],
+                                    bytes[i + 3],
+                                    bytes[i + 4],
+                                    bytes[i + 5],
+                                ]);
+                                let pc = s.addr + i as u64;
+                                let got_va = (pc + 6).wrapping_add(disp as i64 as u64);
+                                if let Some(&kind) = got_map.get(&got_va) {
+                                    let entry =
+                                        if i >= 4 && bytes[i - 4..i] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                                            pc - 4
+                                        } else {
+                                            pc
+                                        };
+                                    out.push((entry, kind));
+                                    i += 6;
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable_by_key(|&(va, _)| va);
+        out.dedup_by_key(|x| x.0);
+        out
+    }
+
+    /// Symbol and `.plt` stub addresses for comparison functions (`memcmp`/`strcmp`/`strncmp`/
+    /// `bcmp`/etc.) used for Tier 1 static dictionary literal promotion.
+    pub fn compare_call_targets(&self) -> Vec<u64> {
+        let mut targets: Vec<u64> = self
+            .compare_entries()
+            .into_iter()
+            .map(|(va, _)| va)
+            .collect();
+        for (va, _sz, name) in self.symbols() {
+            if is_compare_symbol(&name) {
+                targets.push(va);
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
     }
 
     pub fn bytes(&self, t: &Text) -> &'a [u8] {
@@ -460,18 +707,26 @@ impl<'a> Elf<'a> {
         Some((l.off + (vaddr - l.vaddr)) as usize)
     }
 
-    /// The page at `vaddr` (page-aligned) as an executable segment maps it from the file.
-    pub fn original_page(&self, vaddr: u64) -> Option<Vec<u8>> {
+    /// Borrow the file bytes backing the page at `vaddr` (page-aligned), up to `PAGE` bytes
+    /// (any remainder up to `PAGE` is implicitly zero). Zero-allocation fast path for verifiers.
+    pub fn original_page_slice(&self, vaddr: u64) -> Option<&'a [u8]> {
         let l = self.loads.iter().find(|l| {
             l.flags & PF_X != 0
                 && vaddr.saturating_add(PAGE) > l.vaddr
                 && vaddr < l.vaddr + l.filesz
         })?;
         let off = usize::try_from(l.off.checked_add(vaddr)?.checked_sub(l.vaddr)?).ok()?;
-        let mut page = vec![0; PAGE as usize];
         let src = self.data.get(off..)?;
         let n = src.len().min(PAGE as usize);
-        page[..n].copy_from_slice(&src[..n]);
+        Some(&src[..n])
+    }
+
+    /// The page at `vaddr` (page-aligned) as an executable segment maps it from the file.
+    #[allow(dead_code)]
+    pub fn original_page(&self, vaddr: u64) -> Option<Vec<u8>> {
+        let src = self.original_page_slice(vaddr)?;
+        let mut page = vec![0; PAGE as usize];
+        page[..src.len()].copy_from_slice(src);
         Some(page)
     }
 
@@ -703,6 +958,58 @@ fn eh_frame(d: &[u8], addr: u64, anchors: &mut Vec<u64>, extents: &mut Vec<(u64,
         }
         pos = end;
     }
+}
+
+/// True if `sn` is an uninstrumented Patina SDK section.
+///
+/// Accepts `.patina_sdk` / `patina_sdk` (which survive GNU `ld`'s default `*(.text .text.*)`
+/// merge rule intact as their own `PROGBITS AX` output section) as well as `.text.patina_sdk*`.
+fn is_sdk_section(sn: &[u8]) -> bool {
+    sn == b".patina_sdk"
+        || sn.starts_with(b".patina_sdk.")
+        || sn == b"patina_sdk"
+        || sn.starts_with(b"patina_sdk.")
+        || sn == b".text.patina_sdk"
+        || sn.starts_with(b".text.patina_sdk.")
+}
+
+pub fn in_ranges(ranges: &[(u64, u64)], a: u64) -> bool {
+    let k = ranges.partition_point(|&(lo, _)| lo <= a);
+    k > 0 && a < ranges[k - 1].1
+}
+
+fn cmplog_symbol_kind(name: &str) -> Option<u8> {
+    let base = name.split('@').next().unwrap_or(name);
+    let base = base.trim_start_matches('_');
+    match base {
+        "memcmp" | "bcmp" => Some(proto::plan::CMPLOG_KIND_MEMCMP),
+        "strcmp" | "strcasecmp" => Some(proto::plan::CMPLOG_KIND_STRCMP),
+        "strncmp" | "strncasecmp" => Some(proto::plan::CMPLOG_KIND_STRNCMP),
+        _ => None,
+    }
+}
+
+fn is_compare_symbol(name: &str) -> bool {
+    let base = name.split('@').next().unwrap_or(name);
+    let base = base.trim_start_matches('_');
+    matches!(
+        base,
+        "memcmp"
+            | "bcmp"
+            | "strcmp"
+            | "strncmp"
+            | "strcasecmp"
+            | "strncasecmp"
+            | "strstr"
+            | "strcasestr"
+            | "memmem"
+            | "strchr"
+            | "memchr"
+    ) || name.contains("memcmp")
+        || name.contains("strcmp")
+        || name.contains("strncmp")
+        || name.contains("starts_with")
+        || name.contains("eq_ignore_ascii_case")
 }
 
 #[cfg(test)]

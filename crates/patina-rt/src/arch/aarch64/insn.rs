@@ -120,6 +120,7 @@ pub fn apply(va: u64, off: u64, k: u8, writable: bool, prot: u64) {
     }
     if (k == SiteKind::Pause as u8 && !pause)
         || ((k == SiteKind::Rndr as u8 || k == SiteKind::Rndrrs as u8) && !rndr_on())
+        || (k == SiteKind::SetTls as u8 && (config().coverage == 0 || !crate::plans::on()))
     {
         return;
     }
@@ -206,6 +207,29 @@ pub mod emulate {
             return None;
         }
         Some(site)
+    }
+
+    /// Silent `msr tpidr_el0, Xt` emulation before `spin::enter` / `compute::enter`: updates both
+    /// real `TPIDR_EL0` and the `CELL + 8` shadow word used by arm64 `cov_only` trampolines, with
+    /// zero perturbation to guest stack, registers, `CELL`, `seq`, `vclock`, `log`, or stats.
+    pub fn try_set_tls(frame: &mut Frame, sig: i32, info: &SigInfo) -> bool {
+        let Some(site) = site(frame, sig, info) else {
+            return false;
+        };
+        if site.kind != SiteKind::SetTls as u8 {
+            return false;
+        }
+        let orig = u32::from_le_bytes(site.orig);
+        if orig & !0x1f != proto::insn::MSR_TPIDR_EL0 {
+            return false;
+        }
+        let rt = (orig & 0x1f) as usize;
+        let val = if rt < 31 { frame.regs[rt] } else { 0 };
+        unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) val, options(nomem, nostack)) };
+        crate::compute::write_tls_shadow(val);
+        frame.pstate &= !PSTATE_BTYPE;
+        frame.set_pc(frame.pc() + 4);
+        true
     }
 
     /// SIGILL at a word the runtime patched: emulate the original instruction.

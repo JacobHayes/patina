@@ -156,6 +156,9 @@ fn redirect(at: u64, entry: u64, table: &[(u64, u64)]) -> (Vec<u8>, u64) {
 /// few, it stops on a trampoline's trap once they run out (x86_64 `hlt`: `SIGSEGV`; arm64
 /// `udf`: `SIGILL`).
 pub fn apply(data: &[u8], plan: &Plan, events: u64) -> Res<Vec<u8>> {
+    if plan.coverage {
+        return Err("coverage plans require the runtime coverage map".into());
+    }
     let elf = Elf::parse(data)?;
     if !plan.tramp_vaddr.is_multiple_of(PAGE) {
         return Err("trampolines not page-aligned".into());

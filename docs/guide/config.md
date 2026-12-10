@@ -25,6 +25,8 @@ fsync-error-permille = 0
 | `mounts` | `["SRC:DST[:copy]", ...]` | none | as `--mount` |
 | `stdin` | `"FILE"` | empty | as `--stdin` |
 | `check` | `"CMD ARGS"` | none | as `--check` |
+| `sdk-always` | `"stop" or "record"` | record | as `--sdk-always`: record and continue, or stop on SDK always() failure |
+| `coverage-filter` | `"SPEC"` | sut-only | as `--coverage-filter`: glob patterns selecting images for coverage (default excludes system libs; `*` = all) |
 | `ok-exit` | `[N, "N:CLASS,..."] or "any"` | none | as `--ok-exit` |
 | `timeout` | `SECONDS` | 600 | as `--timeout`: wall time |
 | `cpus` | `N` | 4 | the CPU count the program sees (1 to 64) |

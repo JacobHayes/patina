@@ -261,6 +261,18 @@ pub const KEYS: &[Key] = &[
         "the SDK fault point LABEL fires at this rate (alone: only the points named fire)",
     ),
     key(
+        "buggify-max-fires-per-site",
+        "N",
+        Val::Param,
+        "maximum firings per buggify site in a run (0: unlimited, disables backoff) [default: 128]",
+    ),
+    key(
+        "buggify-max-fires-per-run",
+        "N",
+        Val::Param,
+        "maximum total buggify firings per machine in a run (0: unlimited) [default: 0]",
+    ),
+    key(
         "crash-permille",
         "P",
         Val::Permille,
@@ -604,7 +616,13 @@ pub fn machine_scoped(k: &str) -> bool {
         || k.starts_with("mem-")
         || k.starts_with("path-swap-")
         || k.starts_with("buggify:")
-        || matches!(k, "crash-permille" | "crash-at")
+        || matches!(
+            k,
+            "buggify-max-fires-per-site"
+                | "buggify-max-fires-per-run"
+                | "crash-permille"
+                | "crash-at"
+        )
         || machine_only(k)
 }
 
@@ -906,6 +924,14 @@ fn apply(o: &mut Plan, k: &str, v: &str) -> Res<()> {
             return Ok(());
         }
         _ if k.starts_with("buggify:") => return point(&mut o.sdk, &k["buggify:".len()..], n(v)?),
+        "buggify-max-fires-per-site" => {
+            o.sdk.max_fires_per_site = n(v)?;
+            return Ok(());
+        }
+        "buggify-max-fires-per-run" => {
+            o.sdk.max_fires_per_run = n(v)?;
+            return Ok(());
+        }
         "partition-gap-ms" => {
             (o.net.part_gap_min_ns, o.net.part_gap_max_ns) = ms_range(k, v)?;
             if o.net.part_gap_min_ns == 0 {
@@ -1344,5 +1370,34 @@ mod tests {
             split_scope("fs-error-permille=5"),
             ("fs-error-permille=5", None)
         );
+    }
+
+    #[test]
+    fn buggify_fire_caps_default_and_override() {
+        let def = resolve(0, &["buggify"], &[], 0, 0, Points).unwrap();
+        assert_eq!(
+            def.sdk.max_fires_per_site,
+            proto::sdk::DEFAULT_BUGGIFY_MAX_FIRES_PER_SITE
+        );
+        assert_eq!(def.sdk.max_fires_per_run, 0);
+
+        let custom = resolve(
+            0,
+            &["buggify"],
+            &v(&[
+                "buggify-max-fires-per-site=0",
+                "buggify-max-fires-per-run=25",
+            ]),
+            0,
+            0,
+            Points,
+        )
+        .unwrap();
+        assert_eq!(custom.sdk.max_fires_per_site, 0);
+        assert_eq!(custom.sdk.max_fires_per_run, 25);
+        assert_eq!(val(&custom, "buggify-max-fires-per-site"), json!(0));
+        assert_eq!(val(&custom, "buggify-max-fires-per-run"), json!(25));
+        assert!(machine_scoped("buggify-max-fires-per-site"));
+        assert!(machine_scoped("buggify-max-fires-per-run"));
     }
 }

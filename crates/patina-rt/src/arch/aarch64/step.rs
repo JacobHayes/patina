@@ -133,6 +133,14 @@ pub fn step_arm(st: &mut Stepper, frame: &mut Frame, point: u64) -> Arm {
             frame.pstate &= !PSTATE_BTYPE;
             return Arm::Taken;
         }
+        Next::Refuse(proto::step::Refusal::Exception)
+            if proto::plan::a64_cmplog_kind(w).is_some() && crate::plans::in_tramp(pc) =>
+        {
+            // Our own `KIND_CMPLOG` trap (`udf #A64_TRAP_CMPLOG_*`): handled silently by
+            // `plans::try_cmplog` before `spin::enter`, which advances `pc` to `pc + 4`
+            // where the planted step breakpoint catches it without cutting a walk or probe.
+            ([pc + 4, 0, 0, 0, 0], 1)
+        }
         Next::Refuse(_) => return Arm::Refused,
     };
     for &a in &stops[..n] {
@@ -336,6 +344,12 @@ fn register(pagemap: i32) -> bool {
         }
         top = q.vma_end;
         if q.vma_flags & WRITABLE == 0 {
+            continue;
+        }
+        if crate::state::config().coverage & 2 != 0
+            && q.vma_start >= proto::plan::CMPLOG_MAP
+            && q.vma_end <= proto::plan::CMPLOG_MAP + proto::plan::CMPLOG_SIZE
+        {
             continue;
         }
         let mut reg = [q.vma_start, q.vma_end - q.vma_start, MODE_WP, 0u64];
