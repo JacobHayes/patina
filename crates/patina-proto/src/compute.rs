@@ -132,7 +132,11 @@ pub fn arm(gap: Option<u64>, now_ns: u64, due_ns: u64, charge_ns: u64) -> (u64, 
     } else {
         diff.div_ceil(charge).max(1)
     };
-    let gap = gap.unwrap_or(u64::MAX);
+    #[allow(clippy::manual_unwrap_or)]
+    let gap = match gap {
+        Some(g) => g,
+        None => u64::MAX,
+    };
     if due <= gap.min(REFILL) {
         (due, REASON_DEADLINE)
     } else if gap <= REFILL {
