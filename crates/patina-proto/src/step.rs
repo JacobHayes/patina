@@ -82,13 +82,13 @@ const CLREX: u32 = 0xd503_305f;
 
 /// Whether `w` is a load-exclusive (`ldxr`, `ldaxr`, `ldxp`, `ldaxp`, any size).
 pub fn is_load_exclusive(w: u32) -> bool {
-    exclusive(w) == Some(true)
+    matches!(exclusive(w), Some(true))
 }
 
 /// Whether `w` ends an exclusive pair: a store-exclusive (`stxr`, `stlxr`, `stxp`, `stlxp`)
 /// or `clrex`.
 pub fn ends_pair(w: u32) -> bool {
-    exclusive(w) == Some(false) || w & CLREX_MASK == CLREX
+    matches!(exclusive(w), Some(false)) || w & CLREX_MASK == CLREX
 }
 
 /// The exclusive class (`size 001000 o2 L o1 Rs o0 Rt2 Rn Rt`, `o2` = 0): `Some(true)` for a
@@ -203,9 +203,9 @@ pub fn next(pc: u64, w: u32, r: &Regs, code: &[u32]) -> Next {
         return pair(pc, code);
     }
     let (to, link) = match branch(pc, w, r) {
-        Branch::No => return Next::At(pc + 4),
+        Branch::No => return Next::At(pc.wrapping_add(4)),
         Branch::Refuse(why) => return Next::Refuse(why),
-        Branch::Cond(false, _) => return Next::At(pc + 4),
+        Branch::Cond(false, _) => return Next::At(pc.wrapping_add(4)),
         Branch::Cond(true, t) => (t, false),
         Branch::Direct(t, link) => (t, link),
         Branch::Indirect(t, _) if t == pc => return Next::Refuse(Refusal::IndirectSelf),

@@ -262,15 +262,16 @@ pub fn abstract_addr(prefix: &[u8], n: Option<u64>) -> ([u8; 110], u32) {
 
 /// Parse the number after `prefix` in an abstract `sockaddr_un` of length `len`.
 pub fn parse_abstract(a: &[u8], len: usize, prefix: &[u8]) -> Option<u64> {
-    if len < 3 + prefix.len() + 1 || a[0] != 1 || a[1] != 0 || a[2] != 0 {
+    let end = len.min(a.len());
+    if end < 3 || a[0] != 1 || a[1] != 0 || a[2] != 0 {
         return None;
     }
-    let name = &a[3..len.min(a.len())];
-    if !name.starts_with(prefix) {
+    let digits = a[3..end].strip_prefix(prefix)?;
+    if digits.is_empty() {
         return None;
     }
     let mut n: u64 = 0;
-    for &c in &name[prefix.len()..] {
+    for &c in digits {
         if !c.is_ascii_digit() {
             return None;
         }
@@ -292,15 +293,11 @@ pub const GIVE_UP_DEFAULT_NS: u64 = 924_600_000_000;
 /// Seconds from a connect to its `n`-th SYN retry (from 0; the last one is the give-up), with
 /// the kernel's doubling backoff from 1 s: 1, 3, 7, 15, ... (capped at 120 s between retries).
 pub const fn syn_retry_s(n: u64) -> u64 {
-    let mut t = 0u64;
-    let mut gap = 1u64;
-    let mut i = 0;
-    while i <= n {
-        t += gap;
-        gap = if gap * 2 > 120 { 120 } else { gap * 2 };
-        i += 1;
+    if n < 7 {
+        (2u64 << n) - 1
+    } else {
+        127u64.saturating_add((n - 6).saturating_mul(120))
     }
-    t
 }
 /// Default delivery delay when `net-delay-ms` is not set (loopback-like), ns.
 pub const DEFAULT_DELAY_NS: (u64, u64) = (10_000, 50_000);
@@ -380,7 +377,7 @@ pub const INJ_NET_CUT: u64 = 29;
 /// `args[1]` of a wire or datagram `Injected` record in a run with machines: the link it acted on
 /// (`from`, `to`: machines); 0 without machines.
 pub const fn inj_link(from: usize, to: usize) -> u64 {
-    1 | (from as u64) << 8 | (to as u64) << 16
+    1 | ((from as u64) & 0xff) << 8 | ((to as u64) & 0xff) << 16
 }
 
 /// The link of an `Injected` record's `args[1]` (`inj_link`), if it names one.
@@ -453,5 +450,27 @@ mod tests {
         // The gap stops doubling at TCP_RTO_MAX (120 s).
         assert_eq!(super::syn_retry_s(8) - super::syn_retry_s(7), 120);
         assert_eq!(super::syn_retry_s(9) - super::syn_retry_s(8), 120);
+        assert_eq!(super::syn_retry_s(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn parse_abstract_rejects_short_buffers_and_empty_digits() {
+        assert_eq!(super::parse_abstract(&[], 100, b"patina-l-"), None);
+        assert_eq!(super::parse_abstract(&[1, 0], 100, b"patina-l-"), None);
+        assert_eq!(
+            super::parse_abstract(b"\x01\0\0patina-l-", 100, b"patina-l-"),
+            None
+        );
+        assert_eq!(
+            super::parse_abstract(b"\x01\0\0patina-l-42", 14, b"patina-l-"),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn inj_link_masks_fields_and_round_trips() {
+        assert_eq!(super::inj_link_of(super::inj_link(3, 5)), Some((3, 5)));
+        assert_eq!(super::inj_link_of(super::inj_link(0x103, 5)), Some((3, 5)));
+        assert_eq!(super::inj_link_of(0), None);
     }
 }

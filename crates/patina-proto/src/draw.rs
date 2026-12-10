@@ -52,13 +52,16 @@ pub const fn draw(seed: u64, stream: Stream, seq: u64) -> u64 {
 /// within it.
 pub fn log_uniform(d: u64, lo: u64, hi: u64) -> u64 {
     let hi = hi.max(lo);
+    if lo == 0 {
+        return if hi == u64::MAX { d } else { d % (hi + 1) };
+    }
     let mut octaves = 0u64;
-    while octaves < 63 && (lo << (octaves + 1)) <= hi {
+    while octaves < 63 && lo <= (hi >> (octaves + 1)) {
         octaves += 1;
     }
     let o = d % (octaves + 1);
     let base = lo << o;
-    let n = base + (d >> 8) % base;
+    let n = base.saturating_add((d >> 8) % base);
     n.min(hi)
 }
 
@@ -76,5 +79,27 @@ pub fn fill_from(seed: u64, stream: Stream, seq: u64, word0: u64, buf: &mut [u8]
         let w = mix64(base.wrapping_add((i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let b = w.to_le_bytes();
         chunk.copy_from_slice(&b[..chunk.len()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_uniform_handles_extremes_without_panicking() {
+        for d in [0u64, 1, 7, 100 << 8, u64::MAX / 2, u64::MAX] {
+            assert_eq!(log_uniform(d, 0, 0), 0);
+            assert!(log_uniform(d, 0, 10) <= 10);
+            assert_eq!(log_uniform(d, 0, u64::MAX), d);
+
+            let v = log_uniform(d, 1 << 63, u64::MAX);
+            assert!(v >= (1 << 63));
+
+            let v = log_uniform(d, u64::MAX - 10, u64::MAX);
+            assert!(v >= u64::MAX - 10);
+
+            assert_eq!(log_uniform(d, u64::MAX, 0), u64::MAX);
+        }
     }
 }

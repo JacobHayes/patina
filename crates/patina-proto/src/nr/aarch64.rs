@@ -393,7 +393,7 @@ pub const URETPROBE: u64 = absent(335);
 pub const UPROBE: u64 = absent(336);
 
 /// Names by number; numbers no call has are `None`.
-pub static NAMES: [Option<&str>; NR_COUNT] = {
+pub(crate) const NAMES_CONST: [Option<&str>; NR_COUNT] = {
     let mut n: [Option<&str>; NR_COUNT] = [None; NR_COUNT];
     n[0] = Some("io_setup");
     n[1] = Some("io_destroy");
@@ -724,6 +724,9 @@ pub static NAMES: [Option<&str>; NR_COUNT] = {
     n[471] = Some("rseq_slice_yield");
     n
 };
+
+/// Names by number; numbers no call has are `None`.
+pub static NAMES: [Option<&str>; NR_COUNT] = NAMES_CONST;
 
 /// Every constant above with its name, for the tests.
 #[cfg(test)]
