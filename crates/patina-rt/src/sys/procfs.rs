@@ -168,11 +168,26 @@ fn maps_line(w: &mut W, line: &[u8]) -> bool {
     };
     let dash = range.iter().position(|&c| c == b'-').unwrap_or(0);
     let start = hexv(&range[..dash]);
+    let pathname = if crate::state::proc().from_zygote && start < BRK_BASE {
+        pathname
+            .strip_prefix(b"/newroot")
+            .filter(|s| s.starts_with(b"/"))
+            .unwrap_or(pathname)
+    } else {
+        pathname
+    };
     if (RT_BASE..RT_REGION_END).contains(&start) {
         return false; // the runtime's own mappings
     }
-    if config().coverage != 0
+    let cov = config().coverage;
+    if cov & 1 != 0
         && (proto::plan::COVERAGE_MAP..proto::plan::COVERAGE_MAP + proto::plan::COVERAGE_SIZE)
+            .contains(&start)
+    {
+        return false;
+    }
+    if cov & 2 != 0
+        && (proto::plan::CMPLOG_MAP..proto::plan::CMPLOG_MAP + proto::plan::CMPLOG_SIZE)
             .contains(&start)
     {
         return false;
@@ -270,6 +285,7 @@ fn maps(w: &mut W, smaps: bool) {
     };
     // With load-time plans: the original file's lines (`plans::Maps`).
     let mut fix = crate::plans::Maps::new();
+    fix.scan_devs(&real[..n]);
     for line in real[..n].split(|&c| c == b'\n') {
         if !line.is_empty() {
             fix.feed(line, &mut emit);
@@ -515,7 +531,12 @@ const MEM_FREE_KB: u64 = 12 << 20;
 /// The contents of a synthesised file.
 fn content(k: Synth, w: &mut W) {
     let pid = crate::state::thread().pid as u64;
-    let ppid = unsafe { sc0(nr::GETPPID) } as u64;
+    let raw_ppid = unsafe { sc0(nr::GETPPID) } as u64;
+    let ppid = if raw_ppid == 0 && crate::state::proc().from_zygote {
+        1
+    } else {
+        raw_ppid
+    };
     let s = STRS.get();
     let uid = unsafe { sc0(nr::GETUID) } as u64;
     let gid = unsafe { sc0(nr::GETGID) } as u64;

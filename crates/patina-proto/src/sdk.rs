@@ -72,6 +72,13 @@ pub const COMPUTE_KINDS: u64 = COMPUTE_EDGE | COMPUTE_ACCESS | COMPUTE_COMPARE |
 /// header, 1 to `TEXT_MAX` bytes. Answers 0 or -errno; the trap record's strings are the label
 /// `control` and the words.
 pub const OP_CONTROL: u64 = 10;
+/// Enter an SDK quiet region: save the compute `CELL` and arm it with a large sentinel so SDK
+/// formatting helpers (`vsnprintf`/`core::fmt`) do not consume compute events or trigger switches.
+/// Nested calls increment a depth counter; any real syscall auto-exits and restores the saved cell
+/// before `compute::enter`.
+pub const OP_QUIET_BEGIN: u64 = 13;
+/// Leave an SDK quiet region: decrement depth and, at 0, restore the cell saved by `OP_QUIET_BEGIN`.
+pub const OP_QUIET_END: u64 = 14;
 /// The label a control call's words are logged under.
 pub const CONTROL_LABEL: &[u8] = b"control";
 
@@ -181,6 +188,18 @@ pub const BUGGIFY_OFF: u64 = 0;
 pub const BUGGIFY_ALL: u64 = 1;
 pub const BUGGIFY_NAMED: u64 = 2;
 
+/// Number of per-site firings at full rate before geometric backoff begins.
+pub const DEFAULT_BUGGIFY_BACKOFF_AFTER: u64 = 32;
+/// Default per-site firing cap in a run (`0` disables both the cap and geometric backoff).
+pub const DEFAULT_BUGGIFY_MAX_FIRES_PER_SITE: u64 = 128;
+
+/// `SdkCfg::always_mode` (`--sdk-always=stop|record`): what a failing `KIND_ALWAYS` or
+/// `KIND_UNREACHABLE` does. `SDK_ALWAYS_STOP` (0) stops the run immediately as `violation`;
+/// `SDK_ALWAYS_RECORD` (1, default) records the first violation and increments per-site
+/// `Site::failed` / `SdkTab::violations`, returning 0 so the guest continues to external oracles.
+pub const SDK_ALWAYS_STOP: u64 = 0;
+pub const SDK_ALWAYS_RECORD: u64 = 1;
+
 /// One machine's fault-point settings, written by the launcher before the run; read-only
 /// afterwards. Main's (and a run without machines') is `SdkTab::cfg`, a machine's
 /// `machine::MachineTab::sdk`.
@@ -194,6 +213,12 @@ pub struct SdkCfg {
     /// Boot: firing draws are fresh after a restart; activation and knobs are per run.
     pub boot: u64,
     pub npoints: u64,
+    /// Maximum firings per fault-point site in a run (0: unlimited, disables geometric backoff).
+    pub max_fires_per_site: u64,
+    /// Maximum total fault-point firings across all sites on this machine in a run (0: unlimited).
+    pub max_fires_per_run: u64,
+    /// `SDK_ALWAYS_*`: `SDK_ALWAYS_STOP` (0) or `SDK_ALWAYS_RECORD` (1, default).
+    pub always_mode: u64,
     /// (label hash, permille): the point is active and fires at this rate (0: never).
     pub points: [[u64; 2]; MAX_POINTS],
 }
@@ -205,6 +230,9 @@ impl Default for SdkCfg {
             seed: 0,
             boot: 0,
             npoints: 0,
+            max_fires_per_site: DEFAULT_BUGGIFY_MAX_FIRES_PER_SITE,
+            max_fires_per_run: 0,
+            always_mode: SDK_ALWAYS_RECORD,
             points: [[0; 2]; MAX_POINTS],
         }
     }
@@ -239,10 +267,27 @@ impl SdkCfg {
         };
         (r > 0).then_some(r)
     }
-    /// Does the `n`-th evaluation of a point fire at `rate`?
-    pub fn fires(&self, label: u64, rate: u64, n: u64) -> bool {
+    /// Whether this site or run has exhausted its configured firing cap
+    /// (`max_fires_per_site` / `max_fires_per_run`; 0 means unlimited).
+    pub fn fire_capped(&self, site_fires: u64, run_fires: u64) -> bool {
+        (self.max_fires_per_site != 0 && site_fires >= self.max_fires_per_site)
+            || (self.max_fires_per_run != 0 && run_fires >= self.max_fires_per_run)
+    }
+    /// Does the `n`-th evaluation of a point fire at `rate`, bounded by `max_fires_per_site`
+    /// and `max_fires_per_run` (0: unlimited)? When `max_fires_per_site != 0`, applies per-site
+    /// geometric backoff once `site_fires >= DEFAULT_BUGGIFY_BACKOFF_AFTER`.
+    pub fn fires(&self, label: u64, rate: u64, n: u64, site_fires: u64, run_fires: u64) -> bool {
+        if self.fire_capped(site_fires, run_fires) {
+            return false;
+        }
         let n = n ^ self.boot.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        point_draw(self.seed, label, D_FIRE, n) % 1000 < rate
+        let d = point_draw(self.seed, label, D_FIRE, n);
+        if self.max_fires_per_site != 0 && site_fires >= DEFAULT_BUGGIFY_BACKOFF_AFTER {
+            let shift = (site_fires - DEFAULT_BUGGIFY_BACKOFF_AFTER + 1).min(30);
+            let denom = 1000u64 << shift;
+            return d % denom < rate;
+        }
+        d % 1000 < rate
     }
     /// A knob's value for this run: `default` unless the point is active.
     pub fn knob(&self, label: u64, default: i64, lo: i64, hi: i64) -> i64 {
@@ -290,6 +335,8 @@ pub struct Site {
     pub evaluated: u64,
     /// Reports in which the condition held, hits of a `reachable`, firings of a point or delay.
     pub held: u64,
+    /// Failed reports of an invariant (`KIND_ALWAYS` with `cond == 0` or `KIND_UNREACHABLE`).
+    pub failed: u64,
     /// A knob's value.
     pub value: i64,
     pub label: [u8; 256],
@@ -313,6 +360,11 @@ pub struct SdkTab {
     pub nsites: u64,
     /// Sites not recorded because the table was full.
     pub dropped: u64,
+    /// Total failing assertion reports (`KIND_ALWAYS` with `cond == 0` or `KIND_UNREACHABLE`),
+    /// across all sites in this boot (non-zero when `--sdk-always=record` lets a run continue).
+    pub violations: u64,
+    /// Total fault-point firings (`OP_BUGGIFY` / `OP_DELAY`) recorded in this run, per machine.
+    pub total_fires: [u64; crate::machine::MAX_MACHINES],
     /// The failed `always`: `label: detail` (`violation_len` 0: none), the label's length.
     pub violation_label: u64,
     pub violation_len: u64,
@@ -392,6 +444,16 @@ impl SdkTab {
 
     pub fn used(&self) -> &[Site] {
         &self.sites[..(self.nsites as usize).min(MAX_SITES)]
+    }
+
+    /// Total fault-point firings recorded so far on `machine`.
+    pub fn run_fires(&self, machine: u8) -> u64 {
+        self.total_fires[(machine as usize).min(crate::machine::MAX_MACHINES - 1)]
+    }
+
+    /// Record one fault-point firing on `machine`.
+    pub fn note_fire(&mut self, machine: u8) {
+        self.total_fires[(machine as usize).min(crate::machine::MAX_MACHINES - 1)] += 1;
     }
 
     pub fn violation(&self) -> &[u8] {
@@ -481,7 +543,12 @@ mod tests {
         let (a, b) = (label_hash(b"a"), label_hash(b"b"));
         c.points[0] = [a, 1000];
         assert_eq!(c.rate(a, -1), Some(1000));
-        assert!((0..50).all(|n| c.fires(a, 1000, n)));
+        assert!((0..DEFAULT_BUGGIFY_BACKOFF_AFTER).all(|n| c.fires(a, 1000, n, n, n)));
+        let c_unlim = SdkCfg {
+            max_fires_per_site: 0,
+            ..c
+        };
+        assert!((0..50).all(|n| c_unlim.fires(a, 1000, n, n, n)));
         c.points[0] = [a, 0];
         assert_eq!(c.rate(a, -1), None);
         // Over many seeds, about a quarter of runs activate a point.
@@ -497,5 +564,190 @@ mod tests {
         c.buggify = BUGGIFY_OFF;
         assert_eq!(c.rate(a, -1), None);
         assert_eq!(c.knob(b, 5, 1, 9), 5);
+    }
+
+    #[test]
+    fn fires_respects_per_site_and_per_run_bounds() {
+        let a = label_hash(b"site_a");
+        let b = label_hash(b"site_b");
+        let c = label_hash(b"site_c");
+
+        // Per-site bound alone: each site fires up to max_fires_per_site times.
+        let per_site = SdkCfg {
+            buggify: BUGGIFY_ALL,
+            seed: 42,
+            max_fires_per_site: 3,
+            max_fires_per_run: 0,
+            ..SdkCfg::default()
+        };
+        let mut a_fires = 0;
+        let mut b_fires = 0;
+        let mut run_fires = 0;
+        for n in 0..20 {
+            if per_site.fires(a, 1000, n, a_fires, run_fires) {
+                a_fires += 1;
+                run_fires += 1;
+            }
+            if per_site.fires(b, 1000, n, b_fires, run_fires) {
+                b_fires += 1;
+                run_fires += 1;
+            }
+        }
+        assert_eq!(a_fires, 3);
+        assert_eq!(b_fires, 3);
+        assert_eq!(run_fires, 6);
+        assert!(per_site.fire_capped(a_fires, run_fires));
+        assert!(!per_site.fire_capped(0, run_fires));
+
+        // Per-run bound alone: total firings across all sites are capped.
+        let per_run = SdkCfg {
+            buggify: BUGGIFY_ALL,
+            seed: 42,
+            max_fires_per_site: 0,
+            max_fires_per_run: 5,
+            ..SdkCfg::default()
+        };
+        let mut run_fires = 0;
+        let mut counts = [0u64; 3];
+        for n in 0..20 {
+            for (idx, lbl) in [a, b, c].into_iter().enumerate() {
+                if per_run.fires(lbl, 1000, n, counts[idx], run_fires) {
+                    counts[idx] += 1;
+                    run_fires += 1;
+                }
+            }
+        }
+        assert_eq!(run_fires, 5);
+        assert_eq!(counts.iter().sum::<u64>(), 5);
+        assert!(per_run.fire_capped(0, run_fires));
+
+        // Both bounds active simultaneously: per-site caps site_a at 2, per-run caps total at 5.
+        extern crate std;
+        let both = SdkCfg {
+            buggify: BUGGIFY_ALL,
+            seed: 99,
+            max_fires_per_site: 2,
+            max_fires_per_run: 5,
+            ..SdkCfg::default()
+        };
+        let mut tab_mem = std::vec![0u64; SDK_SIZE.div_ceil(8)];
+        // SAFETY: SdkTab is plain integers and arrays, 8-byte aligned.
+        let tab = unsafe { &mut *(tab_mem.as_mut_ptr() as *mut SdkTab) };
+        for (lbl_bytes, lbl_h) in [
+            (&b"site_a"[..], a),
+            (&b"site_b"[..], b),
+            (&b"site_c"[..], c),
+        ] {
+            for n in 0..10 {
+                let rf = tab.run_fires(0);
+                let s = tab.site_on(KIND_BUGGIFY, lbl_bytes, 0).unwrap();
+                if both.fires(lbl_h, 1000, n, s.held, rf) {
+                    s.held += 1;
+                    tab.note_fire(0);
+                }
+            }
+        }
+        assert_eq!(tab.run_fires(0), 5);
+        assert_eq!(tab.site_on(KIND_BUGGIFY, b"site_a", 0).unwrap().held, 2);
+        assert_eq!(tab.site_on(KIND_BUGGIFY, b"site_b", 0).unwrap().held, 2);
+        assert_eq!(tab.site_on(KIND_BUGGIFY, b"site_c", 0).unwrap().held, 1);
+        // Machine 1 has an independent run_fires counter.
+        assert_eq!(tab.run_fires(1), 0);
+        tab.note_fire(1);
+        assert_eq!(tab.run_fires(1), 1);
+        assert_eq!(tab.run_fires(0), 5);
+    }
+
+    #[test]
+    fn quiet_ops_and_always_mode_defaults() {
+        assert_eq!(OP_QUIET_BEGIN, 13);
+        assert_eq!(OP_QUIET_END, 14);
+        assert_eq!(SDK_ALWAYS_STOP, 0);
+        assert_eq!(SDK_ALWAYS_RECORD, 1);
+        let def = SdkCfg::default();
+        assert_eq!(def.always_mode, SDK_ALWAYS_RECORD);
+        assert_eq!(def.max_fires_per_site, DEFAULT_BUGGIFY_MAX_FIRES_PER_SITE);
+        assert_eq!(def.max_fires_per_run, 0);
+
+        extern crate std;
+        let mut tab_mem = std::vec![0u64; SDK_SIZE.div_ceil(8)];
+        // SAFETY: SdkTab is plain integers and arrays, 8-byte aligned.
+        let tab = unsafe { &mut *(tab_mem.as_mut_ptr() as *mut SdkTab) };
+        assert_eq!(tab.violations, 0);
+        let s = tab.site(KIND_ALWAYS, b"inv").unwrap();
+        assert_eq!(s.failed, 0);
+        s.failed += 1;
+        tab.violations += 1;
+        assert_eq!(tab.violations, 1);
+        assert_eq!(tab.site(KIND_ALWAYS, b"inv").unwrap().failed, 1);
+    }
+
+    #[test]
+    fn buggify_geometric_backoff_and_default_cap() {
+        let lbl = label_hash(b"hot_site");
+        let cfg = SdkCfg {
+            buggify: BUGGIFY_ALL,
+            seed: 123,
+            ..SdkCfg::default()
+        };
+        assert_eq!(cfg.max_fires_per_site, 128);
+        assert_eq!(DEFAULT_BUGGIFY_BACKOFF_AFTER, 32);
+
+        // First 32 firings use full rate (1000/1000 -> always fires).
+        for f in 0..DEFAULT_BUGGIFY_BACKOFF_AFTER {
+            assert!(
+                cfg.fires(lbl, 1000, f, f, f),
+                "site_fires={f} should fire at full rate"
+            );
+        }
+
+        // At site_fires == 32, probability halves (1000 / 2000 = 50%).
+        let f32 = (0..4000)
+            .filter(|&n| {
+                cfg.fires(
+                    lbl,
+                    1000,
+                    n,
+                    DEFAULT_BUGGIFY_BACKOFF_AFTER,
+                    DEFAULT_BUGGIFY_BACKOFF_AFTER,
+                )
+            })
+            .count();
+        assert!(
+            (1800..2200).contains(&f32),
+            "expected ~50% at fire #32, got {f32}/4000"
+        );
+
+        // At site_fires == 33, probability quarters (1000 / 4000 = 25%).
+        let f33 = (0..4000)
+            .filter(|&n| {
+                cfg.fires(
+                    lbl,
+                    1000,
+                    n,
+                    DEFAULT_BUGGIFY_BACKOFF_AFTER + 1,
+                    DEFAULT_BUGGIFY_BACKOFF_AFTER + 1,
+                )
+            })
+            .count();
+        assert!(
+            (800..1200).contains(&f33),
+            "expected ~25% at fire #33, got {f33}/4000"
+        );
+
+        // At default cap (128), site never fires.
+        assert!((0..100).all(|n| !cfg.fires(lbl, 1000, n, DEFAULT_BUGGIFY_MAX_FIRES_PER_SITE, 0)));
+
+        // max_fires_per_site == 0 disables both the cap and geometric backoff.
+        let unlim = SdkCfg {
+            max_fires_per_site: 0,
+            ..cfg
+        };
+        for f in [0u64, 32, 33, 128, 500] {
+            assert!(
+                (0..64).all(|n| unlim.fires(lbl, 1000, n, f, f)),
+                "unlimited mode must fire at raw rate for site_fires={f}"
+            );
+        }
     }
 }

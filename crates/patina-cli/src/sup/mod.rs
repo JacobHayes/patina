@@ -99,12 +99,78 @@ pub mod wire;
 #[allow(unused_imports)]
 pub use sched::{Event, Sched, Wait, WakeReason};
 
+/// Cached `futex_bloom` across `Sup::reply` calls (G7): avoids iterating `sched.futex.keys()` on
+/// every turn handoff. Exact invariant: keys can only be inserted by `Op::FutexWait` (`note_wait`)
+/// and `Op::FutexRequeue` (`mark_dirty`), so `dirty || futex.len() != keys` guarantees exact
+/// bit-for-bit parity with a full recomputation.
+#[derive(Default)]
+struct FutexBloomCache {
+    bloom: u64,
+    keys: usize,
+    dirty: bool,
+}
+
+impl FutexBloomCache {
+    #[inline]
+    fn note_wait(&mut self, pre_len: usize, post_len: usize, addr: u64) {
+        if !self.dirty && pre_len == self.keys {
+            self.bloom |= futex_bloom_mask(addr);
+            self.keys = post_len;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    #[inline]
+    fn get(
+        &mut self,
+        fast_base: bool,
+        futex: &std::collections::BTreeMap<sched::FutexKey, std::collections::VecDeque<usize>>,
+    ) -> u64 {
+        if !fast_base || futex.is_empty() {
+            if futex.is_empty() {
+                self.bloom = 0;
+                self.keys = 0;
+                self.dirty = false;
+            }
+            return 0;
+        }
+        if self.dirty || futex.len() != self.keys {
+            let mut b = 0u64;
+            for &(_, addr) in futex.keys() {
+                b |= futex_bloom_mask(addr);
+            }
+            self.bloom = b;
+            self.keys = futex.len();
+            self.dirty = false;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut expected = 0u64;
+            for &(_, addr) in futex.keys() {
+                expected |= futex_bloom_mask(addr);
+            }
+            debug_assert_eq!(self.bloom, expected);
+        }
+        self.bloom
+    }
+}
+
 struct Sup {
     ctl: &'static Ctl,
     log_base: *mut u8,
     log_mapped: u64,
     pidfd: i32,
     child: i32,
+    /// Optional pipe read end carrying `waitpid(G)`'s 4-byte `i32` status from `Z_helper` (zygote).
+    zygote_status_fd: i32,
+    /// Cached result of `reap()` when `zygote_status_fd >= 0`.
+    zygote_reaped: std::cell::Cell<Option<(i64, i64)>>,
     sched: Sched,
     /// Blocking I/O: I/O waiters and timerfds.
     io: io::Io,
@@ -141,6 +207,8 @@ struct Sup {
     disks: disks::Disks,
     /// The `ready` probes and the start of the fault window (`ready`).
     ready: ready::Ready,
+    /// Cached `futex_bloom` across `reply` calls (G7).
+    futex_bloom: FutexBloomCache,
 }
 
 /// What a request does with the turn.
@@ -341,9 +409,11 @@ impl Sup {
         v.slot.store(to as u64, Relaxed);
         v.runnable.store(eligible as u64, Relaxed);
         v.quiet.store(quiet as u64, Relaxed);
+        // G7: `sig.waiting` (`sigtimedwait` waiters) does not block `fast_base`: fast-path ops
+        // (`Yield`, `FutexWake`, `FutexRequeue`) never wake signal waiters, and timer expiries are
+        // already guarded by `now >= next_deadline_ns` in `try_fast_sup`.
         let fast_base = self.machine_count() == 0
             && self.machines.pending.is_empty()
-            && self.sig.waiting.is_empty()
             && self.sig.proc_pending_count == 0
             && !self.wire.has_retry
             && !self.sched.is_frozen(to);
@@ -356,12 +426,7 @@ impl Sup {
         } else {
             u64::MAX
         };
-        let mut bloom = 0u64;
-        if fast_base && !self.sched.futex.is_empty() {
-            for &(_, addr) in self.sched.futex.keys() {
-                bloom |= futex_bloom_mask(addr);
-            }
-        }
+        let bloom = self.futex_bloom.get(fast_base, &self.sched.futex);
         self.ctl
             .io_synced_gen
             .store(self.ctl.io.gen.load(Relaxed), Relaxed);
@@ -636,18 +701,52 @@ impl Sup {
         self.wire_note_hwm();
         self.ctl.timing[TM_EXPORTED].store(now_ns(), Relaxed);
         let _ = write_fd(FD_OUTCOME, v.encode().as_bytes());
-        std::process::exit(0)
+        unsafe {
+            libc::close(FD_OUTCOME);
+            libc::_exit(0);
+        }
     }
 
     /// Reap the child and describe how it ended.
     fn reap(&self) -> (i64, i64) {
-        let mut st = 0;
-        unsafe { libc::waitpid(self.child, &mut st, 0) };
-        if libc::WIFSIGNALED(st) {
+        if let Some(res) = self.zygote_reaped.get() {
+            return res;
+        }
+        let mut st = 0i32;
+        if self.zygote_status_fd >= 0 {
+            let mut buf = [0u8; 4];
+            let mut got = 0usize;
+            while got < 4 {
+                let r = unsafe {
+                    libc::read(
+                        self.zygote_status_fd,
+                        buf.as_mut_ptr().add(got).cast(),
+                        4 - got,
+                    )
+                };
+                if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if r <= 0 {
+                    break;
+                }
+                got += r as usize;
+            }
+            if got == 4 {
+                st = i32::from_ne_bytes(buf);
+            }
+        } else {
+            unsafe { libc::waitpid(self.child, &mut st, 0) };
+        }
+        let res = if libc::WIFSIGNALED(st) {
             (128 + libc::WTERMSIG(st) as i64, libc::WTERMSIG(st) as i64)
         } else {
             (libc::WEXITSTATUS(st) as i64, 0)
+        };
+        if self.zygote_status_fd >= 0 {
+            self.zygote_reaped.set(Some(res));
         }
+        res
     }
 
     /// A System V shared memory request (`Op::Shm`).
@@ -767,8 +866,11 @@ impl Sup {
                 let Some(ok) = self.may_block(idx) else {
                     return Next::Continue(-(libc::EINTR as i64));
                 };
+                let pre_len = self.sched.futex.len();
                 self.sched
                     .futex_wait(idx, (asid_of(a[0]), a[0]), a[3] as u32, deadline, ok);
+                self.futex_bloom
+                    .note_wait(pre_len, self.sched.futex.len(), a[0]);
                 self.park_clock(idx, clk);
                 Next::Pick
             }
@@ -788,6 +890,9 @@ impl Sup {
                     a[2],
                     a[3],
                 );
+                if w > 0 || r > 0 {
+                    self.futex_bloom.mark_dirty();
+                }
                 Next::Continue(if a[4] != 0 { (w + r) as i64 } else { w as i64 })
             }
             Some(Op::Forked) if a[3] == FORKED_PROCESS => self.forked_process(idx, a),
@@ -1245,7 +1350,63 @@ pub fn main(args: &[String]) -> Res<ExitCode> {
     main_with_sandbox_times(args, [0, 0])
 }
 
-pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<ExitCode> {
+/// Close inherited descriptors in a single-machine supervisor run, preserving `FD_CMPLOG`
+/// (runtime comparison logging) and, when started via `--zygote-child`, `FD_ZYGOTE_STATUS` and the
+/// pre-created shadow store descriptors at `FD_SHADOWS..FD_SHADOWS + SHADOW_SLOTS`.
+unsafe fn close_inherited_sup(keep_zygote: bool) {
+    use proto::layout::FD_CMPLOG;
+    use proto::oplog::SHADOW_SLOTS;
+    use proto::zygote::FD_ZYGOTE_STATUS;
+    if !keep_zygote {
+        inherit::close_inherited(false);
+        return;
+    }
+    const _: () = assert!(FD_PLAN == FD_PATINA + 1);
+    const _: () = assert!(FD_SHM > FD_PLAN + 1 && FD_MACHINES == FD_SHM + 1);
+    const _: () = assert!(FD_CPU_PROFILE == FD_MACHINES + 1 && FD_COVERAGE == FD_CPU_PROFILE + 1);
+    const _: () = assert!(FD_CMPLOG == FD_COVERAGE + 1);
+    const _: () = assert!(FD_ZYGOTE_STATUS > FD_CMPLOG + 1);
+    const _: () = assert!(FD_SHADOWS > FD_ZYGOTE_STATUS + 1);
+    libc::syscall(libc::SYS_close_range, 3u32, (FD_CTL - 1) as u32, 0u32);
+    libc::syscall(
+        libc::SYS_close_range,
+        FD_PATINA as u32,
+        FD_PATINA as u32,
+        0u32,
+    );
+    libc::syscall(
+        libc::SYS_close_range,
+        (FD_PLAN + 1) as u32,
+        (FD_SHM - 1) as u32,
+        0u32,
+    );
+    libc::syscall(
+        libc::SYS_close_range,
+        FD_MACHINES as u32,
+        FD_MACHINES as u32,
+        0u32,
+    );
+    libc::syscall(
+        libc::SYS_close_range,
+        (FD_CMPLOG + 1) as u32,
+        (FD_ZYGOTE_STATUS - 1) as u32,
+        0u32,
+    );
+    libc::syscall(
+        libc::SYS_close_range,
+        (FD_ZYGOTE_STATUS + 1) as u32,
+        (FD_SHADOWS - 1) as u32,
+        0u32,
+    );
+    libc::syscall(
+        libc::SYS_close_range,
+        (FD_SHADOWS + SHADOW_SLOTS as i32) as u32,
+        u32::MAX,
+        0u32,
+    );
+}
+
+pub fn main_with_sandbox_times(args: &[String], mut sandbox_times: [u64; 2]) -> Res<ExitCode> {
     let mut env: Vec<String> = BASE_ENV.iter().map(|s| s.to_string()).collect();
     let mut cmd: Vec<String> = vec![];
     // `HIDDEN:DST`: trees the launcher bound at a hidden place, copied to DST.
@@ -1253,6 +1414,8 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
     let mut exe: Option<String> = None;
     // A run with machines: the keeper's channel is at `FD_MACHINES`.
     let mut machines = false;
+    // Post-loader zygote child PID (pre-forked by `Z'` before `execveat(__sup)`).
+    let mut zygote_child: Option<i32> = None;
     // Each machine's `ready` probe (`ready`): `--ready K`, then its words.
     let mut probes: Vec<Vec<String>> = vec![];
     let mut probe_of: Option<usize> = None;
@@ -1266,6 +1429,21 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
             }
             "--exe" => exe = Some(it.next().ok_or("--exe needs PATH")?.clone()),
             "--machines" => machines = true,
+            "--zygote-child" => {
+                let p: i32 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&p| p > 1)
+                    .ok_or("--zygote-child needs PID > 1")?;
+                zygote_child = Some(p);
+            }
+            "--sandbox-times" => {
+                let v = it.next().ok_or("--sandbox-times needs T0,T1")?;
+                let (t0, t1) = v.split_once(',').ok_or("--sandbox-times needs T0,T1")?;
+                let t0: u64 = t0.parse().map_err(|_| "--sandbox-times: bad t0")?;
+                let t1: u64 = t1.parse().map_err(|_| "--sandbox-times: bad t1")?;
+                sandbox_times = [t0, t1];
+            }
             "--ready" => {
                 let k: usize = it
                     .next()
@@ -1300,6 +1478,9 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
     if cmd.is_empty() {
         return Err("__sup: no command".into());
     }
+    if zygote_child.is_some() && machines {
+        return Err("__sup: --zygote-child is incompatible with --machines".into());
+    }
     // Containment when the launcher is killed: die with the parent (the sandbox's keeper,
     // outside the PID namespace, which dies with the launcher); the kernel then kills every
     // process of the namespace. PID 1 set the same signal before executing this (`sandbox`);
@@ -1316,6 +1497,10 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
             libc::_exit(1);
         }
     }
+    // Read optional crash-restart tree archive (`FD_RESTORE`) before `close_inherited`
+    // closes descriptors above `FD_COVERAGE`.
+    let restore_tree = read_all_if_open(crate::sandbox::FD_RESTORE)
+        .map_err(|e| format!("restore tree descriptor: {e}"))?;
     unsafe {
         // The guest's stdio memfds become 0, 1 and 2 of the supervisor, and so of every
         // guest process (the keeper's stdio, a host file, is dropped here).
@@ -1328,7 +1513,11 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
             }
         }
         // Every other inherited descriptor, from the launcher's caller or the keeper.
-        inherit::close_inherited(machines);
+        if machines {
+            inherit::close_inherited(true);
+        } else {
+            close_inherited_sup(zygote_child.is_some());
+        }
     }
     let ctl_ptr = map_shared(FD_CTL, CTL_SIZE).map_err(|e| format!("map ctl: {e}"))?;
     let ctl: &'static Ctl = unsafe { Ctl::at(ctl_ptr) };
@@ -1355,12 +1544,21 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
     if log_base == libc::MAP_FAILED {
         return Err("cannot reserve the log mapping".into());
     }
+    let zygote_status_fd = if zygote_child.is_some()
+        && unsafe { libc::fcntl(proto::zygote::FD_ZYGOTE_STATUS, libc::F_GETFD) } >= 0
+    {
+        proto::zygote::FD_ZYGOTE_STATUS
+    } else {
+        -1
+    };
     let mut sup = Sup {
         ctl,
         log_base: log_base as *mut u8,
         log_mapped: 0,
         pidfd: -1,
         child: 0,
+        zygote_status_fd,
+        zygote_reaped: std::cell::Cell::new(None),
         sched: Sched::new(ctl.config.seed, MAX_THREADS),
         io: io::Io::default(),
         running: None,
@@ -1378,14 +1576,21 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
         disks: disks::Disks::new(work_dir(ctl)),
         roots: root::Roots::default(),
         ready: ready::Ready::new(probes),
+        futex_bloom: FutexBloomCache::default(),
     };
     // The rest of the process state guests inherit from the supervisor.
     if let Err(e) = inherit::normalise(ctl.config.tmpfs_bytes) {
         sup.finish(Verdict::new("infra", e));
     }
     // This boot's shadow stores, which every guest the supervisor starts inherits.
-    if let Err(e) = shadows::create() {
-        sup.finish(Verdict::new("infra", e));
+    // Under `--zygote-child`, `Z'` pre-created them before `fork(G)` so both `G` and `__sup`
+    // already share identical memfds at `FD_SHADOWS..`.
+    let has_zygote_shadows =
+        zygote_child.is_some() && unsafe { libc::fcntl(FD_SHADOWS, libc::F_GETFD) } >= 0;
+    if !has_zygote_shadows {
+        if let Err(e) = shadows::create() {
+            sup.finish(Verdict::new("infra", e));
+        }
     }
     if let Err(e) = sup.wire.init() {
         sup.finish(Verdict::new("infra", e));
@@ -1417,7 +1622,18 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
             ));
         }
     }
-    if Path::new("/.patina/in").is_dir() {
+    if let Some(bytes) = restore_tree.as_deref().filter(|_| restart) {
+        let res = crate::durability::tree::Tree::decode(bytes).and_then(|t| {
+            t.fill(&work_dir(ctl), 0)
+                .map_err(|e| format!("writing {}: {e}", work_dir(ctl).display()))
+        });
+        if let Err(e) = res {
+            sup.finish(Verdict::new(
+                "infra",
+                format!("restoring /in to the disk: {e}{}", tmpfs_hint(ctl, &e)),
+            ));
+        }
+    } else if Path::new("/.patina/in").is_dir() {
         if let Err(e) = crash::copy_in(Path::new("/.patina/in"), &work_dir(ctl)) {
             sup.finish(Verdict::new(
                 "infra",
@@ -1430,20 +1646,25 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
             sup.finish(Verdict::new("infra", format!("the disk's times: {e}")));
         }
     }
-    if let Err(e) = crash::write_base(ctl, 0, &work_dir(ctl)) {
-        if ["(os error 28)", "(os error 122)"]
-            .iter()
-            .any(|c| e.contains(c))
-        {
-            sup.finish(log_write_verdict(libc::ENOSPC, "writing the base records"));
+    // Only walk `/work` for initial base oplog records when durability/crash/export is needed
+    // (launcher passed `FD_EXPORT`, crash faults are enabled, or machines are configured).
+    if crash::export_enabled() || machines || ctl.faults.cfg.crash_kind != proto::faults::CRASH_NONE
+    {
+        if let Err(e) = crash::write_base(ctl, 0, &work_dir(ctl)) {
+            if ["(os error 28)", "(os error 122)"]
+                .iter()
+                .any(|c| e.contains(c))
+            {
+                sup.finish(log_write_verdict(libc::ENOSPC, "writing the base records"));
+            }
+            sup.finish(Verdict::new("infra", format!("base records: {e}")));
         }
-        sup.finish(Verdict::new("infra", format!("base records: {e}")));
+        // The starting tree's records are the program's input, not its output: not counted.
+        ctl.log_exempt.store(
+            ctl.oplog_len.load(Relaxed) + ctl.opdata_len.load(Relaxed),
+            Relaxed,
+        );
     }
-    // The starting tree's records are the program's input, not its output: not counted.
-    ctl.log_exempt.store(
-        ctl.oplog_len.load(Relaxed) + ctl.opdata_len.load(Relaxed),
-        Relaxed,
-    );
 
     ctl.timing[TM_COPIED].store(now_ns(), Relaxed);
     // The first guest: slot 0, reserved before the task exists.
@@ -1472,12 +1693,50 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
     }
     sup.exe = main_cmd.exe.clone();
     sup.roots.fds = root::open_fds();
-    let pid = sup.fork_root(&main_cmd);
-    sup.child = pid;
-    sup.pidfd = match pidfd_open(pid) {
-        Ok(fd) => fd,
-        Err(e) => sup.finish(Verdict::new("infra", format!("pidfd_open: {e}"))),
-    };
+    if let Some(zpid) = zygote_child {
+        sup.child = zpid;
+        // Post-loader zygote two-step handshake:
+        //   Step 1: wait for zygote guest `G` (PID 2) to exist and map `ctl` (`zygote_ready >= 1`).
+        //           Poll `FD_ZYGOTE_STATUS` if still 0 so a crashed `Z_helper` never hangs `__sup`.
+        while sup.ctl.zygote_ready.load(Acquire) == 0 {
+            futex_wait_ms(
+                &sup.ctl.zygote_ready as *const std::sync::atomic::AtomicU32 as *const u32,
+                0,
+                20,
+            );
+            if sup.ctl.zygote_ready.load(Acquire) == 0 && sup.zygote_status_fd >= 0 {
+                let mut p = libc::pollfd {
+                    fd: sup.zygote_status_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut p, 1, 0) } > 0 && p.revents != 0 {
+                    sup.finish(Verdict::new(
+                        "infra",
+                        "zygote helper exited before guest became ready",
+                    ));
+                }
+            }
+        }
+        sup.pidfd = match pidfd_open(zpid) {
+            Ok(fd) => fd,
+            Err(e) => sup.finish(Verdict::new("infra", format!("pidfd_open: {e}"))),
+        };
+        // Step 2: release `G` now that `/work`, `slot(0)`, `PR_SET_TSC`, and `pidfd_open(zpid)`
+        // are all in place.
+        sup.ctl.zygote_ready.store(2, Release);
+        futex_wake(
+            &sup.ctl.zygote_ready as *const std::sync::atomic::AtomicU32 as *const u32,
+            u32::MAX,
+        );
+    } else {
+        let pid = sup.fork_root(&main_cmd);
+        sup.child = pid;
+        sup.pidfd = match pidfd_open(pid) {
+            Ok(fd) => fd,
+            Err(e) => sup.finish(Verdict::new("infra", format!("pidfd_open: {e}"))),
+        };
+    }
     if machines {
         sup.boot_machines();
     } else if sup.ready.declared() {
@@ -1489,11 +1748,11 @@ pub fn main_with_sandbox_times(args: &[String], sandbox_times: [u64; 2]) -> Res<
 }
 
 /// The disk's guest path (`--disk DIR:GUEST`).
-/// The whole of descriptor `fd` (a regular file or memfd; absent: empty).
-fn read_all_fd(fd: i32) -> Result<Vec<u8>, String> {
+/// The whole of descriptor `fd` (a regular file or memfd), or `Ok(None)` if `fd` is not open.
+fn read_all_if_open(fd: i32) -> Result<Option<Vec<u8>>, String> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return Ok(vec![]);
+        return Ok(None);
     }
     let mut b = vec![0u8; st.st_size as usize];
     let mut done = 0;
@@ -1514,7 +1773,12 @@ fn read_all_fd(fd: i32) -> Result<Vec<u8>, String> {
         }
         done += r as usize;
     }
-    Ok(b)
+    Ok(Some(b))
+}
+
+/// The whole of descriptor `fd` (a regular file or memfd; absent: empty).
+fn read_all_fd(fd: i32) -> Result<Vec<u8>, String> {
+    Ok(read_all_if_open(fd)?.unwrap_or_default())
 }
 
 /// Replace what `FD_SHM` holds (absent when the launcher passed none).
@@ -1599,5 +1863,80 @@ fn exec_failure(exe: &str, errno: u64, why: proto::exec::Why, depth: usize) -> S
             "cannot run the program {exe}: its #! interpreter {}: {reason} ({errno})",
             c.join(" -> #! ")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_bloom(s: &Sched) -> u64 {
+        let mut b = 0u64;
+        for &(_, addr) in s.futex.keys() {
+            b |= futex_bloom_mask(addr);
+        }
+        b
+    }
+
+    #[test]
+    fn futex_bloom_cache_matches_exact_across_mutations() {
+        let mut s = Sched::new(1, 8);
+        for i in 0..5 {
+            s.add(i, 10 + i as i32, 2, 0);
+        }
+        let mut cache = FutexBloomCache::default();
+        assert_eq!(cache.get(true, &s.futex), 0);
+
+        let a1 = 0x1000u64;
+        let a2 = 0x2040u64;
+        let a3 = 0x3080u64;
+
+        // Wait on a1 (with deadline) and a2.
+        let pre = s.futex.len();
+        s.futex_wait(
+            0,
+            (0, a1),
+            u32::MAX,
+            Some(100),
+            signal::MayPark::for_test(0),
+        );
+        cache.note_wait(pre, s.futex.len(), a1);
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+
+        let pre = s.futex.len();
+        s.futex_wait(1, (0, a2), u32::MAX, None, signal::MayPark::for_test(1));
+        cache.note_wait(pre, s.futex.len(), a2);
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+        // Second waiter on same key a2.
+        let pre = s.futex.len();
+        s.futex_wait(2, (0, a2), u32::MAX, None, signal::MayPark::for_test(2));
+        cache.note_wait(pre, s.futex.len(), a2);
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+
+        // Partial wake on a2: key remains, bloom unchanged without dirtying.
+        assert_eq!(s.futex_wake((0, a2), 1, u32::MAX), 1);
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+
+        // Timeout removes a1 AND a new wait inserts a3 before next get() (same len!).
+        assert_eq!(s.fire_due(100), 1);
+        let pre = s.futex.len();
+        s.futex_wait(3, (0, a3), u32::MAX, None, signal::MayPark::for_test(3));
+        cache.note_wait(pre, s.futex.len(), a3);
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+
+        // Requeue a2 -> a1.
+        let (w, r) = s.futex_requeue((0, a2), (0, a1), 0, 1);
+        assert_eq!((w, r), (0, 1));
+        cache.mark_dirty();
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+
+        // fast_base=false returns 0 without corrupting subsequent fast_base=true.
+        assert_eq!(cache.get(false, &s.futex), 0);
+        assert_eq!(cache.get(true, &s.futex), brute_bloom(&s));
+
+        // Wake everything -> empty -> 0.
+        assert_eq!(s.futex_wake((0, a1), 10, u32::MAX), 1);
+        assert_eq!(s.futex_wake((0, a3), 10, u32::MAX), 1);
+        assert_eq!(cache.get(true, &s.futex), 0);
     }
 }

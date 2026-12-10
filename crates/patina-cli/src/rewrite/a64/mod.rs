@@ -14,7 +14,6 @@ use super::par::Par;
 use super::plan::{Pages, Plan, CELL, PAGE};
 use crate::cli::Res;
 use points::{Outcome, Place};
-use std::collections::BTreeMap;
 
 /// Where the trampolines go: right after the image, unless its segments are aligned to more
 /// than a page. Then `ld.so` reserves the image's length plus that alignment (or twice the
@@ -33,25 +32,36 @@ fn tramp_vaddr(elf: &Elf) -> u64 {
 }
 
 /// The patched text pages: each page holding a patched word, from the file, in runs.
-pub fn pages(elf: &Elf, patched: &[(u64, Vec<u8>)]) -> Res<Vec<Pages>> {
-    let mut pages: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    for (a, bytes) in patched {
-        let p = a & !(PAGE - 1);
-        let page = match pages.entry(p) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                elf.original_page(p)
-                    .ok_or_else(|| format!("patch at {p:#x} outside every executable segment"))?,
-            ),
-        };
-        let o = (a - p) as usize;
-        page[o..o + bytes.len()].copy_from_slice(bytes);
-    }
+/// `patched` must be sorted by address (as `points::emit_with_cmplog` returns it).
+pub fn pages(elf: &Elf, patched: &[(u64, [u8; 4])]) -> Res<Vec<Pages>> {
     let mut runs: Vec<Pages> = vec![];
-    for (p, bytes) in pages {
-        match runs.last_mut() {
-            Some(r) if r.vaddr + r.bytes.len() as u64 == p => r.bytes.extend(bytes),
-            _ => runs.push(Pages { vaddr: p, bytes }),
+    let mut i = 0;
+    while i < patched.len() {
+        let p = patched[i].0 & !(PAGE - 1);
+        let src = elf
+            .original_page_slice(p)
+            .ok_or_else(|| format!("patch at {p:#x} outside every executable segment"))?;
+        let base_off = match runs.last_mut() {
+            Some(r) if r.vaddr + r.bytes.len() as u64 == p => {
+                let off = r.bytes.len();
+                r.bytes.resize(off + PAGE as usize, 0);
+                r.bytes[off..off + src.len()].copy_from_slice(src);
+                off
+            }
+            _ => {
+                let mut bytes = vec![0u8; PAGE as usize];
+                bytes[..src.len()].copy_from_slice(src);
+                runs.push(Pages { vaddr: p, bytes });
+                0
+            }
+        };
+        let run = runs.last_mut().unwrap();
+        let page_end = p + PAGE;
+        while i < patched.len() && patched[i].0 < page_end {
+            let (a, word) = patched[i];
+            let o = base_off + (a - p) as usize;
+            run.bytes[o..o + 4].copy_from_slice(&word);
+            i += 1;
         }
     }
     Ok(runs)
@@ -59,24 +69,47 @@ pub fn pages(elf: &Elf, patched: &[(u64, Vec<u8>)]) -> Res<Vec<Pages>> {
 
 #[cfg(test)]
 pub fn make_plan(elf: &Elf, build: &str, par: &Par) -> Res<Plan> {
-    plan_placed_with(elf, build, !elf.exec, false, par)
+    plan_placed_full(elf, build, !elf.exec, false, false, par)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn make_plan_with(elf: &Elf, build: &str, coverage: bool, par: &Par) -> Res<Plan> {
-    plan_placed_with(elf, build, !elf.exec, coverage, par)
+    plan_placed_full(elf, build, !elf.exec, coverage, false, par)
+}
+
+pub fn make_plan_full(
+    elf: &Elf,
+    build: &str,
+    coverage: bool,
+    cmplog: bool,
+    par: &Par,
+) -> Res<Plan> {
+    plan_placed_full(elf, build, !elf.exec, coverage, cmplog, par)
 }
 
 /// The plan, with trampolines before the image allowed or not (`below`): a standalone copy
 /// cannot place them there.
 pub fn plan_placed(elf: &Elf, build: &str, below: bool, par: &Par) -> Res<Plan> {
-    plan_placed_with(elf, build, below, false, par)
+    plan_placed_full(elf, build, below, false, false, par)
 }
 
+#[allow(dead_code)]
 pub fn plan_placed_with(
     elf: &Elf,
     build: &str,
     below: bool,
     coverage: bool,
+    par: &Par,
+) -> Res<Plan> {
+    plan_placed_full(elf, build, below, coverage, false, par)
+}
+
+pub fn plan_placed_full(
+    elf: &Elf,
+    build: &str,
+    below: bool,
+    coverage: bool,
+    cmplog: bool,
     par: &Par,
 ) -> Res<Plan> {
     let text: Vec<(u64, &[u8])> = elf.text.iter().map(|t| (t.addr, elf.bytes(t))).collect();
@@ -97,18 +130,32 @@ pub fn plan_placed_with(
     };
     let after = tramp_vaddr(elf);
     let cov_sha = coverage.then_some(&elf.sha256);
-    let emit = |before| points::emit_with(&code, Place { after, before }, cov_sha, &far);
+    let cmplog_entries = if cmplog {
+        elf.compare_entries()
+    } else {
+        vec![]
+    };
+    let emit = |before| {
+        points::emit_with_cmplog(
+            &code,
+            Place { after, before },
+            cov_sha,
+            &elf.sdk_ranges,
+            &cmplog_entries,
+            &far,
+        )
+    };
     let unreached = |e: &points::Emitted| {
         e.choices
             .iter()
             .filter(|c| c.outcome == Outcome::Far)
             .count()
     };
-    // Sites out of reach of trampolines after the image: those in its lower half get theirs
-    // before it instead (only where the image is placed at load time, so below it is free).
-    // Both placements are made at once when there is a thread for it, and the second is used
-    // only where the first leaves sites out of reach, as in order.
-    let both = below.then(|| {
+    // Only build the split before+after placement when the standard `after`-only placement
+    // actually leaves sites out of ±128 MiB reach (binaries > ~100 MiB of text + trampolines).
+    // Avoiding speculative dual emission halves memory and CPU on normal and large binaries.
+    let mut em = emit(None);
+    if below && unreached(&em) > 0 {
         let start = elf.image_start() & !(PAGE - 1);
         let gap = elf.loads.iter().map(|l| l.align).max().unwrap_or(0);
         let gap = if gap > PAGE {
@@ -117,17 +164,7 @@ pub fn plan_placed_with(
             0
         };
         let split = start + (elf.image_end() - start) / 2;
-        (start.wrapping_sub(gap), split)
-    });
-    let (mut em, ahead) = match both {
-        Some(b) if par.threads() > 1 => {
-            let (em, both) = par.join(|| emit(None), || emit(Some(b)));
-            (em, Some(both))
-        }
-        _ => (emit(None), None),
-    };
-    if let Some(b) = both.filter(|_| unreached(&em) > 0) {
-        let both = ahead.unwrap_or_else(|| emit(Some(b)));
+        let both = emit(Some((start.wrapping_sub(gap), split)));
         if unreached(&both) < unreached(&em) {
             em = both;
         }
@@ -147,7 +184,19 @@ pub fn plan_placed_with(
             ));
         }
     }
-    let runs = pages(elf, &em.patched)?;
+    if cmplog {
+        let (cl, cl_len) = (proto::plan::CMPLOG_MAP, proto::plan::CMPLOG_SIZE);
+        if tramp_vaddr >= elf.image_start() && cl < blob_end && elf.image_start() < cl + cl_len {
+            return Err(format!(
+                "the image or its trampolines overlap the cmplog buffer at {cl:#x}"
+            ));
+        }
+    }
+    let (runs, ((has_scans, scans), dict)) = par.join(
+        || pages(elf, &em.patched),
+        || par.join(|| super::scan::bake(elf), || super::dict::extract(elf)),
+    );
+    let runs = runs?;
     let c = code.census();
     let f = code.refusals;
     let mut counts: Vec<(String, u64)> = [
@@ -166,6 +215,22 @@ pub fn plan_placed_with(
         ("refused-read", f.read),
         ("patches", em.sites.len() as u64),
         (
+            "cov-only-sites",
+            em.sites
+                .iter()
+                .filter(|s| proto::plan::is_cov_only_kind(s.kind))
+                .count() as u64,
+        ),
+        (
+            "cmplog-sites",
+            em.sites
+                .iter()
+                .filter(|s| proto::plan::is_cmplog_kind(s.kind))
+                .count() as u64,
+        ),
+        ("baked-scans", scans.len() as u64),
+        ("dict-tokens", dict.len() as u64),
+        (
             "trampoline-bytes",
             4 * em.sites.iter().map(|s| s.tramp_len as u64 / 4).sum::<u64>(),
         ),
@@ -174,7 +239,7 @@ pub fn plan_placed_with(
             "far-rows",
             em.sites
                 .iter()
-                .filter(|s| s.kind == proto::plan::KIND_FAR)
+                .filter(|s| matches!(s.kind, proto::plan::KIND_FAR | proto::plan::KIND_COV_FAR))
                 .count() as u64,
         ),
         (
@@ -201,6 +266,8 @@ pub fn plan_placed_with(
     Ok(Plan {
         machine: elf.machine,
         coverage,
+        cmplog,
+        has_scans,
         sha256: elf.sha256,
         build: build.to_string(),
         cell: CELL,
@@ -209,6 +276,8 @@ pub fn plan_placed_with(
         tramp: em.tramp,
         sites: em.sites,
         entries: vec![],
+        scans,
         counts,
+        dict,
     })
 }

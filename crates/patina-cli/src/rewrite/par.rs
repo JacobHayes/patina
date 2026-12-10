@@ -38,6 +38,7 @@ impl Par {
         self
     }
 
+    #[allow(dead_code)]
     pub fn threads(&self) -> usize {
         self.threads
     }

@@ -409,10 +409,15 @@ pub fn disk_log(
     Ok(crate::durability::log::OpLog { ops })
 }
 
+/// Whether the launcher passed `FD_EXPORT` (3006) for live-tree export.
+pub fn export_enabled() -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstat(FD_EXPORT, &mut st) == 0 }
+}
+
 /// Export the live `/work` to descriptor 3006 (absent when the launcher passed none).
 pub fn export(ctl: &Ctl, work: &Path) {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(FD_EXPORT, &mut st) } != 0 {
+    if !export_enabled() {
         return;
     }
     let bytes = match live_tree(ctl, 0, work) {

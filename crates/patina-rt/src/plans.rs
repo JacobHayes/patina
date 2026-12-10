@@ -193,12 +193,20 @@ fn ask(fd: u64, off: u64) -> Option<([u64; REPLY_WORDS], u64)> {
     Some((w, rcm[2] & 0xffff_ffff))
 }
 
+static ZYGOTE_WARMUP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Mark whether we are inside zygote `Z` warmup (before `pivot_root`), where `/proc/self/fd/N`
+/// links start with `/newroot` and must be stripped to guest-root paths for the plan broker.
+pub fn set_zygote_warmup(on: bool) {
+    ZYGOTE_WARMUP.store(on, Relaxed);
+}
+
 /// The kernel's name for `fd` (`/proc/self/fd/N`) into `out`: its length, 0 if none.
 pub(crate) fn fd_name(fd: u64, out: &mut [u8]) -> usize {
     let mut lp = *b"/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
     crate::path::fmt_dec(&mut lp[14..], fd);
     let (p, n) = (lp.as_ptr() as u64, out.len() as u64);
-    unsafe {
+    let len = unsafe {
         sc4(
             nr::READLINKAT,
             (-100i64) as u64,
@@ -207,7 +215,19 @@ pub(crate) fn fd_name(fd: u64, out: &mut [u8]) -> usize {
             n,
         )
     }
-    .max(0) as usize
+    .max(0) as usize;
+    if ZYGOTE_WARMUP.load(Relaxed) {
+        const PREFIX: &[u8] = b"/newroot";
+        if len > PREFIX.len() && &out[..PREFIX.len()] == PREFIX && out[PREFIX.len()] == b'/' {
+            let new_len = len - PREFIX.len();
+            out.copy_within(PREFIX.len()..len, 0);
+            return new_len;
+        } else if len == PREFIX.len() && &out[..len] == PREFIX {
+            out[0] = b'/';
+            return 1;
+        }
+    }
+    len
 }
 
 /// Is `fd` a 64-bit ELF shared object or position-independent executable of this machine?
@@ -312,11 +332,13 @@ fn run(img: &Img, k: u64) -> (u64, u64, u64) {
     run_in(img, R_RUNS, k)
 }
 
-/// `[a, a + len)` of `fd` at file offset `off` was just mapped executable with `prot` (and
-/// `map_prot`, the protection it has now: the loader writes before it protects): apply its plan.
-pub fn on_map(a: u64, len: u64, prot: u64, map_prot: u64, fd: u64, off: u64) {
+/// `[a, a + len)` of `fd` at file offset `off` (with file bytes up to `as_file`) was just mapped
+/// executable with `prot` (and `map_prot`, the protection it has now: the loader writes before it
+/// protects): apply its plan. Returns `true` when Plan v3 baked instruction-scan verdicts
+/// (`PLAN_FLAG_SCANS`) were applied and the caller should skip `insn::scan::scan_exec`.
+pub fn on_map(a: u64, len: u64, prot: u64, map_prot: u64, fd: u64, off: u64, as_file: u64) -> bool {
     if !on() || proc().plans.lines {
-        return;
+        return false;
     }
     let t0 = crate::profile::now_ns();
     let Some((w, plan)) = (if prot & PROT_WRITE == 0 {
@@ -326,16 +348,37 @@ pub fn on_map(a: u64, len: u64, prot: u64, map_prot: u64, fd: u64, off: u64) {
     }) else {
         count(proto::ctl::PLAN_UNPLANNED);
         crate::profile::record_plan_on_map(crate::profile::now_ns().saturating_sub(t0));
-        return;
+        return false;
     };
-    let done = apply(a, len, map_prot, fd, off, &w, plan);
+    let applied_idx = apply(a, len, map_prot, fd, off, &w, plan);
     unsafe { sc1(nr::CLOSE, plan) };
-    count(if done {
+    count(if applied_idx.is_some() {
         proto::ctl::PLAN_APPLIED
     } else {
         proto::ctl::PLAN_UNPLANNED
     });
+    let applied_scans = if let Some(idx) = applied_idx {
+        let img = proc().plans.imgs[idx];
+        if img.w[R_FLAGS] & (PLAN_FLAG_SCANS as u64) != 0 {
+            crate::insn::scan::apply_baked(
+                a,
+                len,
+                fd,
+                off,
+                as_file,
+                map_prot & PROT_WRITE != 0,
+                prot,
+                img.hdr + img.w[R_SCANS],
+                img.w[R_NSCANS],
+            )
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     crate::profile::record_plan_on_map(crate::profile::now_ns().saturating_sub(t0));
+    applied_scans
 }
 
 fn apply(
@@ -346,9 +389,9 @@ fn apply(
     off: u64,
     w: &[u64; REPLY_WORDS],
     plan: u64,
-) -> bool {
+) -> Option<usize> {
     if w[R_VADDR] == u64::MAX {
-        return false;
+        return None;
     }
     let bias = a.wrapping_sub(w[R_VADDR]);
     let (plan_dev, plan_ino) = fstat_id(plan);
@@ -359,23 +402,23 @@ fn apply(
     {
         // Mapped again (after a change put pages back, or another part of the file): the plan
         // applies to the new mapping while its trampolines stand.
-        Some(i) if p.imgs[i].tramp_gone => return false,
+        Some(i) if p.imgs[i].tramp_gone => return None,
         Some(i) => {
             prune(&mut p.imgs[i]);
             let m = &p.imgs[i];
             if !covers(m, a, len, off) && m.nmaps == MAX_MAPS {
-                return false;
+                return None;
             }
             i
         }
         None => {
             if p.n == MAX_IMAGES {
-                return false;
+                return None;
             }
             let tramp = bias.wrapping_add(w[R_TRAMP_VADDR]);
             let tend = tramp.saturating_add(w[R_TRAMP_LEN]);
             if tend == u64::MAX || (tramp < RT_REGION_END && tend > RT_BASE) {
-                return false;
+                return None;
             }
             // Trampolines before an image the allocator placed (arm64), below its cursor: it
             // goes on below them. (An executable's are below its fixed base, out of its range.)
@@ -394,7 +437,7 @@ fn apply(
                 if orig_fd >= 0 {
                     unsafe { sc1(nr::CLOSE, orig_fd as u64) };
                 }
-                return false;
+                return None;
             }
             proc().mmap_cursor = low;
             let p = &mut proc().plans;
@@ -440,7 +483,7 @@ fn apply(
     if !ok {
         // No room to track what stays put back: every patched page goes back.
         restore(img, ALL.0, ALL.1);
-        return true;
+        return Some(i);
     }
     let img = *img;
     for k in 0..w[R_NRUNS] {
@@ -459,7 +502,7 @@ fn apply(
             }
         });
     }
-    true
+    Some(i)
 }
 
 /// Whether `pc` is in an image's trampolines (where a walk does not stop: `spin::walk`), not
@@ -616,13 +659,19 @@ pub fn shown(pc: u64) -> u64 {
     {
         // The row of a branch site is `b <target>`.
         let copy = field::<u16>(row, SITE_COPY) as u64;
-        let b = crate::guest::get::<u32>(t + copy).unwrap_or(0);
-        let target = (t + copy).wrapping_add(((b << 6) as i32 >> 4) as i64 as u64);
+        let target = if copy != NO_COPY as u64 {
+            let b = crate::guest::get::<u32>(t + copy).unwrap_or(0);
+            (t + copy).wrapping_add(((b << 6) as i32 >> 4) as i64 as u64)
+        } else {
+            0
+        };
         proto::plan::shown_a64(addr, kind, copy, target, pc - t)
     }
     #[cfg(target_arch = "x86_64")]
-    let target = if kind == KIND_JUMP {
-        let jump_row = if config().coverage != 0 {
+    let target = if kind == KIND_JUMP || kind == KIND_COV_JUMP {
+        let jump_row = if kind == KIND_COV_JUMP {
+            JUMP_ROW_COV_ONLY
+        } else if img.w[R_FLAGS] & (PLAN_FLAG_COVERAGE as u64) != 0 {
             JUMP_ROW_COV
         } else {
             JUMP_ROW
@@ -633,12 +682,13 @@ pub fn shown(pc: u64) -> u64 {
         0
     };
     #[cfg(target_arch = "x86_64")]
-    proto::plan::shown(
+    proto::plan::shown_x86(
         addr,
         field::<u8>(row, SITE_LEN) as u64,
         kind,
         field::<u16>(row, SITE_COPY) as u64,
         field::<u16>(row, SITE_TRAP) as u64,
+        field::<u16>(row, SITE_TRAMP_LEN) as u64,
         target,
         pc - t,
     )
@@ -663,15 +713,19 @@ pub fn try_point(
         }
         return ok;
     };
+    let cov = config().coverage;
     if sig as u64 == crate::sys::sig::SIGSEGV
         && (info[2] & !(PAGE - 1) == CELL
-            || (config().coverage != 0
-                && (COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&info[2])))
+            || (cov & 1 != 0 && (COVERAGE_MAP..COVERAGE_MAP + COVERAGE_SIZE).contains(&info[2]))
+            || (cov & 2 != 0 && (CMPLOG_MAP..CMPLOG_MAP + CMPLOG_SIZE).contains(&info[2])))
     {
         crate::compute::cell_lost(-e::EFAULT, false);
     }
-    let trap =
-        img.tramp + field::<u32>(row, SITE_TRAMP) as u64 + field::<u16>(row, SITE_TRAP) as u64;
+    let trap_off = field::<u16>(row, SITE_TRAP);
+    if trap_off == NO_TRAP {
+        return false;
+    }
+    let trap = img.tramp + field::<u32>(row, SITE_TRAMP) as u64 + trap_off as u64;
     if !is_trap(sig, info) || pc != trap {
         return false;
     }
@@ -681,6 +735,142 @@ pub fn try_point(
     }
     frame.set_pc(pc + TRAP_LEN);
     crate::profile::record_plan_trap(crate::profile::now_ns().saturating_sub(t0));
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+fn cmplog_read_bytes(p: u64, out: &mut [u8; CMPLOG_VAL_MAX], max: usize) -> usize {
+    let mut n = 0usize;
+    while n < max {
+        let Some(a) = p.checked_add(n as u64) else {
+            break;
+        };
+        let chunk = ((PAGE - (a & (PAGE - 1))) as usize).min(max - n);
+        if crate::guest::read(a, &mut out[n..n + chunk]).is_err() {
+            break;
+        }
+        n += chunk;
+    }
+    n
+}
+
+#[cfg(target_arch = "aarch64")]
+fn cmplog_read_cstr(p: u64, out: &mut [u8; CMPLOG_VAL_MAX], max: usize) -> Option<usize> {
+    let mut n = 0usize;
+    while n < max {
+        let a = p.checked_add(n as u64)?;
+        let chunk = ((PAGE - (a & (PAGE - 1))) as usize).min(max - n);
+        crate::guest::read(a, &mut out[n..n + chunk]).ok()?;
+        if let Some(i) = out[n..n + chunk].iter().position(|&b| b == 0) {
+            return Some(n + i);
+        }
+        n += chunk;
+    }
+    Some(max)
+}
+
+/// Silent arm64 Runtime CmpLog trap (`udf #A64_TRAP_CMPLOG_*`) handled before `spin::enter` /
+/// `compute::enter`: records comparison operands into `CMPLOG_MAP` with zero perturbation to
+/// guest GPRs, `NZCV`, stack, `CELL`, `seq`, `vclock`, `log`, or stats.
+#[cfg(target_arch = "aarch64")]
+pub fn try_cmplog(
+    frame: &mut crate::arch::Frame,
+    sig: i32,
+    info: &crate::sys::sig::SigInfo,
+) -> bool {
+    const PSTATE_BTYPE: u64 = 3 << 10;
+    if sig as u64 != crate::sys::sig::SIGILL
+        || (info[1] & 0xffff_ffff) as i32 <= 0
+        || config().coverage & 2 == 0
+        || proc().plans.n == 0
+    {
+        return false;
+    }
+    let pc = frame.pc();
+    let Ok(word) = crate::guest::get::<u32>(pc) else {
+        return false;
+    };
+    let Some(kind) = a64_cmplog_kind(word) else {
+        return false;
+    };
+    if !in_tramp(pc) {
+        return false;
+    }
+    let mut hdr = [0u32; 2];
+    if unsafe { crate::arch::guest_copy(hdr.as_mut_ptr() as *mut u8, CMPLOG_MAP as *const u8, 8) }
+        == 0
+    {
+        let mut traps = hdr[0].saturating_add(1);
+        let mut count = hdr[1];
+        if (count as usize) < CMPLOG_MAX_ENTRIES {
+            let mut a1 = [0u8; CMPLOG_VAL_MAX];
+            let mut a2 = [0u8; CMPLOG_VAL_MAX];
+            let lens = match kind {
+                CMPLOG_KIND_MEMCMP => {
+                    let cap = (frame.regs[2].min(CMPLOG_VAL_MAX as u64)) as usize;
+                    if cap >= 2 {
+                        let l1 = cmplog_read_bytes(frame.regs[0], &mut a1, cap);
+                        let l2 = cmplog_read_bytes(frame.regs[1], &mut a2, cap);
+                        let n = l1.min(l2);
+                        (n >= 2).then_some((n, n))
+                    } else {
+                        None
+                    }
+                }
+                CMPLOG_KIND_STRCMP => {
+                    let l1 = cmplog_read_cstr(frame.regs[0], &mut a1, CMPLOG_VAL_MAX);
+                    let l2 = cmplog_read_cstr(frame.regs[1], &mut a2, CMPLOG_VAL_MAX);
+                    l1.zip(l2)
+                }
+                CMPLOG_KIND_STRNCMP => {
+                    let max = (frame.regs[2].min(CMPLOG_VAL_MAX as u64)) as usize;
+                    if max >= 2 {
+                        let l1 = cmplog_read_cstr(frame.regs[0], &mut a1, max);
+                        let l2 = cmplog_read_cstr(frame.regs[1], &mut a2, max);
+                        l1.zip(l2)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((l1, l2)) = lens {
+                if (l1 >= 2 || l2 >= 2) && a1[..l1] != a2[..l2] {
+                    let mut entry = [0u8; CMPLOG_ENTRY_BYTES];
+                    entry[0] = kind;
+                    entry[1] = l1 as u8;
+                    entry[2] = l2 as u8;
+                    entry[3] = 0;
+                    let lr = frame.regs[30];
+                    let site = (if lr != 0 { lr } else { pc }) as u32;
+                    entry[4..8].copy_from_slice(&site.to_le_bytes());
+                    entry[8..8 + l1].copy_from_slice(&a1[..l1]);
+                    entry[36..36 + l2].copy_from_slice(&a2[..l2]);
+                    let dst = CMPLOG_MAP
+                        + CMPLOG_HEADER_BYTES as u64
+                        + (count as u64) * (CMPLOG_ENTRY_BYTES as u64);
+                    if unsafe {
+                        crate::arch::guest_copy(dst as *mut u8, entry.as_ptr(), CMPLOG_ENTRY_BYTES)
+                    } == 0
+                    {
+                        count += 1;
+                        if (count as usize) >= CMPLOG_MAX_ENTRIES {
+                            traps = traps.max(CMPLOG_MAX_TRAPS);
+                        }
+                    }
+                }
+            }
+        } else {
+            traps = traps.max(CMPLOG_MAX_TRAPS);
+        }
+        hdr[0] = traps;
+        hdr[1] = count;
+        unsafe {
+            crate::arch::guest_copy(CMPLOG_MAP as *mut u8, hdr.as_ptr() as *const u8, 8);
+        }
+    }
+    frame.pstate &= !PSTATE_BTYPE;
+    frame.set_pc(pc + 4);
     true
 }
 
@@ -1043,6 +1233,11 @@ pub struct Maps {
     perms: [u8; 4],
     path: [u8; 4096],
     plen: usize,
+    /// Kernel `/proc/self/maps` `(ino, major, minor)` devices seen for anonymous-major (`00:xx`,
+    /// e.g. btrfs) files, where `fstat` returns a subvolume `st_dev` that differs from the
+    /// superblock `s_dev` printed by `show_map_vma`.
+    btrfs_devs: [(u64, u64, u64); 32],
+    nbtrfs: usize,
 }
 
 impl Maps {
@@ -1058,6 +1253,59 @@ impl Maps {
             perms: [0; 4],
             path: [0; 4096],
             plen: 0,
+            btrfs_devs: [(0, 0, 0); 32],
+            nbtrfs: 0,
+        }
+    }
+
+    fn note_btrfs_dev(&mut self, ino: u64, d: (u64, u64)) {
+        if d.0 != 0 || d.1 == 0 || ino == 0 {
+            return;
+        }
+        if self.btrfs_devs[..self.nbtrfs]
+            .iter()
+            .any(|&(k, _, _)| k == ino)
+        {
+            return;
+        }
+        if self.nbtrfs < self.btrfs_devs.len() {
+            self.btrfs_devs[self.nbtrfs] = (ino, d.0, d.1);
+            self.nbtrfs += 1;
+        }
+    }
+
+    fn find_btrfs_dev(&self, ino: u64) -> Option<(u64, u64)> {
+        self.btrfs_devs[..self.nbtrfs]
+            .iter()
+            .find(|&&(k, _, _)| k == ino)
+            .map(|&(_, ma, mi)| (ma, mi))
+    }
+
+    /// Pre-scan a full `/proc/self/maps` snapshot so anonymous-major (btrfs) files whose first
+    /// segment is entirely patched still receive their exact kernel `show_map_vma` superblock dev.
+    pub fn scan_devs(&mut self, real: &[u8]) {
+        if proc().plans.n == 0 {
+            return;
+        }
+        for line in real.split(|&c| c == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let mut f = line.splitn(6, |&c| c == b' ');
+            let _ = (f.next(), f.next(), f.next());
+            let dev = f.next().unwrap_or(b"");
+            let ino = f.next().unwrap_or(b"");
+            let colon = dev.iter().position(|&c| c == b':').unwrap_or(0);
+            let ma = hexv(&dev[..colon]);
+            if ma != 0 {
+                continue;
+            }
+            let mi = hexv(dev.get(colon + 1..).unwrap_or(b""));
+            let i = crate::path::dec(ino);
+            if mi == 0 || i == 0 || imgs().iter().any(|m| m.plan_ino == i) {
+                continue;
+            }
+            self.note_btrfs_dev(i, (ma, mi));
         }
     }
 
@@ -1087,7 +1335,14 @@ impl Maps {
         let mut name = [0u8; 4096];
         let mut subst = false;
         let mm = crate::path::makedev(d.0, d.1);
-        let ours = |m: &&Img| m.plan_dev == mm && m.plan_ino == i && mm != 0;
+        // On btrfs, `fstat(plan_fd).st_dev` reports the subvolume anon dev (`0:N`), while
+        // `/proc/self/maps` prints the superblock `s_dev` (`0:M`) with the same inode.
+        let ours = |m: &&Img| {
+            m.plan_ino == i
+                && i != 0
+                && (m.plan_dev == mm
+                    || (crate::path::dev_major(m.plan_dev) == 0 && d.0 == 0 && mm != 0))
+        };
         let tramp = |m: &&Img| start >= m.tramp && start < m.tramp + m.tramp_len;
         let at = imgs()
             .iter()
@@ -1101,42 +1356,55 @@ impl Maps {
             let st = crate::sys::fs::fstat_raw(img.orig_fd);
             let n = fd_name(img.orig_fd as u64, &mut name);
             if let (Some(st), true) = (st, n > 0) {
-                d = (
-                    crate::path::dev_major(st.dev()),
-                    crate::path::dev_minor(st.dev()),
-                );
+                let ma = crate::path::dev_major(st.dev());
+                let mi = crate::path::dev_minor(st.dev());
                 i = st.ino();
+                d = if ma == 0 {
+                    self.find_btrfs_dev(i).unwrap_or((ma, mi))
+                } else {
+                    (ma, mi)
+                };
                 o = off0 + (start - s0);
                 path = &name[..n];
                 subst = true;
             }
+        } else {
+            self.note_btrfs_dev(i, d);
         }
+        if proc().from_zygote && start < proto::layout::BRK_BASE {
+            path = path
+                .strip_prefix(b"/newroot")
+                .filter(|s| s.starts_with(b"/"))
+                .unwrap_or(path);
+        }
+        let dev_same =
+            self.dev == d || (self.dev.0 == 0 && d.0 == 0 && self.dev.1 != 0 && d.1 != 0);
         let joins = self.held
             && (self.subst || subst)
             && self.end == start
             && self.perms[..] == perms[..perms.len().min(4)]
-            && self.dev == d
+            && dev_same
             && self.ino == i
             && &self.path[..self.plen] == path
             && self.off + (self.end - self.start) == o;
         if joins {
+            if self.subst && !subst {
+                self.dev = d;
+            }
             self.end = end;
             self.subst = true;
             return;
         }
         self.flush(emit);
-        *self = Maps {
-            held: true,
-            start,
-            end,
-            off: o,
-            dev: d,
-            ino: i,
-            subst,
-            perms: [0; 4],
-            path: [0; 4096],
-            plen: path.len().min(4096),
-        };
+        self.held = true;
+        self.start = start;
+        self.end = end;
+        self.off = o;
+        self.dev = d;
+        self.ino = i;
+        self.subst = subst;
+        self.perms = [0; 4];
+        self.plen = path.len().min(4096);
         self.perms[..perms.len().min(4)].copy_from_slice(&perms[..perms.len().min(4)]);
         self.path[..self.plen].copy_from_slice(&path[..self.plen]);
     }

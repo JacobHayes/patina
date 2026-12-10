@@ -382,7 +382,10 @@ fn the_verifier_rejects_corrupted_plans() {
             "a trap outside its trampoline",
             Box::new(move |p| p.sites[jump].trap = p.sites[jump].tramp_len),
         ),
-        ("an unknown kind", Box::new(move |p| p.sites[jump].kind = 9)),
+        (
+            "an unknown kind",
+            Box::new(move |p| p.sites[jump].kind = 99),
+        ),
         ("the plan of another file", Box::new(|p| p.sha256[0] ^= 1)),
         ("a cell inside the image", Box::new(|p| p.cell = BASE + 8)),
         ("a cell not the runtime's", Box::new(|p| p.cell += 8)),
@@ -608,5 +611,141 @@ fn the_verifier_rejects_unsound_groups() {
         let mut p = good.clone();
         corrupt(&mut p);
         assert!(!verify(&f, &p).is_empty(), "accepted: {what}");
+    }
+}
+
+#[test]
+fn coverage_plan_emits_verifies_and_round_trips() {
+    use proto::plan::{is_cov_only_kind, KIND_COV_JUMP, NO_TRAP};
+    let f = elf(&program());
+    let e = super::elf::Elf::parse(&f).unwrap();
+    let plain = super::x86::make_plan(&e, "test", false, &Par::one()).unwrap();
+    let cov = super::x86::make_plan(&e, "test", true, &Par::one()).unwrap();
+    assert!(!plain.coverage);
+    assert!(cov.coverage);
+    assert!(!cov.sites.is_empty());
+    assert_eq!(verify(&f, &cov), Vec::<String>::new());
+
+    // Compute parity: compute sites must be identical between plain and coverage plans.
+    let plain_compute: Vec<(u64, u8)> = plain.sites.iter().map(|s| (s.addr, s.kind)).collect();
+    let cov_compute: Vec<(u64, u8)> = cov
+        .sites
+        .iter()
+        .filter(|s| !is_cov_only_kind(s.kind))
+        .map(|s| (s.addr, s.kind))
+        .collect();
+    assert_eq!(
+        plain_compute, cov_compute,
+        "compute sites must match plain mode exactly"
+    );
+
+    // Forward `jmp 401040` at BASE + 0x1a becomes a coverage-only site with NO_TRAP.
+    let fwd = cov
+        .sites
+        .iter()
+        .find(|s| s.addr == BASE + 0x1a)
+        .expect("forward jmp should get a coverage-only site");
+    assert_eq!(fwd.kind, KIND_COV_JUMP);
+    assert_eq!(fwd.trap, NO_TRAP);
+
+    for (ord, s) in cov.sites.iter().enumerate() {
+        let slot = proto::plan::coverage_slot(&cov.sha256, ord as u32);
+        let addr = (proto::plan::COVERAGE_MAP + slot as u64) as u32;
+        let t = s.tramp as usize;
+        let mut want = Vec::with_capacity(proto::plan::X86_COV_LEN as usize);
+        want.extend_from_slice(&[0xfe, 0x04, 0x25]);
+        want.extend_from_slice(&addr.to_le_bytes());
+        want.extend_from_slice(&[0x75, 0x07]);
+        want.extend_from_slice(&[0xfe, 0x0c, 0x25]);
+        want.extend_from_slice(&addr.to_le_bytes());
+        assert_eq!(
+            &cov.tramp[t..t + proto::plan::X86_COV_LEN as usize],
+            &want[..],
+            "site {:#x} must emit CF-preserving saturating `inc; jnz +7; dec`",
+            s.addr
+        );
+        let inc = super::code::decode_at(&cov.tramp, cov.tramp_vaddr, t);
+        let jnz = super::code::decode_at(&cov.tramp, cov.tramp_vaddr, t + 7);
+        let dec = super::code::decode_at(&cov.tramp, cov.tramp_vaddr, t + 9);
+        assert_eq!(inc.mnemonic(), iced_x86::Mnemonic::Inc);
+        assert_eq!(inc.len(), 7);
+        assert_eq!(jnz.mnemonic(), iced_x86::Mnemonic::Jne);
+        assert_eq!(jnz.len(), 2);
+        assert_eq!(dec.mnemonic(), iced_x86::Mnemonic::Dec);
+        assert_eq!(dec.len(), 7);
+    }
+
+    // Verifier must reject corrupted `dec` opcode (ModRM 0x04 instead of 0x0c).
+    let mut bad = cov.clone();
+    let t0 = bad.sites[0].tramp as usize;
+    bad.tramp[t0 + 10] = 0x04;
+    assert!(
+        !verify(&f, &bad).is_empty(),
+        "verifier must reject malformed coverage decrement"
+    );
+
+    let raw = cov.to_bytes();
+    let decoded = Plan::from_bytes(&raw).unwrap();
+    assert!(decoded.coverage);
+    assert_eq!(decoded.sites.len(), cov.sites.len());
+    assert_eq!(verify(&f, &decoded), Vec::<String>::new());
+}
+
+#[test]
+fn coverage_does_not_clobber_live_carry_flag() {
+    use super::flags::{dead_at_flags, COUNT_FLAGS};
+    // `adc eax, edx; ret`: reads CF, writes OF/SF/ZF/AF/PF/CF.
+    // Both plain `dec` and coverage `inc; jnz +7; dec` preserve CF (only write COUNT_FLAGS),
+    // so Pass 1 compute site selection is bit-for-bit identical between plain and coverage.
+    let code = [0x11, 0xd0, 0xc3];
+    let c = analyze(&code, &[BASE], &[]);
+    assert!(dead_at_flags(&c, &mut c.dec(), BASE, COUNT_FLAGS));
+}
+
+#[test]
+fn x86_coverage_counter_saturates_at_255() {
+    let step = |b: u8| -> u8 {
+        let next = b.wrapping_add(1);
+        if next == 0 {
+            next.wrapping_sub(1)
+        } else {
+            next
+        }
+    };
+    for v in 0u8..=255 {
+        assert_eq!(step(v), v.saturating_add(1));
+    }
+    let mut ctr = 0u8;
+    for hit in 1..=1000u32 {
+        ctr = step(ctr);
+        assert_eq!(ctr, hit.min(255) as u8);
+    }
+    assert_eq!(ctr, 255);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut slot = 0u8;
+        for hit in 1..=1000u32 {
+            let cf_in = (hit & 1) as u8;
+            let cf_out: u8;
+            unsafe {
+                core::arch::asm!(
+                    "cmp {cf_in}, 1",
+                    "cmc", // CF = cf_in (cmp 1,1 -> CF=0 -> cmc -> 1; cmp 0,1 -> CF=1 -> cmc -> 0)
+                    "inc byte ptr [{p}]",
+                    "jnz 2f",
+                    "dec byte ptr [{p}]",
+                    "2:",
+                    "setc {cf_out}",
+                    p = in(reg) &mut slot as *mut u8,
+                    cf_in = in(reg_byte) cf_in,
+                    cf_out = out(reg_byte) cf_out,
+                    options(nostack),
+                );
+            }
+            assert_eq!(cf_out, cf_in, "CF must be preserved on hit {hit}");
+            assert_eq!(slot, hit.min(255) as u8, "CPU saturation on hit {hit}");
+        }
+        assert_eq!(slot, 255);
     }
 }

@@ -141,6 +141,8 @@ fn fork_child(call: &mut dyn Call, flags: u64, stack: u64, ctid: u64) -> i64 {
     ts.pid = unsafe { sc0(nr::GETPID) } as i32;
     ts.ktid = 1;
     unsafe { sc1(nr::SET_TID_ADDRESS, &ts.ktid as *const u32 as u64) };
+    // Yama `PR_SET_PTRACER` is not inherited across fork: re-allow PID 1 (`__sup`) to trace us.
+    unsafe { sc2(nr::PRCTL, 0x5961_6d61, 1) };
     ts.clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
         ctid
     } else {
@@ -245,6 +247,7 @@ fn vfork(call: &mut dyn Call, flags: u64, stack: u64, ptid: u64, ctid: u64) -> i
 pub fn vfork_child_start(uc2: u64) -> ! {
     let ts = thread();
     ts.pid = unsafe { sc0(nr::GETPID) } as i32;
+    unsafe { sc2(nr::PRCTL, 0x5961_6d61, 1) };
     crate::sup::call_sup(
         Op::Hello,
         [
@@ -428,13 +431,15 @@ fn exit(call: &mut dyn Call, row: &'static proto::Row) -> ! {
 pub fn handle(call: &mut dyn Call) -> Action {
     let nr = call.nr();
     let r = match nr {
-        nr::GETPID
-        | nr::GETPPID
-        | nr::GETTID
-        | nr::GETUID
-        | nr::GETEUID
-        | nr::GETGID
-        | nr::GETEGID => raw(call),
+        nr::GETPPID => {
+            let r = raw(call);
+            if r == 0 && crate::state::proc().from_zygote {
+                1
+            } else {
+                r
+            }
+        }
+        nr::GETPID | nr::GETTID | nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => raw(call),
         // The UTS namespace starts as a copy of the host's: its NIS domain name reads as
         // a fixed "(none)" (the sandbox cannot set it: its user namespace is nested, so the
         // UTS namespace is not the sandbox's to change).
@@ -450,7 +455,15 @@ pub fn handle(call: &mut dyn Call) -> Action {
         }
         // Process groups and sessions: the kernel's, for the processes of the caller's machine.
         nr::SETPGID | nr::GETPGID | nr::GETSID if foreign_pid(call.arg(0)) => -e::ESRCH,
-        nr::SETPGID | nr::GETPGRP | nr::SETSID | nr::GETPGID | nr::GETSID => raw(call),
+        nr::GETPGRP | nr::GETPGID | nr::GETSID => {
+            let r = raw(call);
+            if r == 0 && crate::state::proc().from_zygote {
+                1
+            } else {
+                r
+            }
+        }
+        nr::SETPGID | nr::SETSID => raw(call),
         nr::FORK => return clone_process(call, SIGCHLD, 0, 0, 0, 0),
         nr::VFORK => return clone_process(call, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0),
         nr::EXECVE | nr::EXECVEAT => return crate::exec::execve(call),

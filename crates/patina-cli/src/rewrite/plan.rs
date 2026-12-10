@@ -23,7 +23,7 @@
 use crate::cli::Res;
 
 pub const MAGIC: &[u8; 8] = b"PATPLAN\0";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 5;
 pub const PAGE: u64 = 4096;
 /// The count's cell, which the runtime maps: one word below 2 GiB, so `dec qword [abs32]`
 /// reaches it from any image.
@@ -37,13 +37,20 @@ pub const KIND_JUMP: u8 = proto::plan::KIND_JUMP;
 /// instruction after them (the patch is a jump to the trampoline).
 #[cfg(target_arch = "x86_64")]
 pub const KIND_BEFORE: u8 = proto::plan::KIND_BEFORE;
+#[cfg(target_arch = "x86_64")]
+pub const KIND_COV_JUMP: u8 = proto::plan::KIND_COV_JUMP;
+#[cfg(target_arch = "x86_64")]
+pub const KIND_COV_BEFORE: u8 = proto::plan::KIND_COV_BEFORE;
 /// Entries: a `cpuid` answered by the runtime (`proto::plan::KIND_CPUID`), and an interior
 /// boundary of a group, resumed at its copy (`proto::plan::KIND_INTERIOR`).
 pub const KIND_CPUID: u8 = proto::plan::KIND_CPUID;
 pub const KIND_INTERIOR: u8 = proto::plan::KIND_INTERIOR;
 /// `copy` of a site without a copied instruction.
 #[cfg(target_arch = "x86_64")]
-pub const NO_COPY: u16 = u16::MAX;
+pub const NO_COPY: u16 = proto::plan::NO_COPY;
+/// `trap` of a coverage-only site without a `CELL` decrement or trap instruction.
+#[cfg(target_arch = "x86_64")]
+pub const NO_TRAP: u16 = proto::plan::NO_TRAP;
 /// The bytes that fault in 64-bit user mode whatever follows them, and that are not prefixes:
 /// `int3` (`SIGTRAP`), `hlt`, `cli`, `sti` and the port I/O instructions (`SIGSEGV`: a process
 /// has no I/O permission; the sandbox refuses `iopl` and `ioperm`). Every interior boundary of
@@ -93,6 +100,10 @@ pub struct Plan {
     pub machine: u16,
     /// Whether the plan includes `--coverage` edge-bitmap instrumentation.
     pub coverage: bool,
+    /// Whether the plan includes `--cmplog` runtime comparison hooks (`PLAN_FLAG_CMPLOG`).
+    pub cmplog: bool,
+    /// Whether `scans` holds complete baked instruction-scan verdicts (`PLAN_FLAG_SCANS`).
+    pub has_scans: bool,
     pub sha256: [u8; 32],
     pub build: String,
     pub cell: u64,
@@ -102,7 +113,11 @@ pub struct Plan {
     pub tramp: Vec<u8>,
     pub sites: Vec<Site>,
     pub entries: Vec<Entry>,
+    /// Baked instruction-scan verdicts `(file_off << 8) | kind`, sorted by `file_off`.
+    pub scans: Vec<u64>,
     pub counts: Vec<(String, u64)>,
+    /// Host-only static auto-dictionary tokens (len 2..=32, priority-ranked & deduped).
+    pub dict: Vec<Vec<u8>>,
 }
 
 fn align(n: usize) -> usize {
@@ -113,7 +128,10 @@ fn align(n: usize) -> usize {
 fn tramp_runs(span: &[u8]) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = vec![];
     for (k, p) in span.chunks(PAGE as usize).enumerate() {
-        if p.iter().all(|&b| b == 0) {
+        let (chunks, rem) = p.as_chunks::<8>();
+        let all_zero =
+            chunks.iter().all(|&w| u64::from_ne_bytes(w) == 0) && rem.iter().all(|&b| b == 0);
+        if all_zero {
             continue;
         }
         let o = k * PAGE as usize;
@@ -126,17 +144,50 @@ fn tramp_runs(span: &[u8]) -> Vec<(usize, usize)> {
 }
 
 impl Plan {
+    pub fn flags(&self) -> u16 {
+        let mut f = 0u16;
+        if self.coverage {
+            f |= proto::plan::PLAN_FLAG_COVERAGE;
+        }
+        if self.has_scans {
+            f |= proto::plan::PLAN_FLAG_SCANS;
+        }
+        if !self.dict.is_empty() {
+            f |= proto::plan::PLAN_FLAG_DICT;
+        }
+        if self.cmplog {
+            f |= proto::plan::PLAN_FLAG_CMPLOG;
+        }
+        f
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let truns = tramp_runs(&self.tramp);
-        let mut h = vec![];
+        let counts_bytes: usize = self.counts.iter().map(|(k, _)| 2 + k.len() + 8).sum();
+        let dict_bytes: usize = self.dict.iter().map(|t| 1 + t.len()).sum();
+        let hdr_len = 104
+            + self.build.len()
+            + 24 * (self.pages.len() + truns.len())
+            + 20 * self.sites.len()
+            + 16 * self.entries.len()
+            + 8 * self.scans.len()
+            + counts_bytes
+            + dict_bytes;
+        let data_bytes: usize = self
+            .pages
+            .iter()
+            .map(|p| align(p.bytes.len()))
+            .chain(truns.iter().map(|&(_, n)| align(n)))
+            .sum();
+        let total_cap = if self.pages.is_empty() && truns.is_empty() {
+            hdr_len
+        } else {
+            align(hdr_len) + data_bytes
+        };
+        let mut h = Vec::with_capacity(total_cap);
         h.extend_from_slice(MAGIC);
         h.extend_from_slice(&VERSION.to_le_bytes());
-        let machine_flags = (self.machine as u32)
-            | if self.coverage {
-                (proto::plan::PLAN_FLAG_COVERAGE as u32) << 16
-            } else {
-                0
-            };
+        let machine_flags = (self.machine as u32) | ((self.flags() as u32) << 16);
         h.extend_from_slice(&machine_flags.to_le_bytes());
         h.extend_from_slice(&self.sha256);
         for v in [self.cell, self.tramp_vaddr, self.tramp.len() as u64] {
@@ -147,8 +198,10 @@ impl Plan {
             truns.len(),
             self.sites.len(),
             self.entries.len(),
+            self.scans.len(),
             self.counts.len(),
             self.build.len(),
+            self.dict.len(),
         ] {
             h.extend_from_slice(&(n as u32).to_le_bytes());
         }
@@ -168,10 +221,18 @@ impl Plan {
             h.extend_from_slice(&e.to.to_le_bytes());
             h.extend_from_slice(&[e.kind, 0, 0, 0]);
         }
+        for &sc in &self.scans {
+            h.extend_from_slice(&sc.to_le_bytes());
+        }
         for (k, v) in &self.counts {
             h.extend_from_slice(&(k.len() as u16).to_le_bytes());
             h.extend_from_slice(k.as_bytes());
             h.extend_from_slice(&v.to_le_bytes());
+        }
+        for tok in &self.dict {
+            debug_assert!(tok.len() <= u8::MAX as usize);
+            h.push(tok.len() as u8);
+            h.extend_from_slice(tok);
         }
         let mut off = align(h.len());
         let rows = self
@@ -210,16 +271,27 @@ impl Plan {
         let known = [super::elf::EM_X86_64, super::elf::EM_AARCH64].map(u32::from);
         if version != VERSION
             || !known.contains(&machine)
-            || flags & !proto::plan::PLAN_FLAG_COVERAGE != 0
+            || flags & !proto::plan::PLAN_FLAGS_KNOWN != 0
         {
             return Err(format!(
                 "plan version {version} for machine {machine} (flags {flags:#x}): not readable here"
             ));
         }
         let coverage = flags & proto::plan::PLAN_FLAG_COVERAGE != 0;
+        let cmplog = flags & proto::plan::PLAN_FLAG_CMPLOG != 0;
+        let has_scans = flags & proto::plan::PLAN_FLAG_SCANS != 0;
         let sha256 = r.take(32)?.try_into().unwrap();
         let (cell, tramp_vaddr, span) = (r.u64()?, r.u64()?, r.u64()? as usize);
-        let (np, nt, ns, ne, nc, nb) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        let (np, nt, ns, ne, nsc, nc, nb, nd) = (
+            r.u32()?,
+            r.u32()?,
+            r.u32()?,
+            r.u32()?,
+            r.u32()?,
+            r.u32()?,
+            r.u32()?,
+            r.u32()?,
+        );
         let build = String::from_utf8(r.take(nb as usize)?.to_vec())
             .map_err(|_| "plan: build is not text")?;
         let mut runs = vec![];
@@ -251,12 +323,21 @@ impl Plan {
                 kind: b[0],
             });
         }
+        let mut scans = Vec::with_capacity(nsc as usize);
+        for _ in 0..nsc {
+            scans.push(r.u64()?);
+        }
         let mut counts = vec![];
         for _ in 0..nc {
             let n = r.u16()? as usize;
             let k = String::from_utf8(r.take(n)?.to_vec())
                 .map_err(|_| "plan: count name is not text")?;
             counts.push((k, r.u64()?));
+        }
+        let mut dict = Vec::with_capacity(nd as usize);
+        for _ in 0..nd {
+            let n = r.take(1)?[0] as usize;
+            dict.push(r.take(n)?.to_vec());
         }
         if span % PAGE as usize != 0 {
             return Err("plan: the trampolines' span is not whole pages".into());
@@ -302,6 +383,8 @@ impl Plan {
         Ok(Plan {
             machine: machine as u16,
             coverage,
+            cmplog,
+            has_scans,
             sha256,
             build,
             cell,
@@ -310,7 +393,9 @@ impl Plan {
             tramp,
             sites,
             entries,
+            scans,
             counts,
+            dict,
         })
     }
 }

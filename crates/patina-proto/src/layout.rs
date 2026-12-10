@@ -135,6 +135,9 @@ pub const FD_CPU_PROFILE: i32 = 3025;
 /// Shared 64 KiB edge-coverage bitmap memfd (`plan::COVERAGE_MAP`): mapped `MAP_SHARED` by
 /// `patina-rt` when `--coverage` is active and read by the launcher at run end.
 pub const FD_COVERAGE: i32 = 3026;
+/// Shared CmpLog ring buffer memfd (`plan::CMPLOG_MAP`): mapped `MAP_SHARED` by `patina-rt`
+/// when `--cmplog` is active and read by the launcher at run end.
+pub const FD_CMPLOG: i32 = 3027;
 /// The shadow stores (`oplog::Shadows`): `oplog::SHADOW_SLOTS` sparse memfds from here, which
 /// the supervisor makes at each boot's start and every guest process it starts
 /// inherits. Read and written by the runtime and the supervisor only; never mapped. At the top

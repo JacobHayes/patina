@@ -135,9 +135,186 @@ struct Kept {
     met: usize,
 }
 
+/// Fast 4-lane unrolled 64-bit buffer hasher for `--lean-log`: breaks the serial `mix64`
+/// dependency chain on large I/O buffers while remaining 100% deterministic.
+struct LeanHasher {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+    n: u64,
+}
+
+impl LeanHasher {
+    const M0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const M1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const M2: u64 = 0x94d0_49bb_1331_11eb;
+    const M3: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            s0: 0x4528_21e6_38d0_1377,
+            s1: 0x243f_6a88_85a3_08d3,
+            s2: 0x1319_8a2e_0370_7344,
+            s3: 0xa409_3822_299f_31d0,
+            n: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        self.n = self.n.wrapping_add(data.len() as u64);
+        let (wide, rest32) = data.as_chunks::<32>();
+        let (mut s0, mut s1, mut s2, mut s3) = (self.s0, self.s1, self.s2, self.s3);
+        for c in wide {
+            let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+            let w2 = u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+            let w3 = u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+            s0 = (s0 ^ w0).wrapping_mul(Self::M0).rotate_left(27);
+            s1 = (s1 ^ w1).wrapping_mul(Self::M1).rotate_left(31);
+            s2 = (s2 ^ w2).wrapping_mul(Self::M2).rotate_left(23);
+            s3 = (s3 ^ w3).wrapping_mul(Self::M3).rotate_left(29);
+        }
+        let (words, tail) = rest32.as_chunks::<8>();
+        for w in words {
+            s0 = (s0 ^ u64::from_le_bytes(*w))
+                .wrapping_mul(Self::M0)
+                .rotate_left(27);
+        }
+        if !tail.is_empty() {
+            let mut b = [0u8; 8];
+            b[..tail.len()].copy_from_slice(tail);
+            s1 = (s1 ^ u64::from_le_bytes(b) ^ (tail.len() as u64))
+                .wrapping_mul(Self::M1)
+                .rotate_left(31);
+        }
+        self.s0 = s0;
+        self.s1 = s1;
+        self.s2 = s2;
+        self.s3 = s3;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let a = proto::draw::mix64(self.s0 ^ self.s2.rotate_left(19));
+        let b = proto::draw::mix64(self.s1 ^ self.s3.rotate_left(37));
+        proto::draw::mix64(a ^ b.rotate_left(13) ^ self.n)
+    }
+}
+
+/// Feed `n` guest bytes at `p` to `h` in 4 KiB chunks (fewer `guest_copy` calls on large buffers).
+fn hash_guest_lean(h: &mut LeanHasher, p: u64, n: u64) {
+    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let mut off = 0u64;
+    while off < n {
+        let k = (n - off).min(buf.len() as u64) as usize;
+        // SAFETY: `guest::read` fills `dst[..k]` on Ok(()).
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, k) };
+        if crate::guest::read(p + off, dst).is_err() {
+            h.update(b"\0EFAULT");
+            return;
+        }
+        h.update(dst);
+        off += k as u64;
+    }
+}
+
+fn hash_epoll_lean(h: &mut LeanHasher, p: u64, n: u64) {
+    use proto::abi::epoll::{DATA, PACKED, SIZE};
+    if PACKED {
+        return hash_guest_lean(h, p, n * SIZE as u64);
+    }
+    for i in 0..n {
+        let e = p + i * SIZE as u64;
+        let (Ok(events), Ok(data)) = (
+            crate::guest::get::<[u8; 4]>(e),
+            crate::guest::get::<[u8; 8]>(e + DATA as u64),
+        ) else {
+            h.update(b"\0EFAULT");
+            return;
+        };
+        let mut b = [0u8; 12];
+        b[..4].copy_from_slice(&events);
+        b[4..].copy_from_slice(&data);
+        h.update(&b);
+    }
+}
+
+/// Fast wide buffer hash for `--lean-log`.
+fn hash_bufs_lean(bufs: &[Out], args: &[u64; 6], ret: i64) -> u64 {
+    if bufs.is_empty() || ret < 0 {
+        return 0;
+    }
+    let mut h = LeanHasher::new();
+    for b in bufs {
+        let p = args[b.arg as usize];
+        if p == 0 {
+            continue;
+        }
+        match b.len {
+            Len::Ret { .. } => hash_guest_lean(&mut h, p, ret as u64),
+            Len::Arg(i) => hash_guest_lean(&mut h, p, args[i as usize]),
+            Len::Fixed(n) => hash_guest_lean(&mut h, p, n as u64),
+            Len::RetTimes { size, .. } => hash_guest_lean(&mut h, p, ret as u64 * size as u64),
+            Len::EpollEvents { .. } => hash_epoll_lean(&mut h, p, ret as u64),
+            Len::EpollEvent => hash_epoll_lean(&mut h, p, 1),
+            Len::ArgTimes { arg, size } => {
+                hash_guest_lean(&mut h, p, args[arg as usize] * size as u64)
+            }
+            Len::CStr => match crate::guest::strlen(p, PATH_BYTES) {
+                Ok(n) => hash_guest_lean(&mut h, p, n as u64),
+                Err(_) => h.update(b"\0EFAULT"),
+            },
+            Len::IovRet { .. } | Len::MsgIovRet => {
+                let mut left = ret as u64;
+                let (iov, n) = match b.len {
+                    Len::IovRet { cnt } => (p, args[cnt as usize]),
+                    _ => match (
+                        crate::guest::get::<u64>(p + 16),
+                        crate::guest::get::<u64>(p + 24),
+                    ) {
+                        (Ok(iov), Ok(n)) => (iov, n),
+                        _ => {
+                            h.update(b"\0EFAULT");
+                            continue;
+                        }
+                    },
+                };
+                for i in 0..n.min(1024) {
+                    if left == 0 {
+                        break;
+                    }
+                    let Ok([base, len]) = crate::guest::get::<[u64; 2]>(iov + i * 16) else {
+                        h.update(b"\0EFAULT");
+                        break;
+                    };
+                    let n = len.min(left);
+                    hash_guest_lean(&mut h, base, n);
+                    left -= n;
+                }
+            }
+            Len::Mmsg { .. }
+            | Len::Indirect { .. }
+            | Len::FdSet { .. }
+            | Len::SigPair
+            | Len::XattrArgs { .. }
+            | Len::Command
+            | Len::Futex
+            | Len::StrVec => {}
+        }
+    }
+    h.finish()
+}
+
 /// Hash the guest buffers described by `bufs` (output side: after the call).
 pub fn hash_bufs(bufs: &[Out], args: &[u64; 6], ret: i64) -> u64 {
-    hash_keep(bufs, args, ret, None)
+    if ctl().config.lean_log != 0 {
+        hash_bufs_lean(bufs, args, ret)
+    } else {
+        hash_keep(bufs, args, ret, None)
+    }
 }
 
 /// `hash_bufs`, keeping each C string's bytes in `keep` from the same read.
@@ -243,7 +420,8 @@ pub fn trap(row: &Row, call: &dyn crate::trap::Call, ret: i64) {
     // the record and for the hashes (a pointer the call ignores names nothing).
     let args = &proto::table::nargs::mask_args(call.live_mask(), &call.guest_args());
     let c = ctl();
-    let needs_paths = c.config.log_paths != 0
+    let needs_paths = c.config.lean_log == 0
+        && c.config.log_paths != 0
         && !row.ins.is_empty()
         && row.group != proto::table::Group::Sdk
         && (row.ins.iter().any(|b| matches!(b.len, Len::CStr))
@@ -412,7 +590,64 @@ fn head(b: &Out, args: &[u64; 6], want: usize, out: &mut [u8]) -> usize {
 /// Room an observation leaves in the log's mapping beyond the log limit and itself.
 const OBS_SLACK: u64 = 1 << 20;
 
-/// Append a record outside the hash chain and the log limit (an observation).
+/// Append a passive SDK telemetry event (`OP_MARK`) and its clear `STR_LABEL`/`STR_TEXT` records
+/// outside the hash chain and `log_limit`, stamped with the current `seq` and `vclock_ns`.
+/// `Ctl::log_hash`, `seq`, `vclock_ns`, and `log_used()` stay unperturbed.
+pub fn passive_sdk(op: u64, ptr: u64, len: u64, ret: i64, in_hash: u64, label: &[u8], text: &[u8]) {
+    #[cfg(patina_nolog)]
+    {
+        let _ = (op, ptr, len, ret, in_hash, label, text);
+        return;
+    }
+    #[allow(unreachable_code)]
+    let c = ctl();
+    let label_recs = label.len().div_ceil(proto::rec::STR_BYTES).max(1) as u64;
+    let text_recs = if text.is_empty() {
+        0
+    } else {
+        text.len().div_ceil(proto::rec::STR_BYTES).max(1) as u64
+    };
+    let room = (1 + label_recs + text_recs) * REC_SIZE as u64 + OBS_SLACK;
+    if c.log_len.load(Relaxed) + room + c.config.log_limit > proto::layout::LOG_MAX {
+        return;
+    }
+    let ts = crate::state::thread();
+    let seq = c.seq.load(Relaxed);
+    let vclock_ns = c.vclock_ns.load(Relaxed);
+    let slot = ts.slot as u16;
+    let pid = ts.pid as i64;
+    let rec = Rec {
+        seq,
+        vclock_ns,
+        slot,
+        kind: proto::RecKind::Trap as u8,
+        class: proto::table::SDK_ROW.class.code(),
+        nr: proto::sdk::SYSCALL as u32,
+        args: [op, ptr, len, 0, 0, 0],
+        ret,
+        out_hash: 0,
+        in_hash,
+    };
+    append_unchained(&rec);
+    for r in Rec::strs(
+        seq,
+        vclock_ns,
+        slot,
+        pid,
+        proto::rec::STR_LABEL,
+        label,
+        false,
+    ) {
+        append_unchained(&r);
+    }
+    if !text.is_empty() {
+        for r in Rec::strs(seq, vclock_ns, slot, pid, proto::rec::STR_TEXT, text, false) {
+            append_unchained(&r);
+        }
+    }
+}
+
+/// Append a record outside the hash chain and the log limit (an observation or passive SDK event).
 fn append_unchained(rec: &Rec) {
     let c = ctl();
     let off = c.log_len.load(Relaxed);

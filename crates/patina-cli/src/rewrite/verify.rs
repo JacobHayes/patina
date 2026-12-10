@@ -25,8 +25,8 @@
 use super::elf::{Elf, Text};
 use super::par::Par;
 use super::plan::{
-    Entry, Plan, CELL, KIND_BEFORE, KIND_CPUID, KIND_INTERIOR, KIND_JUMP, NO_COPY, PAD_PREFIX,
-    PAGE, TRAP_BYTES,
+    Entry, Plan, CELL, KIND_BEFORE, KIND_COV_BEFORE, KIND_COV_JUMP, KIND_CPUID, KIND_INTERIOR,
+    KIND_JUMP, NO_COPY, NO_TRAP, PAD_PREFIX, PAGE, TRAP_BYTES,
 };
 use iced_x86::{
     Code as Op, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
@@ -300,12 +300,22 @@ pub fn check(f: &Found, plan: &Plan, par: &Par) -> Vec<String> {
     if plan.sites.windows(2).any(|w| w[0].tramp > w[1].tramp) {
         bad.push("the site rows are not in order of their trampolines".into());
     }
+    if plan
+        .scans
+        .windows(2)
+        .any(|w| proto::plan::scan_off(w[0]) > proto::plan::scan_off(w[1]))
+    {
+        bad.push("the baked scan rows are not sorted by file offset".into());
+    }
     let checked = par.parts(plan.sites.len(), |part| {
         plan.sites[part]
             .iter()
             .map(|s| {
                 let t1 = s.tramp as u64 + s.tramp_len as u64;
-                if t1 > plan.tramp.len() as u64 || s.trap as u64 + 2 > s.tramp_len as u64 {
+                let cov_only = proto::plan::is_cov_only_kind(s.kind);
+                if t1 > plan.tramp.len() as u64
+                    || (!cov_only && s.trap as u64 + 2 > s.tramp_len as u64)
+                {
                     return Err(None);
                 }
                 check_site(f, plan, s.addr, s.len as usize, s).map_err(Some)
@@ -484,42 +494,54 @@ fn check_site(
     let t = plan.tramp_vaddr + s.tramp as u64;
     let tb = &plan.tramp[s.tramp as usize..s.tramp as usize + s.tramp_len as usize];
     let ti = |off: usize| decode(&tb[off.min(tb.len())..], t + off as u64);
-    // [coverage]: add byte [COV+idx], 1; adc byte [COV+idx], 0
-    // T: dec qword [cell]; je S, the count exactly as the runtime expects it (no prefix)
+    let cov_only = proto::plan::is_cov_only_kind(s.kind);
+    if cov_only && !plan.coverage {
+        return Err("coverage-only site in a non-coverage plan".into());
+    }
+    // [coverage]: inc byte [COV+slot]; jnz +7; dec byte [COV+slot] (16B, saturates at 255, preserves CF)
     let cov_off = if plan.coverage {
-        let idx = proto::plan::coverage_index(&plan.sha256, a);
-        let addr = (proto::plan::COVERAGE_MAP + idx as u64) as u32;
-        let mut cov = Vec::with_capacity(16);
-        cov.extend_from_slice(&[0x80, 0x04, 0x25]);
-        cov.extend_from_slice(&addr.to_le_bytes());
-        cov.push(0x01);
-        cov.extend_from_slice(&[0x80, 0x14, 0x25]);
-        cov.extend_from_slice(&addr.to_le_bytes());
-        cov.push(0x00);
-        if tb.get(..16) != Some(&cov[..]) {
+        if tb.len() < 16
+            || tb[0..3] != [0xfe, 0x04, 0x25]
+            || tb[7..9] != [0x75, 0x07]
+            || tb[9..12] != [0xfe, 0x0c, 0x25]
+            || tb[3..7] != tb[12..16]
+        {
             return Err("the coverage trampoline does not start by recording the edge".into());
+        }
+        let addr = u32::from_le_bytes(tb[3..7].try_into().unwrap()) as u64;
+        if !(proto::plan::COVERAGE_MAP..proto::plan::COVERAGE_MAP + proto::plan::COVERAGE_SIZE)
+            .contains(&addr)
+        {
+            return Err("the coverage trampoline writes outside COVERAGE_MAP".into());
         }
         16usize
     } else {
         0usize
     };
-    let dec = ti(cov_off);
-    let mut count = vec![0x48, 0xff, 0x0c, 0x25];
-    count.extend_from_slice(&(plan.cell as u32).to_le_bytes());
-    if tb.get(cov_off..cov_off + 8) != Some(&count[..]) || dec.code() != Op::Dec_rm64 {
-        return Err("the trampoline does not start by counting in the cell".into());
-    }
-    let je = ti(cov_off + dec.len());
-    let trap = t + s.trap as u64;
-    if je.mnemonic() != Mnemonic::Je || je.near_branch_target() != trap {
-        return Err("the count does not branch to the site's trap".into());
-    }
-    let r = cov_off + dec.len() + je.len();
+    let r = if cov_only {
+        if s.trap != NO_TRAP {
+            return Err("a coverage-only site must have NO_TRAP".into());
+        }
+        cov_off
+    } else {
+        let dec = ti(cov_off);
+        let mut count = vec![0x48, 0xff, 0x0c, 0x25];
+        count.extend_from_slice(&(plan.cell as u32).to_le_bytes());
+        if tb.get(cov_off..cov_off + 8) != Some(&count[..]) || dec.code() != Op::Dec_rm64 {
+            return Err("the trampoline does not start by counting in the cell".into());
+        }
+        let je = ti(cov_off + dec.len());
+        let trap = t + s.trap as u64;
+        if je.mnemonic() != Mnemonic::Je || je.near_branch_target() != trap {
+            return Err("the count does not branch to the site's trap".into());
+        }
+        cov_off + dec.len() + je.len()
+    };
     let mut inner = vec![];
-    // The row, then S: ud2; jmp R, ending the trampoline.
+    // The row, then (if !cov_only) S: hlt; jmp R, ending the trampoline.
     let mut row_end = r;
     match s.kind {
-        KIND_JUMP => {
+        KIND_JUMP | KIND_COV_JUMP => {
             check_place(f, a, n)?;
             let orig = f.insn(a).ok_or("undecodable")?;
             let same = pi.len() == n && pi.code() == orig.code();
@@ -548,7 +570,7 @@ fn check_site(
             }
             row_end += j.len();
         }
-        KIND_BEFORE => {
+        KIND_BEFORE | KIND_COV_BEFORE => {
             // The patched instructions, decoded here: each found as code and not entered,
             // together exactly the patch.
             let mut ins = vec![];
@@ -656,17 +678,23 @@ fn check_site(
         }
         k => return Err(format!("unknown kind {k}")),
     }
-    let hlt = ti(row_end);
-    let back = ti(row_end + hlt.len());
-    if row_end != s.trap as usize
-        || hlt.mnemonic() != Mnemonic::Hlt
-        || back.mnemonic() != Mnemonic::Jmp
-        || back.near_branch_target() != t + r as u64
-    {
-        return Err("the trap is not `hlt` then a jump back to the row".into());
-    }
-    if row_end + hlt.len() + back.len() != tb.len() {
-        return Err("the trampoline's length is not its instructions'".into());
+    if cov_only {
+        if row_end != tb.len() {
+            return Err("the coverage-only trampoline's length is not its instructions'".into());
+        }
+    } else {
+        let hlt = ti(row_end);
+        let back = ti(row_end + hlt.len());
+        if row_end != s.trap as usize
+            || hlt.mnemonic() != Mnemonic::Hlt
+            || back.mnemonic() != Mnemonic::Jmp
+            || back.near_branch_target() != t + r as u64
+        {
+            return Err("the trap is not `hlt` then a jump back to the row".into());
+        }
+        if row_end + hlt.len() + back.len() != tb.len() {
+            return Err("the trampoline's length is not its instructions'".into());
+        }
     }
     Ok(inner)
 }

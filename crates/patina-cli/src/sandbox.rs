@@ -28,14 +28,18 @@ pub const FD_USERNS: i32 = 3018;
 /// Launcher to keeper: the `Spec`, as JSON.
 pub const FD_SPEC: i32 = 3019;
 /// Launcher to persistent sandbox worker (`__sandbox-worker`): `SOCK_SEQPACKET` job channel.
-pub const FD_WORKER_CHAN: i32 = 3027;
+pub const FD_WORKER_CHAN: i32 = 3028;
+/// Launcher to supervisor (crash-restart worker reuse): optional memfd holding the encoded
+/// `Tree` archive for `start.k > 0` (`FD_RESTORE` is read before `close_inherited` closes it).
+pub use proto::zygote::FD_RESTORE;
 /// Launcher to keeper, in a run with machines: machine `k`'s stdin, stdout and stderr memfds at
 /// `FD_MACHINE_STDIO0 + 3 * (k - 1)` and the two after it (above every number the supervisor
 /// keeps, so its `close_inherited` closes them).
 pub const FD_MACHINE_STDIO0: i32 = 3030;
 const _: () = {
     use proto::layout::{
-        FD_COVERAGE, FD_CPU_PROFILE, FD_MACHINES, FD_PLAN, FD_PROBE_MEM, FD_SHADOWS, FD_STDIN,
+        FD_CMPLOG, FD_COVERAGE, FD_CPU_PROFILE, FD_MACHINES, FD_PLAN, FD_PROBE_MEM, FD_SHADOWS,
+        FD_STDIN,
     };
     assert!(FD_PLAN < FD_DATA0);
     assert!(FD_DATA0 + MAX_DATA as i32 <= FD_USERNS);
@@ -43,11 +47,18 @@ const _: () = {
     assert!(
         FD_MACHINES < FD_CPU_PROFILE
             && FD_CPU_PROFILE < FD_COVERAGE
-            && FD_COVERAGE < FD_WORKER_CHAN
-            && FD_WORKER_CHAN < FD_MACHINE_STDIO0
+            && FD_COVERAGE < FD_CMPLOG
+            && FD_CMPLOG < FD_WORKER_CHAN
+            && FD_WORKER_CHAN < FD_RESTORE
+            && FD_RESTORE < FD_MACHINE_STDIO0
     );
-    // The keeper's descriptors are closed before the supervisor makes the shadow stores.
+    // The keeper's descriptors are closed before the supervisor makes the shadow stores, and
+    // sit below the zygote-only descriptors (`FD_ZYGOTE..=FD_ZYGOTE_STATUS`) and spin probes.
     assert!(FD_MACHINE_STDIO0 + 3 * (proto::machine::MAX_MACHINES as i32 - 1) < FD_SHADOWS);
+    assert!(
+        FD_MACHINE_STDIO0 + 3 * (proto::machine::MAX_MACHINES as i32 - 1) + 2
+            < proto::zygote::FD_ZYGOTE
+    );
     assert!(FD_MACHINE_STDIO0 + 3 * (proto::machine::MAX_MACHINES as i32 - 1) + 2 < FD_PROBE_MEM);
 };
 
@@ -821,8 +832,9 @@ pub(crate) fn send_with(sock: RawFd, data: &[u8], fds: &[RawFd]) -> Res<()> {
     }
 }
 
-/// Descriptors one message may carry (`send_with`): the shadow stores.
-pub(crate) const FDS_MAX: usize = proto::oplog::SHADOW_SLOTS;
+/// Descriptors one message may carry (`send_with`): large enough for the post-loader
+/// zygote job packet (`MAX_ZYGOTE_JOB_FDS = 76`, including `SHADOW_SLOTS` shadow memfds).
+pub(crate) const FDS_MAX: usize = proto::zygote::MAX_ZYGOTE_JOB_FDS;
 const CMSG_WORDS: usize = FDS_MAX / 2 + 4;
 
 /// A descriptor sent with `send_fd`, or `None` at end of file.
@@ -1802,7 +1814,12 @@ fn machines_keeper(k: &Keeper, chan: RawFd, n: &Machines) {
             Some(ns) => {
                 // The keeper's stderr (`sandbox.log`) until the machine's own replaces it.
                 let mut keep = vec![2, FD_CTL, FD_LOG, FD_OPLOG_META, FD_OPLOG_DATA, FD_RT];
-                for fd in [FD_PLAN, FD_CPU_PROFILE, FD_COVERAGE] {
+                for fd in [
+                    FD_PLAN,
+                    FD_CPU_PROFILE,
+                    FD_COVERAGE,
+                    proto::layout::FD_CMPLOG,
+                ] {
                     if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
                         keep.push(fd);
                     }
@@ -1946,22 +1963,65 @@ struct WorkerSpec {
     main_tmpfs: Vec<String>,
 }
 
+/// Per-job metadata enabling post-loader zygote dispatch (`patina-rt --zygote`)
+/// inside `patina __sandbox-worker`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ZygoteJobMeta {
+    /// Guest path to the executable loaded by `Z`.
+    pub exe: String,
+    /// `Config::sched & ZygoteStaticCfg::SCHED_MASK`.
+    pub sched_bits: u64,
+    /// `Config::insn & ZygoteStaticCfg::INSN_MASK`.
+    pub insn_bits: u64,
+    /// `Config::coverage` (bit 0 = coverage, bit 1 = cmplog).
+    pub coverage: u64,
+    /// Deterministic hash of `--coverage-filter`.
+    pub filter_hash: u64,
+    /// SHA-256 of the guest executable.
+    pub exe_sha: [u8; 32],
+    /// Guest `argv` passed to `G` after zygote handoff.
+    pub guest_argv: Vec<String>,
+    /// Guest `envp` passed to `G` after zygote handoff.
+    pub guest_env: Vec<String>,
+}
+
+impl ZygoteJobMeta {
+    pub fn static_cfg(&self) -> proto::zygote::ZygoteStaticCfg {
+        proto::zygote::ZygoteStaticCfg {
+            sched_bits: self.sched_bits,
+            insn_bits: self.insn_bits,
+            coverage: self.coverage,
+            filter_hash: self.filter_hash,
+            exe_sha: self.exe_sha,
+        }
+    }
+}
+
 /// Per-job request sent over `FD_WORKER_CHAN` alongside the job's descriptors.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JobReq {
     pub sup_args: Vec<String>,
     pub chdir: String,
     pub main_disk_bytes: u64,
+    #[serde(default)]
+    pub has_export: bool,
     pub has_plan: bool,
+    #[serde(default)]
+    pub has_coverage: bool,
+    #[serde(default)]
+    pub has_restore: bool,
+    #[serde(default)]
+    pub has_cmplog: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zygote: Option<ZygoteJobMeta>,
 }
 
-const WORKER_FD_TARGETS: [i32; 10] = [
+const WORKER_FD_TARGETS: [i32; 9] = [
     proto::layout::FD_CTL,
     proto::layout::FD_LOG,
     proto::layout::FD_OPLOG_META,
     proto::layout::FD_OPLOG_DATA,
     proto::layout::FD_OUTCOME,
-    proto::layout::FD_EXPORT,
     proto::layout::FD_STDIN,
     proto::layout::FD_STDOUT,
     proto::layout::FD_STDERR,
@@ -2028,8 +2088,12 @@ impl SandboxWorker {
             Ok(())
         });
         cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stdout(std::process::Stdio::null());
+        if std::env::var_os("PATINA_ZYGOTE_DEBUG").is_some() {
+            cmd.stderr(std::process::Stdio::inherit());
+        } else {
+            cmd.stderr(std::process::Stdio::null());
+        }
         let mut child = cmd.spawn().map_err(|e| format!("sandbox worker: {e}"))?;
         drop(worker_chan);
         drop(spec_fd);
@@ -2304,9 +2368,11 @@ fn dirs_dirty(watch: &[WatchedDir]) -> bool {
     false
 }
 
-/// Set up the reusable namespaces, `/newroot`, `/stage`, `guests_userns`, and watched directory
-/// baselines once at `patina __sandbox-worker` startup.
-fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<(Vec<PerJobOp>, OwnedFd, Vec<WatchedDir>)> {
+type WorkerSetup = (Vec<PerJobOp>, OwnedFd, Vec<WatchedDir>, Vec<String>);
+
+/// Set up the reusable namespaces, `/newroot`, `/stage`, `guests_userns`, watched directory
+/// baselines, and mount destinations once at `patina __sandbox-worker` startup.
+fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<WorkerSetup> {
     if spec.join_userns {
         join_userns(FD_USERNS)?;
     } else {
@@ -2363,12 +2429,12 @@ fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<(Vec<PerJobOp>, OwnedFd, 
         .ok_or_else(|| "sandbox worker: layout has no Op::Proc".to_string())?;
 
     let (mut data_seq, mut seen) = (0usize, std::collections::HashSet::<String>::new());
-    // Phase 1 (before Op::Proc): applied directly onto /newroot once.
+    // Stage 1 (before Op::Proc): applied directly onto /newroot once.
     for op in &ops[..split] {
         apply(op, &mut data_seq, &mut seen)?;
     }
 
-    // Phase 2 Pass 1: create all /newroot entries and /bindfile{seq} files in the exact same
+    // Stage 2 Pass 1: create all /newroot entries and /bindfile{seq} files in the exact same
     // order as one-shot `setup()` BEFORE creating `/stage`, so every inode number on `/newroot`
     // and every `Op::Data` inode is bit-for-bit identical to `patina run`.
     let mut phase2_mounts: Vec<String> = vec![];
@@ -2486,8 +2552,8 @@ fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<(Vec<PerJobOp>, OwnedFd, 
         }
     }
 
-    // Phase 2 Pass 2: stage `/oldroot/proc` (so per-job `mount("proc")` passes `fs_fully_visible`)
-    // and pre-bind every Phase-2 host bind and `Op::Data` file under `/stage` (outside `/newroot`).
+    // Stage 2 Pass 2: stage `/oldroot/proc` (so per-job `mount("proc")` passes `fs_fully_visible`)
+    // and pre-bind every stage-2 host bind and `Op::Data` file under `/stage` (outside `/newroot`).
     mkdir("/stage", 0o755)?;
     mkdir("/stage/proc", 0o755)?;
     mount(
@@ -2520,8 +2586,9 @@ fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<(Vec<PerJobOp>, OwnedFd, 
         }
     }
 
-    // Detach the host tree once; keep `/stage/proc` and `/stage/m*` on the setup tmpfs until
-    // each job's child pivots into `/newroot` and detaches the setup tmpfs in one call.
+    // Detach the host tree once; keep `/stage/proc`, `/proc` (for the post-loader zygote `Z`
+    // before `Z'` pivots into `/newroot`), and `/stage/m*` on the setup tmpfs until each job's
+    // child pivots into `/newroot` and detaches the setup tmpfs in one call.
     mount(
         Some("oldroot"),
         "oldroot",
@@ -2530,6 +2597,14 @@ fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<(Vec<PerJobOp>, OwnedFd, 
         None,
     )?;
     umount("oldroot")?;
+    mkdir("/proc", 0o755)?;
+    mount(
+        Some("/stage/proc"),
+        "/proc",
+        None,
+        libc::MS_BIND | libc::MS_REC,
+        None,
+    )?;
     mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
     for fd in FD_DATA0..FD_DATA0 + MAX_DATA as i32 {
         unsafe { libc::close(fd) };
@@ -2537,23 +2612,36 @@ fn worker_setup(spec: &WorkerSpec, parent: i32) -> Res<(Vec<PerJobOp>, OwnedFd, 
 
     let guests_userns = make_guests_userns("/stage/proc")?;
     let watch_dirs = collect_watch_dirs()?;
-    Ok((per_job, guests_userns, watch_dirs))
+    Ok((per_job, guests_userns, watch_dirs, phase2_mounts))
+}
+
+struct ZygoteP1 {
+    ready_w: OwnedFd,
+    status_r: OwnedFd,
 }
 
 fn worker_pid1(
     per_job: &[PerJobOp],
     guests_userns: RawFd,
     alive_r_fd: RawFd,
-    req: JobReq,
-    job_fds: Vec<OwnedFd>,
+    req: &JobReq,
+    job_fds: &[OwnedFd],
+    zygote_p1: Option<ZygoteP1>,
 ) -> ! {
     use std::os::fd::IntoRawFd;
+    let t_pid1 = crate::launch::mono_ns();
     let fail = |e: String| -> ! {
         eprintln!("patina sandbox: {e}");
         unsafe { libc::_exit(1) }
     };
 
-    let expected = WORKER_FD_TARGETS.len() + 1 + usize::from(req.has_plan);
+    let expected = WORKER_FD_TARGETS.len()
+        + 1
+        + usize::from(req.has_export)
+        + usize::from(req.has_plan)
+        + usize::from(req.has_coverage)
+        + usize::from(req.has_restore)
+        + usize::from(req.has_cmplog);
     if job_fds.len() != expected {
         fail(format!(
             "worker job expected {expected} descriptors, got {}",
@@ -2562,7 +2650,7 @@ fn worker_pid1(
     }
 
     // Move job's sandbox.log onto stdout/stderr first so any error below is captured there.
-    let raw_fds: Vec<RawFd> = job_fds.into_iter().map(IntoRawFd::into_raw_fd).collect();
+    let raw_fds: Vec<RawFd> = job_fds.iter().map(AsRawFd::as_raw_fd).collect();
     let sandbox_log_fd = raw_fds[WORKER_FD_TARGETS.len()];
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
@@ -2582,10 +2670,34 @@ fn worker_pid1(
         .enumerate()
         .map(|(i, &dst)| (raw_fds[i], dst))
         .collect();
-    if req.has_plan {
-        place.push((raw_fds[WORKER_FD_TARGETS.len() + 1], proto::layout::FD_PLAN));
+    let mut next_opt = WORKER_FD_TARGETS.len() + 1;
+    if req.has_export {
+        place.push((raw_fds[next_opt], proto::layout::FD_EXPORT));
+        next_opt += 1;
     }
-    let mut tmp = [(0i32, 0i32); 16];
+    if req.has_plan {
+        place.push((raw_fds[next_opt], proto::layout::FD_PLAN));
+        next_opt += 1;
+    }
+    if req.has_coverage {
+        place.push((raw_fds[next_opt], proto::layout::FD_COVERAGE));
+        next_opt += 1;
+    }
+    if req.has_restore {
+        place.push((raw_fds[next_opt], FD_RESTORE));
+        next_opt += 1;
+    }
+    if req.has_cmplog {
+        place.push((raw_fds[next_opt], proto::zygote::FD_CMPLOG));
+    }
+    let (is_zygote, ready_w_raw) = if let Some(zp1) = zygote_p1 {
+        place.push((zp1.status_r.into_raw_fd(), proto::zygote::FD_ZYGOTE_STATUS));
+        (true, Some(zp1.ready_w.into_raw_fd()))
+    } else {
+        (false, None)
+    };
+    let mut tmp = [(0i32, 0i32); 32];
+    assert!(place.len() <= tmp.len(), "too many worker job descriptors");
     for (i, &(src, dst)) in place.iter().enumerate() {
         let t = unsafe { libc::fcntl(src, libc::F_DUPFD_CLOEXEC, 3100) };
         if t < 0 {
@@ -2593,7 +2705,15 @@ fn worker_pid1(
         }
         tmp[i] = (t, dst);
     }
-    let mut keep: Vec<RawFd> = Vec::with_capacity(place.len() + 3);
+    let mut keep: Vec<RawFd> = Vec::with_capacity(
+        place.len()
+            + 4
+            + if is_zygote {
+                proto::oplog::SHADOW_SLOTS
+            } else {
+                0
+            },
+    );
     for &(t, dst) in &tmp[..place.len()] {
         if unsafe { libc::dup2(t, dst) } < 0 {
             fail(last_err("dup2 job fd"));
@@ -2603,6 +2723,16 @@ fn worker_pid1(
     keep.push(proto::layout::FD_RT);
     keep.push(guests_userns);
     keep.push(alive_r_fd);
+    if let Some(rw) = ready_w_raw {
+        keep.push(rw);
+    }
+    if is_zygote {
+        // Persistent shadow memfds are pre-installed by `K` at `FD_SHADOWS..` and inherited
+        // directly by both `P1` and `Z -> G` with zero per-job `memfd_create`/`dup2`/`SCM_RIGHTS`.
+        for k in 0..proto::oplog::SHADOW_SLOTS as i32 {
+            keep.push(proto::layout::FD_SHADOWS + k);
+        }
+    }
     close_others(&keep);
 
     let r = (|| -> Res<()> {
@@ -2695,6 +2825,15 @@ fn worker_pid1(
         umount(".")?;
         chdir("/")?;
 
+        // Post-loader zygote: now that `/newroot` is `/` and all per-job mounts are live in P1's mount ns,
+        // notify the keeper `K` so `Z_helper` can `setns(p1_pidfd)` concurrently while P1 finishes
+        // userns/caps/supervisor init.
+        if let Some(rw) = ready_w_raw {
+            let b = *b"R";
+            let _ = unsafe { libc::write(rw, b.as_ptr().cast(), 1) };
+            unsafe { libc::close(rw) };
+        }
+
         // Enter the pre-created guests' user namespace, drop every capability, and normalize
         // credentials/session/working directory identically to one-shot `setup()`.
         sys(
@@ -2726,12 +2865,24 @@ fn worker_pid1(
         fail(e);
     }
 
+    let t_setup = crate::launch::mono_ns();
     let pwd = c(&req.chdir);
     unsafe {
         libc::clearenv();
         libc::setenv(c"PWD".as_ptr(), pwd.as_ptr(), 1);
     }
-    let code = match crate::sup::main(&req.sup_args) {
+    let sup_args_owned;
+    let sup_args: &[String] = if is_zygote {
+        let mut a = Vec::with_capacity(req.sup_args.len() + 2);
+        a.push("--zygote-child".to_string());
+        a.push("2".to_string());
+        a.extend(req.sup_args.iter().cloned());
+        sup_args_owned = a;
+        &sup_args_owned
+    } else {
+        &req.sup_args
+    };
+    let code = match crate::sup::main_with_sandbox_times(sup_args, [t_pid1, t_setup]) {
         Ok(c) => {
             if c == ExitCode::SUCCESS {
                 0
@@ -2786,6 +2937,510 @@ fn wait_job_child(pid: i32) -> i32 {
     wait_pid(pid)
 }
 
+/// A live post-loader zygote child (`patina-rt --zygote`) managed by `worker_main`.
+struct ZygoteChild {
+    exe: String,
+    cfg: proto::zygote::ZygoteStaticCfg,
+    pid: i32,
+    chan: Option<OwnedFd>,
+}
+
+impl ZygoteChild {
+    fn matches(&self, exe: &str, cfg: &proto::zygote::ZygoteStaticCfg) -> bool {
+        self.exe == exe && &self.cfg == cfg
+    }
+
+    fn kill_now(&mut self) {
+        self.chan.take();
+        if self.pid > 0 {
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            let _ = wait_pid(self.pid);
+            self.pid = 0;
+        }
+    }
+}
+
+impl Drop for ZygoteChild {
+    fn drop(&mut self) {
+        if let Some(ch) = self.chan.take() {
+            let quit = [proto::zygote::ZYGOTE_QUIT];
+            unsafe {
+                libc::send(
+                    ch.as_raw_fd(),
+                    quit.as_ptr().cast(),
+                    1,
+                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                );
+            }
+            drop(ch);
+        }
+        if self.pid > 0 {
+            let mut st = 0;
+            for _ in 0..20 {
+                let r = unsafe { libc::waitpid(self.pid, &mut st, libc::WNOHANG) };
+                if r == self.pid || r < 0 {
+                    self.pid = 0;
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            let _ = wait_pid(self.pid);
+            self.pid = 0;
+        }
+    }
+}
+
+enum WarmupRes {
+    Ready(ZygoteChild),
+    Fallback,
+    Cancelled,
+    Disconnected,
+}
+
+enum P1ReadyRes {
+    Ready,
+    EarlyExit,
+    Cancelled,
+    Disconnected,
+}
+
+fn push_cstr(blob: &mut Vec<u8>, s: &str) -> Option<(u32, u32)> {
+    if s.as_bytes().contains(&0) {
+        return None;
+    }
+    let off = u32::try_from(blob.len()).ok()?;
+    blob.extend_from_slice(s.as_bytes());
+    blob.push(0);
+    let len = u32::try_from(blob.len() - off as usize).ok()?;
+    Some((off, len))
+}
+
+fn push_cstr_list(blob: &mut Vec<u8>, items: &[String]) -> Option<(u32, u32, u32)> {
+    let off = u32::try_from(blob.len()).ok()?;
+    for item in items {
+        if item.as_bytes().contains(&0) {
+            return None;
+        }
+        blob.extend_from_slice(item.as_bytes());
+        blob.push(0);
+    }
+    let len = u32::try_from(blob.len() - off as usize).ok()?;
+    let count = u32::try_from(items.len()).ok()?;
+    Some((off, len, count))
+}
+
+/// Serialize one per-job datagram (`[ZygoteJobHdr][blob]`) for zygote dispatch (`setns(p1_pidfd)`).
+/// Returns `None` if strings exceed `MAX_ZYGOTE_JOB_BYTES`, signaling transparent fallback.
+fn build_zygote_job_packet(req: &JobReq, meta: &ZygoteJobMeta) -> Option<Vec<u8>> {
+    use proto::zygote::*;
+    let mut blob = Vec::with_capacity(512);
+
+    let (chdir_off, chdir_len) = push_cstr(&mut blob, &req.chdir)?;
+    let (argv_off, argv_len, argc) = push_cstr_list(&mut blob, &meta.guest_argv)?;
+    let (envp_off, envp_len, envc) = push_cstr_list(&mut blob, &meta.guest_env)?;
+
+    // Shadows are pre-installed once at `FD_SHADOWS..` in `K` and inherited by `Z -> G` and `P1`,
+    // so per-job `SCM_RIGHTS` only carries 9..12 descriptors (`JOB_HAS_SHADOWS` unset).
+    let mut flags = 0u32;
+    if req.has_plan {
+        flags |= JOB_HAS_PLAN;
+    }
+    if req.has_coverage {
+        flags |= JOB_HAS_COVERAGE;
+    }
+    if req.has_cmplog {
+        flags |= JOB_HAS_CMPLOG;
+    }
+
+    let hdr = ZygoteJobHdr {
+        magic: ZYGOTE_MAGIC,
+        version: ZYGOTE_VERSION,
+        flags,
+        nmounts: 0,
+        chdir_off,
+        chdir_len,
+        argv_off,
+        argv_len,
+        argc,
+        envp_off,
+        envp_len,
+        envc,
+        sup_argv_off: 0,
+        sup_argv_len: 0,
+        sup_argc: 0,
+        blob_len: u32::try_from(blob.len()).ok()?,
+        _pad: 0,
+    };
+
+    let total = hdr.expected_bytes()?;
+    let mut pkt = Vec::with_capacity(total);
+    let hdr_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const ZygoteJobHdr).cast::<u8>(),
+            std::mem::size_of::<ZygoteJobHdr>(),
+        )
+    };
+    pkt.extend_from_slice(hdr_bytes);
+    pkt.extend_from_slice(&blob);
+    hdr.validate(pkt.len()).then_some(pkt)
+}
+
+/// Install `SHADOW_SLOTS` sparse shadow memfds once at `FD_SHADOWS..FD_SHADOWS + SHADOW_SLOTS`
+/// (non-`O_CLOEXEC`) in the keeper `K` so both `Z -> G` and `P1` inherit them directly with zero
+/// per-job `memfd_create`/`dup2`/`SCM_RIGHTS` traffic.
+fn ensure_shadow_pool(ready: &mut bool) -> bool {
+    if *ready {
+        return true;
+    }
+    for k in 0..proto::oplog::SHADOW_SLOTS as i32 {
+        let target = proto::layout::FD_SHADOWS + k;
+        let fd = unsafe { libc::memfd_create(c"patina-shadow".as_ptr(), 0) };
+        if fd < 0 {
+            for j in 0..k {
+                unsafe { libc::close(proto::layout::FD_SHADOWS + j) };
+            }
+            return false;
+        }
+        if fd != target {
+            let ok = unsafe { libc::dup2(fd, target) } == target;
+            unsafe { libc::close(fd) };
+            if !ok {
+                for j in 0..k {
+                    unsafe { libc::close(proto::layout::FD_SHADOWS + j) };
+                }
+                return false;
+            }
+        }
+    }
+    *ready = true;
+    true
+}
+
+/// Truncate any shadow memfd written during the completed job back to 0 bytes (only called in `K`
+/// after both `P1` and `Z_helper`/`G` have exited).
+fn reset_shadow_pool() {
+    for k in 0..proto::oplog::SHADOW_SLOTS as i32 {
+        let fd = proto::layout::FD_SHADOWS + k;
+        if unsafe { libc::lseek(fd, 0, libc::SEEK_END) } > 0 {
+            let _ = unsafe { libc::ftruncate(fd, 0) };
+            let _ = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+        }
+    }
+}
+
+fn collect_zygote_guest_fds(
+    p1_pidfd: RawFd,
+    status_w: RawFd,
+    req: &JobReq,
+    job_fds: &[OwnedFd],
+) -> Option<Vec<RawFd>> {
+    // Matches `ZygoteJobHdr::expected_fds`:
+    // [0]=p1_pidfd, [1]=status_w, [2..9]=ZYGOTE_GUEST_FD_TARGETS, optional plan/cov/cmplog.
+    let mut out = Vec::with_capacity(2 + 7 + 3);
+    out.push(p1_pidfd);
+    out.push(status_w);
+    // Indices into `WORKER_FD_TARGETS` for CTL, LOG, OPLOG_META, OPLOG_DATA, STDIN, STDOUT, STDERR.
+    for &i in &[0usize, 1, 2, 3, 5, 6, 7] {
+        out.push(job_fds.get(i)?.as_raw_fd());
+    }
+    let mut idx = WORKER_FD_TARGETS.len() + 1; // skip sandbox_log_fd
+    if req.has_export {
+        idx += 1;
+    }
+    if req.has_plan {
+        out.push(job_fds.get(idx)?.as_raw_fd());
+        idx += 1;
+    }
+    if req.has_coverage {
+        out.push(job_fds.get(idx)?.as_raw_fd());
+        idx += 1;
+    }
+    if req.has_restore {
+        idx += 1;
+    }
+    if req.has_cmplog {
+        out.push(job_fds.get(idx)?.as_raw_fd());
+    }
+    Some(out)
+}
+
+fn wait_p1_ready(ready_r: RawFd) -> P1ReadyRes {
+    let mut pfds = [
+        libc::pollfd {
+            fd: ready_r,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: FD_WORKER_CHAN,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if pfds[1].revents != 0 {
+            if pfds[1].revents & libc::POLLIN != 0 {
+                let mut b = [0u8; 1];
+                let n = unsafe { libc::recv(FD_WORKER_CHAN, b.as_mut_ptr().cast(), 1, 0) };
+                if n == 1 && b[0] == b'K' {
+                    return P1ReadyRes::Cancelled;
+                }
+            }
+            return P1ReadyRes::Disconnected;
+        }
+        if pfds[0].revents != 0 || r < 0 {
+            let mut b = [0u8; 1];
+            let n = unsafe { libc::read(ready_r, b.as_mut_ptr().cast(), 1) };
+            if n == 1 && b[0] == b'R' {
+                return P1ReadyRes::Ready;
+            }
+            return P1ReadyRes::EarlyExit;
+        }
+    }
+}
+
+fn spawn_zygote(
+    newroot_fd: RawFd,
+    guests_userns: RawFd,
+    alive_r_fd: RawFd,
+    plan_fd: Option<RawFd>,
+    exe: &str,
+    cfg: proto::zygote::ZygoteStaticCfg,
+) -> WarmupRes {
+    use proto::zygote::*;
+    let Ok((k_chan, z_chan)) = seqpacket() else {
+        return WarmupRes::Fallback;
+    };
+    let Ok(exe_c) = CString::new(exe.as_bytes()) else {
+        return WarmupRes::Fallback;
+    };
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return WarmupRes::Fallback;
+    }
+    if pid == 0 {
+        drop(k_chan);
+        // Detach from any controlling tty and apply one-time `inherit::normalise(0)` state
+        // (`RLIMIT_*`, `oom_score_adj`, `ioprio`, `timerslack`, `thp`, `mempolicy`, checks)
+        // so `Z_helper -> G` inherit all kernel process defaults at zero per-job cost.
+        unsafe {
+            let _ = libc::setsid();
+        }
+        let dbg = std::env::var_os("PATINA_ZYGOTE_DEBUG").is_some();
+        if let Err(e) = crate::sup::inherit::normalise(0) {
+            if dbg {
+                eprintln!("patina zygote: normalise(0) failed: {e}");
+            }
+            unsafe { libc::_exit(125) };
+        }
+        die_with_parent(|| {
+            let mut p = libc::pollfd {
+                fd: alive_r_fd,
+                events: 0,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, 0) == 0 }
+        });
+
+        let mut place: Vec<(RawFd, i32)> = vec![
+            (z_chan.as_raw_fd(), FD_ZYGOTE),
+            (newroot_fd, FD_NEWROOT),
+            (guests_userns, FD_GUESTS_USERNS),
+            (alive_r_fd, FD_ALIVE_R),
+        ];
+        if let Some(pfd) = plan_fd {
+            place.push((pfd, proto::layout::FD_PLAN));
+        }
+        let mut tmp = [(0i32, 0i32); 8];
+        for (i, &(src, dst)) in place.iter().enumerate() {
+            let t = unsafe { libc::fcntl(src, libc::F_DUPFD_CLOEXEC, 3100) };
+            if t < 0 {
+                unsafe { libc::_exit(126) };
+            }
+            tmp[i] = (t, dst);
+        }
+        let mut keep: Vec<RawFd> = Vec::with_capacity(place.len() + 1 + proto::oplog::SHADOW_SLOTS);
+        for &(t, dst) in &tmp[..place.len()] {
+            if unsafe { libc::dup2(t, dst) } < 0 {
+                unsafe { libc::_exit(126) };
+            }
+            keep.push(dst);
+        }
+        keep.push(proto::layout::FD_RT);
+        // Preserve `K`'s pre-installed shadow memfds across `execveat(FD_RT)` so `Z -> Z_helper -> G`
+        // share them with `P1` at zero per-job FD cost.
+        for k in 0..proto::oplog::SHADOW_SLOTS as i32 {
+            keep.push(proto::layout::FD_SHADOWS + k);
+        }
+        // `worker_main` already has `/dev/null` on fds 0..=2 (unless `PATINA_ZYGOTE_DEBUG` kept
+        // stderr for diagnostics); `/` here is the setup tmpfs and has no `/dev/null`.
+        if !dbg {
+            unsafe {
+                let null = libc::open(
+                    c"/newroot/dev/null".as_ptr(),
+                    libc::O_RDWR | libc::O_CLOEXEC,
+                );
+                if null >= 0 {
+                    for fd in 0..3 {
+                        let _ = libc::dup2(null, fd);
+                    }
+                    libc::close(null);
+                }
+            }
+        }
+        close_others(&keep);
+
+        let av = [
+            c"rt".as_ptr(),
+            c"--zygote".as_ptr(),
+            exe_c.as_ptr(),
+            std::ptr::null(),
+        ];
+        let ev = [std::ptr::null::<libc::c_char>()];
+        unsafe {
+            libc::syscall(
+                libc::SYS_execveat,
+                proto::layout::FD_RT,
+                c"".as_ptr(),
+                av.as_ptr(),
+                ev.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+            libc::_exit(127);
+        }
+    }
+    drop(z_chan);
+
+    let mut child = ZygoteChild {
+        exe: exe.to_string(),
+        cfg,
+        pid,
+        chan: Some(k_chan),
+    };
+    let init = ZygoteInitMsg::new(cfg);
+    let init_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&init as *const ZygoteInitMsg).cast::<u8>(),
+            std::mem::size_of::<ZygoteInitMsg>(),
+        )
+    };
+    let zfd = child.chan.as_ref().unwrap().as_raw_fd();
+    let sent = unsafe {
+        libc::send(
+            zfd,
+            init_bytes.as_ptr().cast(),
+            init_bytes.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent != init_bytes.len() as isize {
+        child.kill_now();
+        return WarmupRes::Fallback;
+    }
+
+    let mut pfds = [
+        libc::pollfd {
+            fd: zfd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: FD_WORKER_CHAN,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if pfds[1].revents != 0 {
+            if pfds[1].revents & libc::POLLIN != 0 {
+                let mut b = [0u8; 1];
+                let n = unsafe { libc::recv(FD_WORKER_CHAN, b.as_mut_ptr().cast(), 1, 0) };
+                child.kill_now();
+                if n == 1 && b[0] == b'K' {
+                    return WarmupRes::Cancelled;
+                }
+                return WarmupRes::Disconnected;
+            }
+            child.kill_now();
+            return WarmupRes::Disconnected;
+        }
+        if pfds[0].revents != 0 || r < 0 {
+            let mut ack = ZygoteAck::default();
+            let ack_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (&mut ack as *mut ZygoteAck).cast::<u8>(),
+                    std::mem::size_of::<ZygoteAck>(),
+                )
+            };
+            let n = unsafe { libc::recv(zfd, ack_bytes.as_mut_ptr().cast(), ack_bytes.len(), 0) };
+            if n == ack_bytes.len() as isize && ack.magic == ZYGOTE_MAGIC && ack.status == 0 {
+                return WarmupRes::Ready(child);
+            }
+            if std::env::var_os("PATINA_ZYGOTE_DEBUG").is_some() {
+                eprintln!(
+                    "patina zygote: warmup failed n={n} magic={:#x} status={} errno={} detail={}",
+                    ack.magic, ack.status, ack.errno, ack.detail
+                );
+            }
+            child.kill_now();
+            return WarmupRes::Fallback;
+        }
+    }
+}
+
+/// Drain `Z`'s `ZygoteJobReply` after `P1` (and therefore its PID namespace including `G`) has
+/// exited. Returns `true` if `Z` is healthy and ready for the next job; kills `Z` otherwise.
+fn drain_zygote_reply(z: &mut ZygoteChild) -> bool {
+    use proto::zygote::*;
+    let Some(ch) = z.chan.as_ref() else {
+        return false;
+    };
+    let zfd = ch.as_raw_fd();
+    let mut pfd = libc::pollfd {
+        fd: zfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = loop {
+        let r = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break r > 0;
+    };
+    if ready {
+        let mut reply = ZygoteJobReply::default();
+        let reply_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut reply as *mut ZygoteJobReply).cast::<u8>(),
+                std::mem::size_of::<ZygoteJobReply>(),
+            )
+        };
+        let n = loop {
+            let r =
+                unsafe { libc::recv(zfd, reply_bytes.as_mut_ptr().cast(), reply_bytes.len(), 0) };
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break r;
+        };
+        if n == reply_bytes.len() as isize && reply.magic == ZYGOTE_MAGIC && reply.errno == 0 {
+            return true;
+        }
+    }
+    z.kill_now();
+    false
+}
+
 /// `patina __sandbox-worker --parent PID`: persistent sandbox keeper for `patina batch`.
 pub fn worker_main(args: &[String]) -> Res<ExitCode> {
     let parent: i32 = match args {
@@ -2796,7 +3451,7 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
         .map_err(|e| format!("__sandbox-worker: spec: {e}"))?;
     unsafe { libc::close(FD_SPEC) };
 
-    let (per_job, guests_userns, watch_dirs) = match worker_setup(&spec, parent) {
+    let (per_job, guests_userns, watch_dirs, phase2_mounts) = match worker_setup(&spec, parent) {
         Ok(v) => v,
         Err(e) => {
             let msg = e.as_bytes();
@@ -2807,6 +3462,15 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
             return Ok(ExitCode::from(1));
         }
     };
+
+    let newroot_raw = unsafe {
+        libc::open(
+            c"/newroot".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    sys(newroot_raw as _, "open /newroot")?;
+    let newroot_fd = unsafe { OwnedFd::from_raw_fd(newroot_raw) };
 
     // Signal readiness to the launcher.
     unsafe {
@@ -2819,9 +3483,13 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
     let mut buf = vec![0u8; WORKER_REQ_MAX];
     let clone_flags = (libc::CLONE_NEWPID | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::SIGCHLD)
         as libc::c_ulong;
+    let mut zygote: Option<ZygoteChild> = None;
+    let mut failed_zygote: Option<(String, proto::zygote::ZygoteStaticCfg)> = None;
+    let mut shadow_pool_ready = false;
+    let mut shadows_dirty = false;
 
     loop {
-        let (n, job_fds) = recv_with(FD_WORKER_CHAN, &mut buf);
+        let (n, mut job_fds) = recv_with(FD_WORKER_CHAN, &mut buf);
         if n <= 0 {
             if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -2848,40 +3516,208 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
             }
         };
 
-        // Both x86_64 and aarch64 take (flags, child_stack=0, 0, 0, 0) for fork-like SYS_clone.
-        let pid =
-            unsafe { libc::syscall(libc::SYS_clone, clone_flags, 0usize, 0usize, 0usize, 0usize) }
-                as i32;
-        if pid < 0 {
-            drop(job_fds);
-            let reply = [126u8, 1u8];
-            unsafe {
-                libc::send(
-                    FD_WORKER_CHAN,
-                    reply.as_ptr().cast(),
-                    reply.len(),
-                    libc::MSG_NOSIGNAL,
+        // Zero-exec post-loader zygote: `K` clones `P1` (`patina` in-process, 0.08ms `sup_startup`!), and
+        // `Z` joins `P1`'s PID/MNT/IPC namespaces via `setns(p1_pidfd)` to fork warmed guest `G`
+        // (PID 2) directly without any `execveat(FD_PATINA)`.
+        let mut zygote_result: Option<(u8, bool)> = None;
+        if let Some(meta) = req.zygote.as_ref() {
+            let static_cfg = meta.static_cfg();
+            let already_failed = failed_zygote
+                .as_ref()
+                .is_some_and(|(e, c)| e == &meta.exe && c == &static_cfg);
+            if !already_failed
+                && !under_any(&meta.exe, &phase2_mounts)
+                && ensure_shadow_pool(&mut shadow_pool_ready)
+            {
+                if let Some(pkt) = build_zygote_job_packet(&req, meta) {
+                    if shadows_dirty {
+                        reset_shadow_pool();
+                        shadows_dirty = false;
+                    }
+                    if !zygote
+                        .as_ref()
+                        .is_some_and(|z| z.matches(&meta.exe, &static_cfg))
+                    {
+                        zygote = None;
+                        let plan_idx = WORKER_FD_TARGETS.len() + 1 + usize::from(req.has_export);
+                        let plan_fd = req
+                            .has_plan
+                            .then(|| job_fds.get(plan_idx).map(|f| f.as_raw_fd()))
+                            .flatten();
+                        match spawn_zygote(
+                            newroot_fd.as_raw_fd(),
+                            guests_userns.as_raw_fd(),
+                            alive_r.as_raw_fd(),
+                            plan_fd,
+                            &meta.exe,
+                            static_cfg,
+                        ) {
+                            WarmupRes::Ready(z) => zygote = Some(z),
+                            WarmupRes::Fallback => {
+                                failed_zygote = Some((meta.exe.clone(), static_cfg));
+                            }
+                            WarmupRes::Cancelled => {
+                                job_fds.clear();
+                                let reply = [128u8.wrapping_add(libc::SIGKILL as u8), 0u8];
+                                let sent = unsafe {
+                                    libc::send(
+                                        FD_WORKER_CHAN,
+                                        reply.as_ptr().cast(),
+                                        reply.len(),
+                                        libc::MSG_NOSIGNAL,
+                                    )
+                                };
+                                if sent < 0 {
+                                    return Ok(ExitCode::SUCCESS);
+                                }
+                                continue;
+                            }
+                            WarmupRes::Disconnected => return Ok(ExitCode::SUCCESS),
+                        }
+                    }
+
+                    if let (Some(z), Ok((ready_r, ready_w)), Ok((st_r, st_w))) =
+                        (zygote.as_mut(), pipe(), pipe())
+                    {
+                        shadows_dirty = true;
+                        let p1_pid = unsafe {
+                            libc::syscall(
+                                libc::SYS_clone,
+                                clone_flags,
+                                0usize,
+                                0usize,
+                                0usize,
+                                0usize,
+                            )
+                        } as i32;
+                        if p1_pid == 0 {
+                            drop(_alive_w);
+                            drop(ready_r);
+                            drop(st_w);
+                            worker_pid1(
+                                &per_job,
+                                guests_userns.as_raw_fd(),
+                                alive_r.as_raw_fd(),
+                                &req,
+                                &job_fds,
+                                Some(ZygoteP1 {
+                                    ready_w,
+                                    status_r: st_r,
+                                }),
+                            );
+                        }
+                        drop(ready_w);
+                        drop(st_r);
+                        if p1_pid > 0 {
+                            match wait_p1_ready(ready_r.as_raw_fd()) {
+                                P1ReadyRes::Ready => {
+                                    drop(ready_r);
+                                    let sent_ok = crate::sys::pidfd_open(p1_pid)
+                                        .ok()
+                                        .map(|raw| unsafe { OwnedFd::from_raw_fd(raw) })
+                                        .and_then(|p1_pidfd| {
+                                            let z_fds = collect_zygote_guest_fds(
+                                                p1_pidfd.as_raw_fd(),
+                                                st_w.as_raw_fd(),
+                                                &req,
+                                                &job_fds,
+                                            )?;
+                                            let ch = z.chan.as_ref()?;
+                                            let ok =
+                                                send_with(ch.as_raw_fd(), &pkt, &z_fds).is_ok();
+                                            drop(p1_pidfd);
+                                            Some(ok)
+                                        })
+                                        .unwrap_or(false);
+                                    drop(st_w);
+                                    if sent_ok {
+                                        // Release all per-job FDs immediately so `outcome_w` closes on P1 exit.
+                                        job_fds.clear();
+                                        let st = wait_job_child(p1_pid);
+                                        if !drain_zygote_reply(z) {
+                                            zygote = None;
+                                        }
+                                        zygote_result = Some((exit_code(st), false));
+                                    } else {
+                                        // `Z` died before dispatch; abort P1 and fall back cleanly.
+                                        unsafe { libc::kill(p1_pid, libc::SIGKILL) };
+                                        let _ = wait_pid(p1_pid);
+                                        zygote = None;
+                                    }
+                                }
+                                P1ReadyRes::EarlyExit => {
+                                    drop(ready_r);
+                                    drop(st_w);
+                                    job_fds.clear();
+                                    let st = wait_job_child(p1_pid);
+                                    zygote_result = Some((exit_code(st), false));
+                                }
+                                P1ReadyRes::Cancelled => {
+                                    unsafe { libc::kill(p1_pid, libc::SIGKILL) };
+                                    drop(ready_r);
+                                    drop(st_w);
+                                    job_fds.clear();
+                                    let st = wait_pid(p1_pid);
+                                    zygote_result = Some((exit_code(st), false));
+                                }
+                                P1ReadyRes::Disconnected => {
+                                    unsafe { libc::kill(p1_pid, libc::SIGKILL) };
+                                    let _ = wait_pid(p1_pid);
+                                    return Ok(ExitCode::SUCCESS);
+                                }
+                            }
+                        } else {
+                            drop(ready_r);
+                            drop(st_w);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (code, z_dirty) = if let Some(res) = zygote_result {
+            res
+        } else {
+            // Both x86_64 and aarch64 take (flags, child_stack=0, 0, 0, 0) for fork-like SYS_clone.
+            let pid = unsafe {
+                libc::syscall(libc::SYS_clone, clone_flags, 0usize, 0usize, 0usize, 0usize)
+            } as i32;
+            if pid < 0 {
+                drop(job_fds);
+                let reply = [126u8, 1u8];
+                unsafe {
+                    libc::send(
+                        FD_WORKER_CHAN,
+                        reply.as_ptr().cast(),
+                        reply.len(),
+                        libc::MSG_NOSIGNAL,
+                    );
+                }
+                return Ok(ExitCode::from(1));
+            }
+            if pid == 0 {
+                drop(_alive_w);
+                worker_pid1(
+                    &per_job,
+                    guests_userns.as_raw_fd(),
+                    alive_r.as_raw_fd(),
+                    &req,
+                    &job_fds,
+                    None,
                 );
             }
-            return Ok(ExitCode::from(1));
-        }
-        if pid == 0 {
-            drop(_alive_w);
-            worker_pid1(
-                &per_job,
-                guests_userns.as_raw_fd(),
-                alive_r.as_raw_fd(),
-                req,
-                job_fds,
-            );
-        }
 
-        // Release every per-job descriptor immediately so `outcome_w` closes when the child ends.
-        drop(job_fds);
-        let st = wait_job_child(pid);
+            // Release every per-job descriptor immediately so `outcome_w` closes when the child ends.
+            drop(job_fds);
+            let st = wait_job_child(pid);
+            (exit_code(st), false)
+        };
 
-        let dirty = dirs_dirty(&watch_dirs);
-        let reply = [exit_code(st), u8::from(dirty)];
+        let dirty = z_dirty || dirs_dirty(&watch_dirs);
+        if dirty {
+            zygote = None;
+        }
+        let reply = [code, u8::from(dirty)];
         let sent = unsafe {
             libc::send(
                 FD_WORKER_CHAN,
@@ -2915,5 +3751,109 @@ mod tests {
         ] {
             assert!(apparmor_profile(Path::new(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn job_req_has_restore_roundtrip() {
+        let meta = ZygoteJobMeta {
+            exe: "/guest/app".into(),
+            sched_bits: proto::ctl::SCHED_POINTS,
+            insn_bits: 0,
+            coverage: 3,
+            filter_hash: 0xdeadbeef,
+            exe_sha: [0x42; 32],
+            guest_argv: vec!["/guest/app".into(), "--flag".into()],
+            guest_env: vec!["PATH=/usr/bin".into(), "PATINA=1".into()],
+        };
+        let req = JobReq {
+            sup_args: vec![
+                "--exe".into(),
+                "/guest/app".into(),
+                "--".into(),
+                "/guest/app".into(),
+            ],
+            chdir: "/work".into(),
+            main_disk_bytes: 64 << 20,
+            has_export: true,
+            has_plan: true,
+            has_coverage: true,
+            has_restore: true,
+            has_cmplog: true,
+            zygote: Some(meta.clone()),
+        };
+        let bytes = serde_json::to_vec(&req).unwrap();
+        let decoded: JobReq = serde_json::from_slice(&bytes).unwrap();
+        assert!(decoded.has_restore);
+        assert!(decoded.has_coverage);
+        assert!(decoded.has_export);
+        assert!(decoded.has_plan);
+        assert!(decoded.has_cmplog);
+        assert_eq!(decoded.zygote, Some(meta));
+    }
+
+    #[test]
+    fn build_zygote_job_packet_layout_and_fallback() {
+        use proto::zygote::*;
+        let meta = ZygoteJobMeta {
+            exe: "/opt/app".into(),
+            sched_bits: proto::ctl::SCHED_POINTS,
+            insn_bits: 0,
+            coverage: 1,
+            filter_hash: 123,
+            exe_sha: [7u8; 32],
+            guest_argv: vec!["/opt/app".into(), "arg1".into()],
+            guest_env: vec!["PATINA=1".into(), "PATINA_BOOT=1".into()],
+        };
+        let req = JobReq {
+            sup_args: vec![
+                "--exe".into(),
+                "/opt/app".into(),
+                "--".into(),
+                "/opt/app".into(),
+                "arg1".into(),
+            ],
+            chdir: "/work".into(),
+            main_disk_bytes: 32 << 20,
+            has_export: false,
+            has_plan: true,
+            has_coverage: true,
+            has_restore: false,
+            has_cmplog: true,
+            zygote: Some(meta.clone()),
+        };
+        let pkt = build_zygote_job_packet(&req, &meta).expect("packet");
+        let hdr = unsafe { std::ptr::read_unaligned(pkt.as_ptr().cast::<ZygoteJobHdr>()) };
+        assert!(hdr.validate(pkt.len()));
+        assert_eq!(hdr.nmounts, 0);
+        assert_eq!(
+            hdr.expected_fds(),
+            ZYGOTE_CTRL_FDS + ZYGOTE_GUEST_FD_TARGETS.len() + 3
+        );
+        assert_eq!(hdr.argc, 2);
+        assert_eq!(hdr.envc, 2);
+        assert_eq!(hdr.sup_argc, 0);
+        assert_eq!(hdr.flags & JOB_HAS_SHADOWS, 0);
+        assert_ne!(hdr.flags & JOB_HAS_PLAN, 0);
+        assert_ne!(hdr.flags & JOB_HAS_COVERAGE, 0);
+        assert_ne!(hdr.flags & JOB_HAS_CMPLOG, 0);
+
+        let blob = &pkt[std::mem::size_of::<ZygoteJobHdr>()..];
+        assert_eq!(
+            blob_slice(blob, hdr.chdir_off, hdr.chdir_len),
+            Some(&b"/work\0"[..])
+        );
+        assert_eq!(
+            blob_slice(blob, hdr.argv_off, hdr.argv_len),
+            Some(&b"/opt/app\0arg1\0"[..])
+        );
+        assert_eq!(
+            blob_slice(blob, hdr.envp_off, hdr.envp_len),
+            Some(&b"PATINA=1\0PATINA_BOOT=1\0"[..])
+        );
+
+        // NUL byte in argv rejects packet cleanly (`None`).
+        let mut bad_meta = meta;
+        bad_meta.guest_argv.push("bad\0arg".into());
+        assert!(build_zygote_job_packet(&req, &bad_meta).is_none());
     }
 }

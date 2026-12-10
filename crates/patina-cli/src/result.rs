@@ -903,7 +903,35 @@ pub fn classified(e: &RunEnd) -> Classified {
             );
         }
     }
+    let own = with_sdk_violation(own, &e.sdk);
     with_check(own, e.check.as_ref())
+}
+
+/// Promote an otherwise `ok` run (or clean non-zero guest exit) to `violation` when SDK
+/// `always()` / `unreachable()` recorded a failure (e.g. under `--sdk-always=record`).
+/// Crashes, timeouts, liveness failures, and internal errors are preserved.
+pub fn with_sdk_violation(own: Classified, sdk: &SdkReport) -> Classified {
+    let promotable =
+        own.outcome == Outcome::Ok || (own.outcome == Outcome::Failure && own.stop == "exit");
+    if !promotable {
+        return own;
+    }
+    let failed_site = sdk.sites.iter().find(|s| s.failed > 0);
+    if sdk.violation.is_none() && sdk.violations == 0 && failed_site.is_none() {
+        return own;
+    }
+    let msg = if let Some((l, d)) = &sdk.violation {
+        if d.is_empty() {
+            l.clone()
+        } else {
+            format!("{l}: {d}")
+        }
+    } else if let Some(s) = failed_site {
+        s.label.clone()
+    } else {
+        "SDK always assertion failed".to_string()
+    };
+    Classified::new(Outcome::Violation, "always", msg)
 }
 
 /// A run's outcome given its own and its checker's verdict.
@@ -1072,13 +1100,6 @@ pub fn print_human(r: &Value, dir: &Path) {
     }
     if let Some(l) = tmpfs_line(r) {
         println!("{l}");
-    }
-    if let Some(cov) = r["coverage"].as_object() {
-        println!(
-            "coverage: {} edges hit ({} total hits)",
-            cov.get("edges_hit").and_then(|v| v.as_u64()).unwrap_or(0),
-            cov.get("total_hits").and_then(|v| v.as_u64()).unwrap_or(0),
-        );
     }
     let check = &r["check"];
     if check.is_object() && check["verdict"] != "not-run" {
@@ -1443,6 +1464,8 @@ pub struct SdkReport {
     /// Sorted by label, then kind.
     pub sites: Vec<SdkSite>,
     pub dropped: u64,
+    /// Total failing assertion reports (`KIND_ALWAYS` with `cond == 0` or `KIND_UNREACHABLE`).
+    pub violations: u64,
     /// The failed `always`: (label, detail).
     pub violation: Option<(String, String)>,
 }
@@ -1454,6 +1477,7 @@ pub struct SdkSite {
     pub location: String,
     pub evaluated: u64,
     pub held: u64,
+    pub failed: u64,
     pub value: i64,
 }
 
@@ -1473,10 +1497,12 @@ impl SdkReport {
                     location: s(x.loc()),
                     evaluated: x.evaluated,
                     held: x.held,
+                    failed: x.failed,
                     value: x.value,
                 })
                 .collect(),
             dropped: t.dropped,
+            violations: t.violations,
             violation: t
                 .violation_parts()
                 .map(|(l, d)| (s(l), String::from_utf8_lossy(d).into_owned())),
@@ -1497,6 +1523,7 @@ impl SdkReport {
                 Some(y) => {
                     y.evaluated += x.evaluated;
                     y.held += x.held;
+                    y.failed += x.failed;
                     if x.evaluated > 0 {
                         y.value = x.value;
                     }
@@ -1510,15 +1537,17 @@ impl SdkReport {
         self.sites
             .sort_by(|a, b| (&a.label, a.kind).cmp(&(&b.label, b.kind)));
         self.dropped += b.dropped;
-        if b.violation.is_some() {
+        self.violations += b.violations;
+        if self.violation.is_none() {
             self.violation = b.violation;
         }
     }
 
-    /// `{"sites":[{"kind","label","location","evaluated","held"[,"value"]}],
-    /// "violation":{"label","detail"}|null,"dropped"}`. `evaluated` counts reports (an SDK
-    /// reports a passing assertion once per process image) or a point's evaluations; `held`
-    /// counts reports whose condition held, hits of a `reachable`, firings of a point or delay.
+    /// `{"sites":[{"kind","label","location","evaluated","held"[,"failed"][,"value"]}],
+    /// "violation":{"label","detail"}|null,"dropped"[,"violations"]}`. `evaluated` counts reports
+    /// (an SDK reports a passing assertion once per process image) or a point's evaluations;
+    /// `held` counts reports whose condition held, hits of a `reachable`, firings of a point or
+    /// delay.
     pub fn json(&self) -> Value {
         let sites: Vec<Value> = self
             .sites
@@ -1531,16 +1560,148 @@ impl SdkReport {
                     "evaluated": x.evaluated,
                     "held": x.held,
                 });
+                if x.failed > 0 {
+                    o["failed"] = x.failed.into();
+                }
                 if x.kind == proto::sdk::KIND_KNOB && x.evaluated > 0 {
                     o["value"] = x.value.into();
                 }
                 o
             })
             .collect();
-        json!({
+        let mut out = json!({
             "sites": sites,
             "violation": self.violation.as_ref().map(|(l, d)| json!({"label": l, "detail": d})),
             "dropped": self.dropped,
-        })
+        });
+        if self.violations > 0 {
+            out["violations"] = self.violations.into();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_run_end(verdict: Verdict, sdk: SdkReport) -> RunEnd {
+        RunEnd {
+            verdict,
+            seed: 1,
+            boots: 1,
+            digest: "00".into(),
+            traps: 0,
+            switches: 0,
+            refused: vec![],
+            missing: vec![],
+            wall_ms: 1,
+            io: [0; 5],
+            crashes: vec![],
+            faults: json!({"plan": {}, "counts": {}}),
+            insn: InsnCounts::default(),
+            net: [0; NET_FIELDS],
+            unix_sockets: 0,
+            tmpfs: [0; 2],
+            shadow_bytes: 0,
+            sdk,
+            sched: SchedCounts::default(),
+            compute: ComputeCounts::default(),
+            check: None,
+            ok_exit: vec![],
+            rewrite: None,
+            self_check: None,
+            machines: None,
+            settle: None,
+            ready: None,
+            planner_span: None,
+            profile_boots: vec![],
+            coverage: None,
+        }
+    }
+
+    #[test]
+    fn classified_promotes_clean_exit_with_recorded_sdk_violation() {
+        let mut sdk = SdkReport {
+            sites: vec![SdkSite {
+                kind: proto::sdk::KIND_ALWAYS,
+                label: "inv_monotonic".into(),
+                location: "app.rs:42".into(),
+                evaluated: 5,
+                held: 4,
+                failed: 1,
+                value: 0,
+            }],
+            dropped: 0,
+            violations: 1,
+            violation: Some(("inv_monotonic".into(), "expected a <= b".into())),
+        };
+        let ok_verdict = Verdict {
+            class: "ok".into(),
+            exit_status: Some(0),
+            signal: None,
+            detail: String::new(),
+        };
+        let end = stub_run_end(ok_verdict.clone(), sdk.clone());
+        let c = classified(&end);
+        assert_eq!(c.outcome, Outcome::Violation);
+        assert_eq!(c.stop, "always");
+        assert_eq!(c.message, "inv_monotonic: expected a <= b");
+
+        // Even if only per-site `failed > 0` is populated, clean exit still promotes to Violation.
+        sdk.violation = None;
+        sdk.violations = 0;
+        let end_site_only = stub_run_end(ok_verdict.clone(), sdk);
+        let c2 = classified(&end_site_only);
+        assert_eq!(c2.outcome, Outcome::Violation);
+        assert_eq!(c2.stop, "always");
+        assert_eq!(c2.message, "inv_monotonic");
+
+        // Non-zero clean exit after a recorded SDK violation also promotes to Violation
+        // (e.g. guests that call `patina_always(ok, ...)` and then `exit(1)` under record mode).
+        let fail_verdict = Verdict {
+            class: "failed".into(),
+            exit_status: Some(1),
+            signal: None,
+            detail: String::new(),
+        };
+        let end_fail = stub_run_end(fail_verdict, end.sdk.clone());
+        let c_fail = classified(&end_fail);
+        assert_eq!(c_fail.outcome, Outcome::Violation);
+        assert_eq!(c_fail.stop, "always");
+        assert_eq!(c_fail.message, "inv_monotonic: expected a <= b");
+
+        // Without any recorded violations, clean exit remains Outcome::Ok.
+        let clean = stub_run_end(ok_verdict, SdkReport::default());
+        assert_eq!(classified(&clean).outcome, Outcome::Ok);
+    }
+
+    #[test]
+    fn classified_preserves_crash_outcome_when_sdk_violation_also_recorded() {
+        let sdk = SdkReport {
+            sites: vec![SdkSite {
+                kind: proto::sdk::KIND_ALWAYS,
+                label: "inv_monotonic".into(),
+                location: String::new(),
+                evaluated: 2,
+                held: 1,
+                failed: 1,
+                value: 0,
+            }],
+            dropped: 0,
+            violations: 1,
+            violation: Some(("inv_monotonic".into(), "bad state".into())),
+        };
+        let crash_verdict = Verdict {
+            class: "failed".into(),
+            exit_status: Some(139),
+            signal: Some(11),
+            detail: String::new(),
+        };
+        let end = stub_run_end(crash_verdict, sdk);
+        let c = classified(&end);
+        assert_eq!(c.outcome, Outcome::Crash);
+        assert_eq!(end.sdk.violations, 1);
+        assert!(end.sdk.violation.is_some());
     }
 }

@@ -5,7 +5,8 @@
 use super::code::{direct_target, Code, Dec, FUNC, TAINT};
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits};
 
-/// The flags a count writes.
+/// The flags a count writes (`dec qword [cell]` and `inc byte [cov]; jnz +7; dec byte [cov]`:
+/// OF, SF, ZF, AF, PF; preserves CF).
 pub const COUNT_FLAGS: u32 =
     RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::AF | RflagsBits::PF;
 
@@ -45,8 +46,14 @@ pub fn writes(i: &Instruction) -> u32 {
 /// followed through fall-through and direct branches; a path ends well at a return or at a
 /// direct call of a function (flags are dead across both in every ABI in use); anything else
 /// (an indirect jump, a trap, `syscall`, code not decoded or tainted, the budget) is live.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn dead_at<'a>(code: &Code<'a>, d: &mut Dec<'a>, at: u64) -> bool {
-    let mut work = vec![(at, COUNT_FLAGS)];
+    dead_at_flags(code, d, at, COUNT_FLAGS)
+}
+
+/// Are all `flags` dead on entry to the decoded instruction at `at`?
+pub fn dead_at_flags<'a>(code: &Code<'a>, d: &mut Dec<'a>, at: u64, flags: u32) -> bool {
+    let mut work = vec![(at, flags)];
     let mut seen: Vec<(u64, u32)> = vec![];
     let mut steps = 0;
     while let Some((a, need)) = work.pop() {

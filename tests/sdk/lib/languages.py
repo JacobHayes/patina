@@ -14,17 +14,28 @@ for lang, cmd in LANGS.items():
         if mode == "script" and out != INERT:
             die(f"{lang} script natively printed {out!r}")
 
+    # Default (`--sdk-always=record`): records the violation, keeps running past it, and
+    # classifies the run as `violation`.
     r = run(f"01/{lang}-fail", 1, cmd, "fail")
     if r.cls != "violation" or r.outcome["message"] != "must-hold: balance -1" or r.status != r.outcome["exit"] or r.status == 0:
-        die(f"{lang} fail: {r.cls} exit {r.status} {r.outcome['message']!r}")
+        die(f"{lang} fail (record): {r.cls} exit {r.status} {r.outcome['message']!r}")
     if r.sdk["violation"] != {"label": "must-hold", "detail": "balance -1"}:
-        die(f"{lang} fail: sdk.violation {r.sdk['violation']}")
+        die(f"{lang} fail (record): sdk.violation {r.sdk['violation']}")
+    if r.site("before-fail")["held"] != 1 or r.site("after-fail")["evaluated"] != 1:
+        die(f"{lang} fail (record): expected run to continue past the violation")
+
+    # Explicit `--sdk-always=stop`: halts immediately at the failing `always` assertion.
+    r = run(f"01/{lang}-fail-stop", 1, cmd, "fail", flags=["--sdk-always=stop"])
+    if r.cls != "violation" or r.outcome["message"] != "must-hold: balance -1" or r.status != r.outcome["exit"] or r.status == 0:
+        die(f"{lang} fail (stop): {r.cls} exit {r.status} {r.outcome['message']!r}")
+    if r.sdk["violation"] != {"label": "must-hold", "detail": "balance -1"}:
+        die(f"{lang} fail (stop): sdk.violation {r.sdk['violation']}")
     if r.site("before-fail")["held"] != 1 or r.site("after-fail")["evaluated"] != 0:
-        die(f"{lang} fail: the run went on past the violation")
+        die(f"{lang} fail (stop): the run went on past the violation")
     # The trap, its label in clear, the decision.
     last = log_ops(r)[-3:]
     if "patina_sdk" not in last[0] or " str " not in last[1] or '"must-hold"' not in last[1] or "SdkViolation" not in last[2]:
-        die(f"{lang} fail: the log does not end with the trap, its label and the decision: {last}")
+        die(f"{lang} fail (stop): the log does not end with the trap, its label and the decision: {last}")
 
     r = run(f"01/{lang}-unreach", 1, cmd, "unreach")
     if r.cls != "violation" or r.outcome["message"] != "never-here: reached":

@@ -30,6 +30,7 @@ mod sys;
 mod trap;
 mod vino;
 mod vtime;
+mod zygote;
 
 /// An internal failure at `step`: tell the supervisor (run ends as `infra`) and say why on
 /// stderr. `r` is the failed call's return value (its negated errno), or 0 when the step

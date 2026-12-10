@@ -28,11 +28,12 @@
 //! (`KIND_INTERIOR`) with the copy of its instruction, where the runtime resumes a jump there.
 
 use super::code::{direct_target, Code, Dec, ADDR, READ, TAINT, TARGET};
-use super::flags::dead_at;
+use super::elf;
+use super::flags::{dead_at_flags, COUNT_FLAGS};
 use super::par::Par;
 use super::plan::{
-    Entry, Site, CELL, KIND_BEFORE, KIND_CPUID, KIND_INTERIOR, KIND_JUMP, NO_COPY, PAD_PREFIX,
-    PAGE, TRAP_BYTES,
+    Entry, Site, CELL, KIND_BEFORE, KIND_COV_BEFORE, KIND_COV_JUMP, KIND_CPUID, KIND_INTERIOR,
+    KIND_JUMP, NO_COPY, NO_TRAP, PAD_PREFIX, PAGE, TRAP_BYTES,
 };
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,22 +90,21 @@ impl Choice {
     }
 }
 
-/// The site class of an instruction, if it is one.
+/// The site class of an instruction, if it is a compute switch site (plain mode).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn classify(i: &Instruction) -> Option<Class> {
-    classify_with(i, false)
+    classify_compute(i, &[])
 }
 
-/// The site class of an instruction; when `coverage` is true, forward direct branches and
-/// calls are also instrumented so straight-line control-flow edges populate the coverage bitmap.
-pub fn classify_with(i: &Instruction, coverage: bool) -> Option<Class> {
-    let want = |t: u64| coverage || t <= i.ip();
+/// Compute switch sites (backward direct branches/calls, indirect jumps, atomics), skipping
+/// direct calls/branches targeting `.text.patina_sdk*`.
+pub fn classify_compute(i: &Instruction, sdk_ranges: &[(u64, u64)]) -> Option<Class> {
     match i.flow_control() {
         FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => direct_target(i)
-            .filter(|&t| want(t))
+            .filter(|&t| t <= i.ip() && !elf::in_ranges(sdk_ranges, t))
             .map(|_| Class::BackBranch),
         FlowControl::Call if i.mnemonic() != Mnemonic::Syscall => direct_target(i)
-            .filter(|&t| want(t))
+            .filter(|&t| t <= i.ip() && !elf::in_ranges(sdk_ranges, t))
             .map(|_| Class::BackCall),
         FlowControl::IndirectBranch => Some(Class::IndirectJump),
         FlowControl::Next => {
@@ -112,6 +112,20 @@ pub fn classify_with(i: &Instruction, coverage: bool) -> Option<Class> {
                 && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory);
             (i.has_lock_prefix() || xchg_mem).then_some(Class::Atomic)
         }
+        _ => None,
+    }
+}
+
+/// Forward-only direct branches and calls for coverage-only trampolines, skipping
+/// targets inside `.text.patina_sdk*`.
+pub fn classify_forward_cov(i: &Instruction, sdk_ranges: &[(u64, u64)]) -> Option<Class> {
+    match i.flow_control() {
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => direct_target(i)
+            .filter(|&t| t > i.ip() && !elf::in_ranges(sdk_ranges, t))
+            .map(|_| Class::BackBranch),
+        FlowControl::Call if i.mnemonic() != Mnemonic::Syscall => direct_target(i)
+            .filter(|&t| t > i.ip() && !elf::in_ranges(sdk_ranges, t))
+            .map(|_| Class::BackCall),
         _ => None,
     }
 }
@@ -194,18 +208,26 @@ pub fn fit(t0: u64, e: u64, mask: u8) -> u64 {
 struct Select<'c, 'a> {
     code: &'c Code<'a>,
     dec: Dec<'a>,
-    /// Each patch by its first byte: its form and length. Patches never overlap.
-    patches: BTreeMap<u64, (Form, u8)>,
+    /// RFLAGS bits the trampoline's count/coverage sequence writes (`COUNT_FLAGS`: both
+    /// `dec qword [CELL]` and `inc; jnz; dec` preserve `CF`).
+    flags: u32,
+    /// Whether newly inserted patches in the current pass are coverage-only (`NO_TRAP`).
+    cov_only: bool,
+    /// Each patch by its first byte: its form, length, and whether it is coverage-only.
+    /// Patches never overlap.
+    patches: BTreeMap<u64, (Form, u8, bool)>,
     /// Since `start`: the lowest address whose patch was asked for, and the patch placed.
     lo: std::cell::Cell<u64>,
-    put: Option<(u64, Form, u8)>,
+    put: Option<(u64, Form, u8, bool)>,
 }
 
 impl<'c, 'a> Select<'c, 'a> {
-    fn new(code: &'c Code<'a>) -> Select<'c, 'a> {
+    fn new(code: &'c Code<'a>, flags: u32) -> Select<'c, 'a> {
         Select {
             code,
             dec: code.dec(),
+            flags,
+            cov_only: false,
             patches: BTreeMap::new(),
             lo: std::cell::Cell::new(u64::MAX),
             put: None,
@@ -215,18 +237,18 @@ impl<'c, 'a> Select<'c, 'a> {
     /// The patch whose bytes hold `x` (the one patch that covers it: they never overlap).
     fn owner(&self, x: u64) -> Option<u64> {
         self.lo.set(self.lo.get().min(x));
-        let (&a, &(_, n)) = self.patches.range(..=x).next_back()?;
+        let (&a, &(_, n, _)) = self.patches.range(..=x).next_back()?;
         (x < a + n as u64).then_some(a)
     }
 
     fn counts_at(&self, x: u64) -> bool {
         self.lo.set(self.lo.get().min(x));
-        matches!(self.patches.get(&x), Some((Form::Before, _)))
+        matches!(self.patches.get(&x), Some((Form::Before, _, _)))
     }
 
     fn insert(&mut self, x: u64, form: Form, n: u8) {
-        self.patches.insert(x, (form, n));
-        self.put = Some((x, form, n));
+        self.patches.insert(x, (form, n, self.cov_only));
+        self.put = Some((x, form, n, self.cov_only));
     }
 
     /// Where the count of the site at `a` goes: the patch it is in already, or its own choice;
@@ -254,7 +276,7 @@ impl<'c, 'a> Select<'c, 'a> {
         {
             return None;
         }
-        if !dead_at(self.code, &mut self.dec, x) {
+        if !dead_at_flags(self.code, &mut self.dec, x, self.flags) {
             return Some(false);
         }
         self.insert(x, Form::Before, i.len() as u8);
@@ -306,7 +328,7 @@ impl<'c, 'a> Select<'c, 'a> {
             if n < 5 || bounds.is_empty() || layout(&bounds, n).is_none() {
                 continue;
             }
-            if !dead_at(self.code, &mut self.dec, seq[i]) {
+            if !dead_at_flags(self.code, &mut self.dec, seq[i], self.flags) {
                 *live = true;
                 continue;
             }
@@ -371,7 +393,7 @@ impl<'c, 'a> Select<'c, 'a> {
                 return Outcome::InPlace(s);
             }
             Some(f @ (Form::Jmp | Form::Jcc)) => {
-                if dead_at(self.code, &mut self.dec, i.near_branch_target()) {
+                if dead_at_flags(self.code, &mut self.dec, i.near_branch_target(), self.flags) {
                     self.insert(s, f, raw.len() as u8);
                     return Outcome::InPlace(s);
                 }
@@ -430,62 +452,80 @@ impl<'c, 'a> Select<'c, 'a> {
 /// is taken as it is; any other is chosen again on the whole order's patches (and once one
 /// such places otherwise, the rest of its part too).
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn select(code: &Code, par: &Par) -> (Vec<Choice>, BTreeMap<u64, (Form, u8)>) {
-    select_with(code, false, par)
+pub fn select(code: &Code, par: &Par) -> (Vec<Choice>, BTreeMap<u64, (Form, u8, bool)>) {
+    select_with(code, false, &[], par)
 }
 
 pub fn select_with(
     code: &Code,
     coverage: bool,
+    sdk_ranges: &[(u64, u64)],
     par: &Par,
-) -> (Vec<Choice>, BTreeMap<u64, (Form, u8)>) {
-    // Finding the sites is per instruction; choosing where their counts go is in order.
+) -> (Vec<Choice>, BTreeMap<u64, (Form, u8, bool)>) {
+    // Pass 1: compute switch sites (identical whether `coverage` is on or off because
+    // `inc; jnz +7; dec` preserves CF just like `dec qword [CELL]`).
     let sites = code.starts_with(par, |d, a| {
         let i = code.insn_in(d, a)?;
-        classify_with(&i, coverage).map(|class| (i, class))
+        classify_compute(&i, sdk_ranges).map(|class| (i, class))
     });
-    let mut s = Select::new(code);
+    let flags = COUNT_FLAGS;
+    let mut s = Select::new(code, flags);
     let choice = |a: u64, class: Class, outcome: Outcome| Choice {
         class,
         addr: a,
         outcome,
     };
-    if par.threads() == 1 {
-        let out = sites
+    let mut out = if par.threads() == 1 {
+        sites
             .iter()
             .map(|&(a, (ref i, class))| choice(a, class, s.choose(a, i, class)))
-            .collect();
-        return (out, s.patches);
-    }
-    let bounds = par.parts(sites.len(), |part| part);
-    let ahead = par.each(&bounds, |_, part| {
-        let mut p = Select::new(code);
-        sites[part.clone()]
-            .iter()
-            .map(|&(a, (ref i, class))| (p.choose(a, i, class), p.lo.get(), p.put))
             .collect::<Vec<_>>()
-    });
-    let mut out = Vec::with_capacity(sites.len());
-    let mut end = 0;
-    for (part, ahead) in bounds.into_iter().zip(ahead) {
-        let below = end;
-        let mut same = true;
-        for (&(a, (ref i, class)), (o, lo, put)) in sites[part].iter().zip(ahead) {
-            let (o, put) = if same && lo >= below {
-                if let Some((x, f, n)) = put {
-                    s.patches.insert(x, (f, n));
+    } else {
+        let bounds = par.parts(sites.len(), |part| part);
+        let ahead = par.each(&bounds, |_, part| {
+            let mut p = Select::new(code, flags);
+            sites[part.clone()]
+                .iter()
+                .map(|&(a, (ref i, class))| (p.choose(a, i, class), p.lo.get(), p.put))
+                .collect::<Vec<_>>()
+        });
+        let mut out = Vec::with_capacity(sites.len());
+        let mut end = 0;
+        for (part, ahead) in bounds.into_iter().zip(ahead) {
+            let below = end;
+            let mut same = true;
+            for (&(a, (ref i, class)), (o, lo, put)) in sites[part].iter().zip(ahead) {
+                let (o, put) = if same && lo >= below {
+                    if let Some((x, f, n, co)) = put {
+                        s.patches.insert(x, (f, n, co));
+                    }
+                    (o, put)
+                } else {
+                    let again = s.choose(a, i, class);
+                    same &= again == o && s.put == put;
+                    (again, s.put)
+                };
+                if let Some((x, _, n, _)) = put {
+                    end = end.max(x + n as u64);
                 }
-                (o, put)
-            } else {
-                let again = s.choose(a, i, class);
-                same &= again == o && s.put == put;
-                (again, s.put)
-            };
-            if let Some((x, _, n)) = put {
-                end = end.max(x + n as u64);
+                out.push(choice(a, class, o));
             }
-            out.push(choice(a, class, o));
         }
+        out
+    };
+    // Pass 2: when `coverage` is enabled, add forward direct branches/calls as
+    // coverage-only patches (`cov_only = true`, NO `CELL` decrement) without disturbing any
+    // compute patch placed in Pass 1.
+    if coverage {
+        let fwd = code.starts_with(par, |d, a| {
+            let i = code.insn_in(d, a)?;
+            classify_forward_cov(&i, sdk_ranges).map(|class| (i, class))
+        });
+        s.cov_only = true;
+        for &(a, (ref i, class)) in &fwd {
+            out.push(choice(a, class, s.choose(a, i, class)));
+        }
+        out.sort_by_key(|c| c.addr);
     }
     (out, s.patches)
 }
@@ -553,7 +593,7 @@ type Insns<'a> = Vec<(u64, Instruction, &'a [u8])>;
 #[allow(dead_code)]
 pub fn emit(
     code: &Code,
-    patches: &BTreeMap<u64, (Form, u8)>,
+    patches: &BTreeMap<u64, (Form, u8, bool)>,
     tramp_vaddr: u64,
     par: &Par,
 ) -> Emitted {
@@ -562,7 +602,7 @@ pub fn emit(
 
 pub fn emit_with(
     code: &Code,
-    patches: &BTreeMap<u64, (Form, u8)>,
+    patches: &BTreeMap<u64, (Form, u8, bool)>,
     tramp_vaddr: u64,
     cov_sha: Option<&[u8; 32]>,
     par: &Par,
@@ -576,12 +616,16 @@ pub fn emit_with(
         far: BTreeSet::new(),
         groups: 0,
     };
-    // Each patch's instructions and layout; those whose trampoline's address is constrained
-    // are placed first, then the rest fill around them.
-    let patches: Vec<(u64, Form, u8)> = patches.iter().map(|(&a, &(f, n))| (a, f, n)).collect();
+    // Each patch's instructions, deterministic coverage ordinal (in ascending address order),
+    // and layout; those whose trampoline's address is constrained are placed first.
+    let patches: Vec<(u64, Form, u8, bool, u32)> = patches
+        .iter()
+        .enumerate()
+        .map(|(ord, (&a, &(f, n, co)))| (a, f, n, co, ord as u32))
+        .collect();
     let laid = par.parts(patches.len(), |part| {
         let (mut out, mut d) = (vec![], code.dec());
-        for &(a, form, n) in &patches[part] {
+        for &(a, form, n, cov_only, ord) in &patches[part] {
             let mut ins: Insns = vec![];
             let mut x = a;
             while x < a + n as u64 {
@@ -594,7 +638,7 @@ pub fn emit_with(
             let bounds: Vec<usize> = ins[1..].iter().map(|&(x, ..)| (x - a) as usize).collect();
             out.push(
                 match layout(&bounds, n as usize).filter(|_| x == a + n as u64) {
-                    Some((p, mask)) => Ok((mask == 0, a, form, n, ins, p, mask)),
+                    Some((p, mask)) => Ok((mask == 0, a, form, n, cov_only, ord, ins, p, mask)),
                     None => Err(a),
                 },
             );
@@ -618,20 +662,12 @@ pub fn emit_with(
     // themselves, each a function of its own place.
     let (mut cursor, mut next) = (0, None);
     let mut placed = Vec::with_capacity(work.len());
-    for (_, a, form, n, ins, p, mask) in work {
-        let len = tramp_len(form, &ins, cov_sha.is_some());
+    for (_, a, form, n, cov_only, ord, ins, p, mask) in work {
+        let len = tramp_len(form, &ins, cov_sha.is_some(), cov_only);
         let end = a + p as u64 + 5;
-        // Constrained trampolines go up from a cursor, in address order: each next one's
-        // displacement is smaller, so where one had to skip ahead it goes to the top stripe
-        // of that run of trapping values and the ones after it fit right behind it. The rest
-        // fill the gaps between them in address order, then go on past them: the pages they
-        // touch are few (only pages holding a trampoline are stored).
         let place = |x: u64| {
             let mut t = fit(tramp_vaddr + x, end, mask);
             if mask & 0b110 != 0 {
-                // The displacement's highest constrained byte (the mask is not 0 here), and
-                // the displacement as `fit` takes it: modulo 2^64, a trampoline below its
-                // site included.
                 let k = 7 - mask.leading_zeros() as u64;
                 let stripe = |t: u64| t.wrapping_sub(end) >> (8 * k);
                 if stripe(t) != stripe(tramp_vaddr + x) {
@@ -653,14 +689,18 @@ pub fn emit_with(
         } else {
             next.unwrap_or(x)
         });
-        placed.push((x, a, form, n, ins, p));
+        placed.push((x, a, form, n, cov_only, ord, ins, p));
     }
     let made = par.parts(placed.len(), |part| {
         placed[part]
             .iter()
-            .map(|&(x, a, form, n, ref ins, p)| {
+            .map(|&(x, a, form, n, cov_only, ord, ref ins, p)| {
                 let t = tramp_vaddr + x;
-                let (b, mut site) = trampoline(a, ins, form, t, cov_sha)?;
+                let cov_addr = cov_sha.map(|sha| {
+                    let slot = proto::plan::coverage_slot(sha, ord);
+                    (proto::plan::COVERAGE_MAP + slot as u64) as u32
+                });
+                let (b, mut site) = trampoline(a, ins, form, t, cov_addr, cov_only)?;
                 let mut patch = match form {
                     Form::Call => vec![0xe8],
                     Form::Jmp | Form::Before => {
@@ -683,7 +723,7 @@ pub fn emit_with(
             .collect::<Vec<_>>()
     });
     let mut top = 0;
-    for ((x, a, _, _, ins, _), m) in placed.iter().zip(made.into_iter().flatten()) {
+    for ((x, a, _, _, _, _, ins, _), m) in placed.iter().zip(made.into_iter().flatten()) {
         let (x, a) = (*x, *a);
         let Some((b, site, patch)) = m else {
             e.far.insert(a);
@@ -774,11 +814,14 @@ fn copy_len(i: &Instruction, raw: &[u8]) -> usize {
     }
 }
 
-fn tramp_len(form: Form, ins: &Insns, coverage: bool) -> u64 {
+fn tramp_len(form: Form, ins: &Insns, coverage: bool, cov_only: bool) -> u64 {
     let row = match form {
         Form::Before => ins.iter().map(|(_, i, r)| copy_len(i, r)).sum::<usize>() + 5,
         _ => 5,
     };
+    if cov_only {
+        return (proto::plan::X86_COV_LEN as usize + row) as u64;
+    }
     let cov = if coverage {
         proto::plan::X86_COV_LEN as usize
     } else {
@@ -790,10 +833,12 @@ fn tramp_len(form: Form, ins: &Insns, coverage: bool) -> u64 {
 /// One trampoline at `t`:
 ///
 /// ```text
-/// [coverage] add byte [COV+idx], 1 ; adc byte [COV+idx], 0   (16 bytes, flags dead here)
+/// [coverage] inc byte [COV+slot] ; jnz +7 ; dec byte [COV+slot]   (16 bytes, saturates at 255, preserves CF)
+/// [if !cov_only]:
 /// T:  dec qword [CELL]     48 FF 0C 25 <abs32>
 ///     jz  S                74 <rel8>
 /// R:  the row: jmp <original target>, or <copies of the instructions>; jmp <next>
+/// [if !cov_only]:
 /// S:  hlt                  F4           a point: the runtime's fault entry (`SIGSEGV`)
 ///     jmp R                EB <rel8>
 /// ```
@@ -805,22 +850,27 @@ fn trampoline(
     ins: &Insns,
     form: Form,
     t: u64,
-    cov_sha: Option<&[u8; 32]>,
+    cov_addr: Option<u32>,
+    cov_only: bool,
 ) -> Option<(Vec<u8>, Site)> {
     let mut b = Vec::with_capacity(64);
-    if let Some(sha) = cov_sha {
-        let idx = proto::plan::coverage_index(sha, a);
-        let addr = (proto::plan::COVERAGE_MAP + idx as u64) as u32;
-        b.extend_from_slice(&[0x80, 0x04, 0x25]);
+    if let Some(addr) = cov_addr {
+        // inc byte ptr [abs32]  (7B: fe 04 25 <addr32>)
+        b.extend_from_slice(&[0xfe, 0x04, 0x25]);
         b.extend_from_slice(&addr.to_le_bytes());
-        b.push(0x01);
-        b.extend_from_slice(&[0x80, 0x14, 0x25]);
+        // jnz +7                (2B: 75 07)
+        b.extend_from_slice(&[0x75, 0x07]);
+        // dec byte ptr [abs32]  (7B: fe 0c 25 <addr32>)
+        b.extend_from_slice(&[0xfe, 0x0c, 0x25]);
         b.extend_from_slice(&addr.to_le_bytes());
-        b.push(0x00);
+    } else if cov_only {
+        return None;
     }
-    b.extend_from_slice(&[0x48, 0xff, 0x0c, 0x25]);
-    b.extend_from_slice(&(CELL as u32).to_le_bytes());
-    b.extend_from_slice(&[0x74, 0]);
+    if !cov_only {
+        b.extend_from_slice(&[0x48, 0xff, 0x0c, 0x25]);
+        b.extend_from_slice(&(CELL as u32).to_le_bytes());
+        b.extend_from_slice(&[0x74, 0]);
+    }
     let r = b.len();
     let mut copy = NO_COPY;
     let (n, back) = if form == Form::Before {
@@ -857,14 +907,28 @@ fn trampoline(
     };
     b.push(0xe9);
     b.extend_from_slice(&rel32(t + b.len() as u64 + 4, back)?);
-    let trap = b.len();
-    b[r - 1] = (trap - r) as u8;
-    b.extend_from_slice(&[0xf4, 0xeb]);
-    b.push((r as isize - (b.len() as isize + 1)) as i8 as u8);
-    let kind = if form == Form::Before {
-        KIND_BEFORE
+    let (trap, kind) = if cov_only {
+        (
+            NO_TRAP,
+            if form == Form::Before {
+                KIND_COV_BEFORE
+            } else {
+                KIND_COV_JUMP
+            },
+        )
     } else {
-        KIND_JUMP
+        let trap = b.len();
+        b[r - 1] = (trap - r) as u8;
+        b.extend_from_slice(&[0xf4, 0xeb]);
+        b.push((r as isize - (b.len() as isize + 1)) as i8 as u8);
+        (
+            trap as u16,
+            if form == Form::Before {
+                KIND_BEFORE
+            } else {
+                KIND_JUMP
+            },
+        )
     };
     let site = Site {
         addr: a,
@@ -872,7 +936,7 @@ fn trampoline(
         kind,
         tramp: 0,
         tramp_len: b.len() as u16,
-        trap: trap as u16,
+        trap,
         copy,
     };
     Some((b, site))

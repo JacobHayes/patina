@@ -1,0 +1,11 @@
+[package]
+name = "patina-batch-proto"
+version = "0.21.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Versioned batch IPC protocol (NDJSON + compact binary frames) and client worker pool for Patina"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

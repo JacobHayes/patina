@@ -142,11 +142,13 @@ pub unsafe fn reset_signals() {
 /// the sandbox's own descriptors (`sandbox::FD_DATA0..=FD_SPEC`) and the stdio ones, already
 /// moved to 0-2, go. `FD_MACHINES`, the keeper's channel, stays in a run with machines.
 pub unsafe fn close_inherited(machines: bool) {
+    use proto::layout::FD_CMPLOG;
     const _: () = assert!(FD_PLAN == FD_PATINA + 1);
     const _: () = assert!(FD_SHM > FD_PLAN + 1 && FD_MACHINES == FD_SHM + 1);
     const _: () = assert!(FD_CPU_PROFILE == FD_MACHINES + 1 && FD_COVERAGE == FD_CPU_PROFILE + 1);
+    const _: () = assert!(FD_CMPLOG == FD_COVERAGE + 1);
     // The shadow stores are made after this, above everything it keeps.
-    const _: () = assert!(FD_SHADOWS > FD_COVERAGE);
+    const _: () = assert!(FD_SHADOWS > FD_CMPLOG);
     libc::syscall(libc::SYS_close_range, 3u32, (FD_CTL - 1) as u32, 0u32);
     libc::syscall(
         libc::SYS_close_range,
@@ -170,7 +172,7 @@ pub unsafe fn close_inherited(machines: bool) {
     }
     libc::syscall(
         libc::SYS_close_range,
-        (FD_COVERAGE + 1) as u32,
+        (FD_CMPLOG + 1) as u32,
         u32::MAX,
         0u32,
     );

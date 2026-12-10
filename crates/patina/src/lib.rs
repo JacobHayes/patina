@@ -63,7 +63,22 @@ mod sys;
 #[cfg(feature = "compute")]
 pub mod compute;
 
-pub use sys::{is_simulated, mark};
+pub use sys::{is_simulated, mark, quiet_begin, quiet_end};
+
+/// Run `f` inside a Patina quiet region so observation-only work (e.g. formatting or invariant
+/// inspection) never perturbs the deterministic compute-point schedule. Outside Patina this simply
+/// calls `f()`.
+pub fn quiet<R>(f: impl FnOnce() -> R) -> R {
+    sys::quiet_begin();
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            sys::quiet_end();
+        }
+    }
+    let _end = End;
+    f()
+}
 
 /// A control call in a run with several machines, e.g. `control("partition a b")`: `Err` holds
 /// the errno Patina answered (`EPERM` outside main, `ENOENT` for an unknown machine,
@@ -319,4 +334,17 @@ family_macros! { $;
     always_family, AlwaysFamily, KIND_ALWAYS;
     sometimes_family, SometimesFamily, KIND_SOMETIMES;
     reachable_family, ReachableFamily, KIND_REACHABLE;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_region_is_inert_outside_patina() {
+        quiet_begin();
+        quiet_end();
+        assert_eq!(quiet(|| 42), 42);
+        assert!(!is_simulated());
+    }
 }

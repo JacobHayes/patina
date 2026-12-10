@@ -65,6 +65,13 @@ pub fn kept_prot(va: u64, len: u64, prot: u64) -> u64 {
     }
 }
 
+/// Pack a kernel `struct stat` timestamp (`sec`, `nsec`) at word offset `word` into nanoseconds.
+fn stat_time_ns(st: &crate::sys::fs::St, word: usize) -> u64 {
+    let words = st as *const crate::sys::fs::St as *const u64;
+    let (sec, nsec) = unsafe { (*words.add(word), *words.add(word + 1)) };
+    sec.wrapping_mul(1_000_000_000).wrapping_add(nsec)
+}
+
 pub fn scan_exec(va: u64, len: u64, file: Option<FileId>, writable: bool, prot: u64) {
     let c = ctl();
     let st = file.and_then(|f| crate::sys::fs::fstat_raw(f.fd as i64).map(|st| (f, st)));
@@ -86,6 +93,9 @@ pub fn scan_exec(va: u64, len: u64, file: Option<FileId>, writable: bool, prot: 
             off: f.off,
             len,
             zero: zero.min(len),
+            size: st.size(),
+            mtime_ns: stat_time_ns(&st, proto::abi::stat::MTIME),
+            ctime_ns: stat_time_ns(&st, proto::abi::stat::CTIME),
         })
     });
     // Execute-only memory (the kernel backs PROT_EXEC alone with an access-disabled pkey) cannot
@@ -140,6 +150,93 @@ pub fn scan_exec(va: u64, len: u64, file: Option<FileId>, writable: bool, prot: 
     if let (Some(key), true) = (key, fits) {
         scans().commit(key, n);
     }
+}
+
+/// Apply baked instruction-scan verdicts from a Plan v3 header (`PLAN_FLAG_SCANS`) to
+/// `[va, va + len)` of `fd` at file offset `off` (with file bytes up to `as_file`).
+/// Returns `true` when applied (caller skips `scan_exec`); returns `false` if validation fails or
+/// the per-process patch table lacks room (caller falls back to `scan_exec` / `ScanTab`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_baked(
+    va: u64,
+    len: u64,
+    fd: u64,
+    off: u64,
+    as_file: u64,
+    writable: bool,
+    prot: u64,
+    rows_ptr: u64,
+    nrows: u64,
+) -> bool {
+    let Some(st) = crate::sys::fs::fstat_raw(fd as i64) else {
+        return false;
+    };
+    let len = len.min(((st.size().saturating_sub(off)) + 4095) & !4095);
+    if len == 0 {
+        return true;
+    }
+    let zero = as_file.min(len);
+    let end_off = off.saturating_add(zero);
+    let row_at = |k: u64| unsafe { core::ptr::read_unaligned((rows_ptr + k * 8) as *const u64) };
+    // Lower bound: first row with file_off >= off.
+    let (mut lo, mut hi) = (0u64, nrows);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if proto::plan::scan_off(row_at(mid)) < off {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start = lo;
+    // Upper bound: first row with file_off >= off + zero.
+    let (mut lo2, mut hi2) = (start, nrows);
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2;
+        if proto::plan::scan_off(row_at(mid)) < end_off {
+            lo2 = mid + 1;
+        } else {
+            hi2 = mid;
+        }
+    }
+    let stop = lo2;
+    let site = |k: u8| (1..proto::ctl::INSN_KINDS as u8).contains(&k);
+    let patch_len = crate::arch::insn::PATCH.len() as u64;
+    let mut confirmed = 0usize;
+    for k in start..stop {
+        let r = row_at(k);
+        let foff = proto::plan::scan_off(r);
+        let kind = proto::plan::scan_kind(r);
+        let moff = foff - off;
+        if (kind != proto::plan::SCAN_REJECTED && !site(kind)) || moff + patch_len > len {
+            return false;
+        }
+        if site(kind) {
+            confirmed += 1;
+        }
+    }
+    if confirmed > super::patch::room() {
+        return false;
+    }
+    let c = ctl();
+    bump(&c.insn.scanned_mappings, 1);
+    bump(&c.insn.scanned_bytes, len);
+    bump(&c.insn.reused_mappings, 1);
+    let now = prot | if writable { PROT_WRITE } else { 0 };
+    let unreadable = prot & PROT_READ == 0;
+    if unreadable {
+        unsafe { sc3(nr::MPROTECT, va, len, now | PROT_READ) };
+    }
+    for k in start..stop {
+        let r = row_at(k);
+        let moff = proto::plan::scan_off(r) - off;
+        let kind = proto::plan::scan_kind(r);
+        crate::arch::insn::apply(va, moff, kind, writable, prot | PROT_READ);
+    }
+    if unreadable {
+        unsafe { sc3(nr::MPROTECT, va, len, kept_prot(va, len, now)) };
+    }
+    true
 }
 
 pub fn pread(fd: u64, buf: &mut [u8], off: u64) -> bool {

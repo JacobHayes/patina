@@ -15,6 +15,8 @@ const OP_KNOB: u64 = 4;
 const OP_DELAY: u64 = 5;
 const OP_MARK: u64 = 6;
 const OP_CONTROL: u64 = 10;
+const OP_QUIET_BEGIN: u64 = 13;
+const OP_QUIET_END: u64 = 14;
 
 pub const KIND_ALWAYS: u8 = 1;
 pub const KIND_SOMETIMES: u8 = 2;
@@ -36,7 +38,8 @@ const ON: u8 = 2;
 const BUGGIFY: u8 = 4;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[inline(always)]
+#[inline(never)]
+#[unsafe(link_section = ".patina_sdk")]
 fn sys(op: u64, p: *const u8, len: usize) -> i64 {
     let r: i64;
     // SAFETY: a system call the kernel answers ENOSYS (or a sandbox EPERM) outside Patina;
@@ -49,7 +52,8 @@ fn sys(op: u64, p: *const u8, len: usize) -> i64 {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[inline(always)]
+#[inline(never)]
+#[unsafe(link_section = ".patina_sdk")]
 fn sys(op: u64, p: *const u8, len: usize) -> i64 {
     let r: i64;
     // SAFETY: as above; the kernel preserves every register but x0.
@@ -69,6 +73,92 @@ fn sys(_op: u64, _p: *const u8, _len: usize) -> i64 {
     -38
 }
 
+/// In-section byte copy (volatile store prevents lowering to a libc `memcpy` call outside
+/// `.patina_sdk`).
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: `i < n <= dst.len()` and `i < n <= src.len()`.
+        unsafe {
+            core::ptr::write_volatile(dp.add(i), *sp.add(i));
+        }
+        i += 1;
+    }
+}
+
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
+fn quiet_begin_raw() {
+    let _ = sys(OP_QUIET_BEGIN, core::ptr::null(), 0);
+}
+
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
+fn quiet_end_raw() {
+    let _ = sys(OP_QUIET_END, core::ptr::null(), 0);
+}
+
+/// Suspend Patina's compute-point cell so observation-only work never perturbs the deterministic
+/// schedule. Nestable; pair with [`quiet_end`].
+#[inline]
+pub fn quiet_begin() {
+    if state() & ON != 0 {
+        quiet_begin_raw();
+    }
+}
+
+/// Resume Patina's compute-point cell after [`quiet_begin`].
+#[inline]
+pub fn quiet_end() {
+    if STATE.load(Relaxed) & ON != 0 {
+        quiet_end_raw();
+    }
+}
+
+struct QuietGuard(bool);
+
+impl QuietGuard {
+    #[inline]
+    fn enter(active: bool) -> Self {
+        if active {
+            quiet_begin_raw();
+        }
+        Self(active)
+    }
+}
+
+impl Drop for QuietGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            quiet_end_raw();
+        }
+    }
+}
+
 #[inline]
 fn state() -> u8 {
     let s = STATE.load(Relaxed);
@@ -76,6 +166,14 @@ fn state() -> u8 {
 }
 
 #[cold]
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
 fn hello() -> u8 {
     let r = sys(OP_HELLO, core::ptr::null(), 0);
     let ok = r >= 0 && r & 0xffff == VERSION;
@@ -117,6 +215,18 @@ pub struct Text {
     n: usize,
 }
 
+impl Text {
+    fn new() -> Self {
+        Self {
+            b: [0; TEXT_MAX],
+            n: 0,
+        }
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+}
+
 impl fmt::Write for Text {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         // Cut on a character boundary, as the report shows it.
@@ -131,6 +241,14 @@ impl fmt::Write for Text {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
 fn call(
     op: u64,
     kind: u8,
@@ -141,26 +259,53 @@ fn call(
     b: i64,
     c: i64,
 ) -> i64 {
-    let mut buf = [0u8; HDR + LABEL_MAX + TEXT_MAX];
+    // Use MaybeUninit + in-section `copy_bytes` so LLVM never lowers stack init or slice copies
+    // into libc `memset`/`memcpy` calls outside `.patina_sdk`.
+    let mut buf = core::mem::MaybeUninit::<[u8; HDR + LABEL_MAX + TEXT_MAX]>::uninit();
+    let base = buf.as_mut_ptr() as *mut u8;
     let label = &label.as_bytes()[..label.len().min(LABEL_MAX)];
     let text = &text[..text.len().min(TEXT_MAX)];
-    buf[0] = kind;
-    buf[1] = cond as u8;
-    buf[2..4].copy_from_slice(&(label.len() as u16).to_le_bytes());
-    buf[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
-    buf[8..16].copy_from_slice(&a.to_le_bytes());
-    buf[16..24].copy_from_slice(&b.to_le_bytes());
-    buf[24..32].copy_from_slice(&c.to_le_bytes());
-    buf[HDR..HDR + label.len()].copy_from_slice(label);
-    buf[HDR + label.len()..HDR + label.len() + text.len()].copy_from_slice(text);
-    let r = sys(op, buf.as_ptr(), HDR + label.len() + text.len());
+    let mut hdr = [0u8; HDR];
+    hdr[0] = kind;
+    hdr[1] = cond as u8;
+    copy_bytes(&mut hdr[2..4], &(label.len() as u16).to_le_bytes());
+    copy_bytes(&mut hdr[4..8], &(text.len() as u32).to_le_bytes());
+    copy_bytes(&mut hdr[8..16], &a.to_le_bytes());
+    copy_bytes(&mut hdr[16..24], &b.to_le_bytes());
+    copy_bytes(&mut hdr[24..32], &c.to_le_bytes());
+    // SAFETY: `HDR + label.len() + text.len() <= HDR + LABEL_MAX + TEXT_MAX`.
+    unsafe {
+        copy_bytes(core::slice::from_raw_parts_mut(base, HDR), &hdr);
+        copy_bytes(
+            core::slice::from_raw_parts_mut(base.add(HDR), label.len()),
+            label,
+        );
+        copy_bytes(
+            core::slice::from_raw_parts_mut(base.add(HDR + label.len()), text.len()),
+            text,
+        );
+    }
+    let r = sys(op, base as *const u8, HDR + label.len() + text.len());
     if r == 0 {
-        *a = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let mut out = [0u8; 8];
+        // SAFETY: bytes `8..16` were initialized above and may have been updated by `sys`.
+        unsafe {
+            copy_bytes(&mut out, core::slice::from_raw_parts(base.add(8), 8));
+        }
+        *a = i64::from_le_bytes(out);
     }
     r
 }
 
 /// A named point in the run's log, any `&str` (not declared ahead): `mark("ack 17")`.
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
 pub fn mark(label: &str) {
     if state() & ON != 0 {
         call(OP_MARK, KIND_REACHABLE, false, label, b"", &mut 0, 0, 0);
@@ -243,14 +388,12 @@ impl Site {
             return;
         }
         self.0.fetch_or(EVAL | if cond { HELD } else { 0 }, Relaxed);
-        let mut t = Text {
-            b: [0; TEXT_MAX],
-            n: 0,
-        };
+        let _quiet = QuietGuard::enter(true);
+        let mut t = Text::new();
         if !cond {
             detail(&mut t);
         }
-        call(OP_ASSERT, kind, cond, label, &t.b[..t.n], &mut 0, 0, 0);
+        call(OP_ASSERT, kind, cond, label, t.as_bytes(), &mut 0, 0, 0);
     }
 
     /// A fault point (`OP_BUGGIFY`) or delay (`OP_DELAY`, `a` the largest delay in ns).
@@ -264,6 +407,13 @@ impl Site {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        unsafe(link_section = ".patina_sdk")
+    )]
     fn ask(&self, delay: bool, label: &str, mut a: i64) -> bool {
         if state() & BUGGIFY == 0 {
             self.0.store(ALL, Relaxed);
@@ -283,6 +433,14 @@ impl Site {
 }
 
 /// A knob: `default` outside Patina or without the `buggify` class, else the run's value in `[lo, hi]`.
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
 pub fn knob(label: &str, default: i64, lo: i64, hi: i64) -> i64 {
     if state() & BUGGIFY == 0 {
         return default;
@@ -296,6 +454,14 @@ pub fn knob(label: &str, default: i64, lo: i64, hi: i64) -> i64 {
 }
 
 /// A failed assertion with a label computed at run time (not declared ahead).
+#[inline(never)]
+#[cfg_attr(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    unsafe(link_section = ".patina_sdk")
+)]
 pub fn violation(label: &str, detail: &str) {
     if state() & ON != 0 {
         call(

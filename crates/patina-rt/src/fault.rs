@@ -67,6 +67,15 @@ pub extern "C" fn on_fault(sig: i32, info: *mut SigInfo, uc: *mut Frame) {
         }
         crate::sup::host_error(sig as i64, pc, proto::ctl::HE_GUEST_FAULT_IN_RUNTIME);
     }
+    #[cfg(target_arch = "aarch64")]
+    if sig as u64 == sig::SIGILL {
+        let info_ref = unsafe { &*info };
+        if crate::arch::insn::emulate::try_set_tls(frame, sig, info_ref)
+            || crate::plans::try_cmplog(frame, sig, info_ref)
+        {
+            return;
+        }
+    }
     let t0 = crate::profile::now_ns();
     crate::spin::enter(thread(), Some(frame), false);
     crate::compute::enter(thread());
