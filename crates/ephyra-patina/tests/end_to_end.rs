@@ -370,3 +370,141 @@ fn end_to_end_shared_virgin_deduplicates_edges_across_workers_and_unix_ipc() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn end_to_end_triple_stack_ephyra_patina_and_rules() {
+    let patina_bin = find_patina_bin();
+    let dir = unique_temp_dir("triple-stack");
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let wal_src = workspace_root
+        .join("examples")
+        .join("rules-c")
+        .join("wal.c");
+    let rules_yaml = workspace_root
+        .join("examples")
+        .join("rules-c")
+        .join("rules.yaml");
+    let sdk_inc = workspace_root.join("sdk").join("c");
+    let wal_bin = dir.join("wal");
+
+    let status = Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra", "-I"])
+        .arg(&sdk_inc)
+        .arg("-o")
+        .arg(&wal_bin)
+        .arg(&wal_src)
+        .status()
+        .expect("invoke C compiler `cc` for examples/rules-c/wal.c");
+    assert!(status.success(), "compiling {} failed", wal_src.display());
+
+    let cfg_pool = BatchPoolConfig {
+        patina_bin,
+        jobs: 2,
+        format: WireFormat::Binary,
+        unix_socket: Some(dir.join("rules-batch.sock")),
+        shared_virgin: true,
+        batch_args: vec![
+            "--rules".into(),
+            rules_yaml.to_string_lossy().into_owned(),
+            "--coverage=new".into(),
+            "--lean-log".into(),
+        ],
+        cmd: vec![wal_bin.to_string_lossy().into_owned()],
+        env: vec![],
+    };
+
+    let mut driver = EphyraPatinaDriver::spawn(cfg_pool).expect("spawn patina batch with --rules");
+
+    // 1. Direct clean run exercises rule monitor + novelty + continuous deadline distance.
+    let ok_resp = driver
+        .run_one(BatchRequest {
+            id: Some(1),
+            seed: Some(1),
+            args: vec!["ok".into()],
+            ..Default::default()
+        })
+        .expect("clean WAL batch run");
+    assert_eq!(ok_resp.outcome, "ok");
+    let ok_rules = ok_resp
+        .rules
+        .as_ref()
+        .expect("rules payload returned by patina batch --rules");
+    assert!(ok_rules.violated.is_empty(), "clean run has no violations");
+    assert!(
+        ok_rules.events_observed >= 12,
+        "expected structured WAL events; got {}",
+        ok_rules.events_observed
+    );
+    assert!(
+        !ok_rules.novelty_hashes.is_empty(),
+        "expected rule monitor novelty hashes"
+    );
+    assert!(
+        !ok_rules.distances.is_empty(),
+        "expected continuous temporal deadline distances"
+    );
+
+    // 2. Joint Ephyra search over WAL workload mode + PatinaEnv finds and shrinks a rule violation.
+    const MODES: [&str; 4] = ["ok", "skip-fsync", "slow-tx", "bad-inline"];
+    let mode_gen = ephyra::gens::int(0usize..MODES.len());
+    let env_gen = PatinaEnvSpec::default()
+        .with_lean_log(Some(true))
+        .into_gen();
+    let joint = JointGen::new(mode_gen, env_gen);
+
+    let mut cfg = Config::default().seed(7).tests(30).no_regressions();
+    cfg.target.tests = 50;
+
+    let mut saw_rule_novelty = false;
+    let mut saw_rule_distance = false;
+    let mut violated_rule_id = String::new();
+
+    let report = driver.check_joint(
+        &cfg,
+        joint,
+        |&mode_idx, env| env.to_batch_request(vec![MODES[mode_idx].to_string()]),
+        |resp| {
+            if let Some(rules) = &resp.rules {
+                if !rules.novelty_hashes.is_empty() {
+                    saw_rule_novelty = true;
+                }
+                if !rules.distances.is_empty() {
+                    saw_rule_distance = true;
+                }
+                if let Some(v) = rules.violated.first() {
+                    violated_rule_id = v.id.clone();
+                    return Err(format!("rule violation: {} ({})", v.id, v.detail));
+                }
+            }
+            if resp.outcome == "ok" {
+                Ok(())
+            } else {
+                Err(format!("unexpected outcome: {}", resp.outcome))
+            }
+        },
+    );
+
+    driver.shutdown().expect("shutdown rules batch pool");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        saw_rule_novelty,
+        "expected rule novelty hashes during search"
+    );
+    assert!(
+        saw_rule_distance,
+        "expected continuous rule distances during search"
+    );
+    assert_eq!(
+        report.status,
+        Status::Failed,
+        "expected triple-stack search to uncover a rule violation"
+    );
+    assert!(
+        !violated_rule_id.is_empty(),
+        "expected a named rule violation from patina-rules"
+    );
+}

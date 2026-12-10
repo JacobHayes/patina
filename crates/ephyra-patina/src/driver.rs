@@ -7,15 +7,22 @@ use std::fmt::Debug;
 use std::io;
 use std::time::{Duration, Instant};
 
-use ephyra::{Config, Gen, Lane, Report, Run, Status, observe_key_in_lane};
+use ephyra::{Config, Gen, Lane, Report, Run, Status, observe_key_in_lane, target_key};
 use patina_batch_proto::{
     BatchPool, BatchPoolConfig, BatchRequest, BatchResponse, fnv1a_bytes, mix64,
+    rule_distance_bucket_hash, rule_distance_site_hash,
 };
 
 use crate::env::{JointGen, PatinaEnv};
 
 /// Domain tag for raw ELF edge-coverage hashes (`Lane::Code`).
 pub const DOMAIN_CODE: u64 = 0x434f_4445_0000_0001;
+/// Domain tag for temporal/safety rule transition novelty hashes (`Lane::Frontier`).
+pub const DOMAIN_RULE_NOVELTY: u64 = 0x5255_4c45_0000_0002;
+/// Domain tag for log2-bucketed rule distance novelty hashes (`Lane::Frontier`).
+pub const DOMAIN_RULE_DISTANCE_BUCKET: u64 = 0x5255_4c45_0000_0003;
+/// Domain tag for continuous rule-distance optimization targets (`ephyra::target_key`).
+pub const DOMAIN_RULE_TARGET: u64 = 0x5255_4c45_0000_0004;
 /// Domain tag for hit Patina SDK sites (`Lane::Frontier`).
 pub const DOMAIN_SDK_SITE: u64 = 0x5344_4b53_0000_0005;
 /// Domain tag for failed Patina SDK assertions (`Lane::Frontier`).
@@ -36,6 +43,10 @@ pub fn domain_key(domain: u64, raw: u64) -> u64 {
 pub struct FeedbackWeights {
     /// Weight per code-coverage edge hash in [`Lane::Code`].
     pub code_edge: f64,
+    /// Weight per rule monitor transition novelty hash in [`Lane::Frontier`].
+    pub rule_novelty: f64,
+    /// Weight per log2-bucketed rule distance hash in [`Lane::Frontier`].
+    pub rule_distance_bucket: f64,
     /// Weight per hit SDK site (`reachable`/`sometimes`/`buggify`/`always`) in [`Lane::Frontier`].
     pub sdk_site: f64,
     /// Weight per failed SDK assertion (`always`/`unreachable`) in [`Lane::Frontier`].
@@ -50,6 +61,8 @@ impl Default for FeedbackWeights {
     fn default() -> Self {
         Self {
             code_edge: 1.0,
+            rule_novelty: 10.0,
+            rule_distance_bucket: 12.0,
             sdk_site: 5.0,
             sdk_fail: 15.0,
             fault_key: 4.0,
@@ -63,12 +76,15 @@ impl Default for FeedbackWeights {
 pub struct FeedbackStats {
     pub code_keys: usize,
     pub frontier_keys: usize,
+    pub rule_targets: usize,
 }
 
 /// Forward every feedback channel in `resp` into Ephyra's active property context with strict
 /// domain separation:
 /// - ELF coverage edges -> [`Lane::Code`]
-/// - SDK sites/fails, injected-fault keys, and preemption interleaving keys -> [`Lane::Frontier`]
+/// - Rule transitions, rule distance buckets, SDK sites/fails, injected-fault keys, and
+///   preemption interleaving keys -> [`Lane::Frontier`]
+/// - Continuous rule distances -> [`ephyra::target_key`] (minimizing distance via `-dist`)
 pub fn record_response_feedback(resp: &BatchResponse, weights: &FeedbackWeights) -> FeedbackStats {
     let mut stats = FeedbackStats::default();
 
@@ -76,6 +92,17 @@ pub fn record_response_feedback(resp: &BatchResponse, weights: &FeedbackWeights)
         for &h in &cov.edge_hashes {
             observe_key_in_lane(Lane::Code, domain_key(DOMAIN_CODE, h), weights.code_edge);
             stats.code_keys += 1;
+        }
+    }
+
+    if let Some(rules) = &resp.rules {
+        for &h in &rules.novelty_hashes {
+            observe_key_in_lane(
+                Lane::Frontier,
+                domain_key(DOMAIN_RULE_NOVELTY, h),
+                weights.rule_novelty,
+            );
+            stats.frontier_keys += 1;
         }
     }
 
@@ -104,7 +131,21 @@ pub fn record_response_feedback(resp: &BatchResponse, weights: &FeedbackWeights)
         }
     }
 
+    let mut had_feedback_rule_distances = false;
     if let Some(fb) = &resp.feedback {
+        for &h in &fb.rule_distance_hashes {
+            observe_key_in_lane(
+                Lane::Frontier,
+                domain_key(DOMAIN_RULE_DISTANCE_BUCKET, h),
+                weights.rule_distance_bucket,
+            );
+            stats.frontier_keys += 1;
+        }
+        for &(site_hash, dist) in &fb.rule_distance_values {
+            had_feedback_rule_distances = true;
+            target_key(domain_key(DOMAIN_RULE_TARGET, site_hash), -(dist as f64));
+            stats.rule_targets += 1;
+        }
         for &k in &fb.fault_keys {
             observe_key_in_lane(
                 Lane::Frontier,
@@ -120,6 +161,22 @@ pub fn record_response_feedback(resp: &BatchResponse, weights: &FeedbackWeights)
                 weights.interleaving_key,
             );
             stats.frontier_keys += 1;
+        }
+    }
+
+    if !had_feedback_rule_distances && let Some(rules) = &resp.rules {
+        for (site, &dist) in &rules.distances {
+            let bucket_h = rule_distance_bucket_hash(site, dist);
+            observe_key_in_lane(
+                Lane::Frontier,
+                domain_key(DOMAIN_RULE_DISTANCE_BUCKET, bucket_h),
+                weights.rule_distance_bucket,
+            );
+            stats.frontier_keys += 1;
+
+            let site_h = rule_distance_site_hash(site);
+            target_key(domain_key(DOMAIN_RULE_TARGET, site_h), -(dist as f64));
+            stats.rule_targets += 1;
         }
     }
 
@@ -321,6 +378,9 @@ mod tests {
         let raw = 0xdead_beef_cafe_babe;
         let domains = [
             DOMAIN_CODE,
+            DOMAIN_RULE_NOVELTY,
+            DOMAIN_RULE_DISTANCE_BUCKET,
+            DOMAIN_RULE_TARGET,
             DOMAIN_SDK_SITE,
             DOMAIN_SDK_FAIL,
             DOMAIN_FAULT_KEY,
@@ -395,6 +455,7 @@ mod tests {
 
     #[test]
     fn response_feedback_guides_ephyra_lanes() {
+        use patina_batch_proto::RulesPayload;
         let weights = FeedbackWeights::default();
         let cfg = Config::default().seed(1).tests(8).no_regressions();
         let report = check(&cfg, gens::int(0u64..=100), |x| {
@@ -407,6 +468,13 @@ mod tests {
                     total_hits: 4,
                     edge_hashes: vec![100 + x, 200],
                 }),
+                rules: Some(RulesPayload {
+                    events_observed: 3,
+                    end_ns: 10_000,
+                    novelty_transitions: 2,
+                    novelty_hashes: vec![300 + x, 301],
+                    ..Default::default()
+                }),
                 sdk: Some(SdkPayload {
                     sites: vec![SdkSitePayload {
                         kind: "reachable".into(),
@@ -418,15 +486,17 @@ mod tests {
                     dropped: 0,
                 }),
                 feedback: Some(FeedbackPayload {
+                    rule_distance_hashes: vec![400],
+                    rule_distance_values: vec![(401, 100 - x)],
                     fault_keys: vec![500],
                     interleaving_keys: vec![600 + (x % 2)],
-                    ..Default::default()
                 }),
                 ..Default::default()
             };
             let stats = record_response_feedback(&resp, &weights);
             assert_eq!(stats.code_keys, 2);
-            assert_eq!(stats.frontier_keys, 3);
+            assert_eq!(stats.frontier_keys, 6);
+            assert_eq!(stats.rule_targets, 1);
             true
         });
         assert!(report.passed());

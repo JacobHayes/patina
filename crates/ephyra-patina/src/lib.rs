@@ -14,9 +14,9 @@ pub mod driver;
 pub mod env;
 
 pub use driver::{
-    DOMAIN_CODE, DOMAIN_FAULT_KEY, DOMAIN_INTERLEAVING_KEY, DOMAIN_SDK_FAIL, DOMAIN_SDK_SITE,
-    EphyraPatinaDriver, FeedbackStats, FeedbackWeights, PatinaDriver, domain_key,
-    record_response_feedback,
+    DOMAIN_CODE, DOMAIN_FAULT_KEY, DOMAIN_INTERLEAVING_KEY, DOMAIN_RULE_DISTANCE_BUCKET,
+    DOMAIN_RULE_NOVELTY, DOMAIN_RULE_TARGET, DOMAIN_SDK_FAIL, DOMAIN_SDK_SITE, EphyraPatinaDriver,
+    FeedbackStats, FeedbackWeights, PatinaDriver, domain_key, record_response_feedback,
 };
 pub use env::{JointGen, MutationMix, PatinaEnv, PatinaEnvGen, PatinaEnvSpec};
 pub use patina_batch_proto::{BatchPool, BatchPoolConfig, BatchRequest, BatchResponse, WireFormat};
