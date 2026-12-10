@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/patina-proto", "crates/patina-batch-proto", "crates/patina-cli", "crates/patina"]
+members = [
+    "crates/patina-proto",
+    "crates/patina-batch-proto",
+    "crates/patina-rules",
+    "crates/patina-cli",
+    "crates/patina",
+]
 # The in-guest runtime is built for its own target by patina-cli's build script, with its own
 # lock file. The examples are programs of their own, built with their own tools.
 exclude = ["crates/patina-rt", "examples"]
@@ -17,6 +23,8 @@ overflow-checks = true
 [profile.release.package.patina-proto]
 overflow-checks = true
 [profile.release.package.patina-dst]
+overflow-checks = true
+[profile.release.package.patina-rules]
 overflow-checks = true
 
 [workspace.package]
