@@ -356,13 +356,19 @@ pub fn shown_a64(addr: u64, kind: u8, copy: u64, target: u64, off: u64) -> u64 {
                 8
             };
             if off < fall_end {
-                addr + off.min(4)
+                addr.wrapping_add(off.min(4))
             } else {
                 target
             }
         }
-        KIND_BEFORE | KIND_COV_BEFORE | KIND_CMPLOG if off == copy + 4 => addr + 4,
-        KIND_BEFORE | KIND_COV_BEFORE | KIND_CMPLOG | KIND_FAR | KIND_COV_FAR => addr,
+        KIND_BEFORE | KIND_COV_BEFORE | KIND_CMPLOG => {
+            if off >= copy && off - copy == 4 {
+                addr.wrapping_add(4)
+            } else {
+                addr
+            }
+        }
+        KIND_FAR | KIND_COV_FAR => addr,
         _ => target,
     }
 }
@@ -375,10 +381,15 @@ pub fn shown_a64(addr: u64, kind: u8, copy: u64, target: u64, off: u64) -> u64 {
 pub fn shown(addr: u64, len: u64, kind: u8, copy: u64, trap: u64, target: u64, off: u64) -> u64 {
     if matches!(kind, KIND_JUMP | KIND_COV_JUMP) {
         target
-    } else if off + 5 >= trap && off < trap {
-        addr + len
+    } else if off < trap && trap - off <= 5 {
+        addr.wrapping_add(len)
     } else if off >= copy && off < trap {
-        addr + (off - copy).min(len - 1)
+        let rel = if len == 0 {
+            0
+        } else {
+            (off - copy).min(len - 1)
+        };
+        addr.wrapping_add(rel)
     } else {
         addr
     }
@@ -560,5 +571,14 @@ mod tests {
         });
         assert_eq!(n, 2);
         assert_eq!(seen, [6, 6]);
+    }
+
+    #[test]
+    fn shown_handles_extreme_offsets_and_zero_len() {
+        assert_eq!(shown(0x1000, 7, KIND_BEFORE, 10, 22, 0, u64::MAX), 0x1000);
+        assert_eq!(shown(0x1000, 0, KIND_BEFORE, 10, 22, 0, 12), 0x1000);
+        assert_eq!(shown(u64::MAX, 4, KIND_BEFORE, 10, 22, 0, 17), 3);
+        assert_eq!(shown_a64(u64::MAX, KIND_COND, 0, 0, 4), 3);
+        assert_eq!(shown_a64(0x1000, KIND_BEFORE, u64::MAX - 2, 0, 1), 0x1000);
     }
 }

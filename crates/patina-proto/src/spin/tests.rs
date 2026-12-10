@@ -265,3 +265,11 @@ fn least_rotation_names_one_position() {
         assert_eq!(rot[rk], 1);
     }
 }
+
+#[test]
+fn record_before_start_aborts_cleanly() {
+    let mut tr = Trace::new();
+    let mut t = [0u64; 8];
+    let mut f = [0u32; 8];
+    assert_eq!(tr.record(&mut t, &mut f, 0x1000), Step::Abort);
+}

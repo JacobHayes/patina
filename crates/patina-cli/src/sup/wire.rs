@@ -1678,7 +1678,7 @@ impl Sup {
 
     /// From a connect to its `n`-th SYN retry (`n` = the retries: the give-up), in ns.
     fn syn_retry_ns(&self, _i: usize, n: u64) -> u64 {
-        syn_retry_s(n) * 1_000_000_000
+        syn_retry_s(n).saturating_mul(1_000_000_000)
     }
 
     /// How long direction `dir` of `id` may hold data before its sender gives up: the

@@ -109,7 +109,7 @@ impl Trace {
     /// A step ended at `pc`.
     pub fn record(&mut self, t: &mut [u64], f: &mut [u32], pc: u64) -> Step {
         let i = self.len as usize;
-        if i >= TRACE_MAX.min(t.len()).min(f.len()) {
+        if i == 0 || i >= TRACE_MAX.min(t.len()).min(f.len()) {
             return Step::Abort;
         }
         t[i] = pc;

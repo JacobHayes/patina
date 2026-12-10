@@ -211,7 +211,7 @@ impl Row {
             };
         }
         assert!((nr as usize) < NR_COUNT, "number beyond the kernel's table");
-        let name = match NAMES[nr as usize] {
+        let name = match nr::NAMES_CONST[nr as usize] {
             Some(n) => n,
             None => panic!("number not in the kernel headers"),
         };
@@ -251,7 +251,7 @@ impl Row {
     const fn unwritten(nr: usize) -> Row {
         Row {
             nr: nr as u32,
-            name: match NAMES[nr] {
+            name: match nr::NAMES_CONST[nr] {
                 Some(n) => n,
                 None => "",
             },
