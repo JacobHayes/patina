@@ -61,8 +61,9 @@ the run `unsupported`, stop `compute-stall`, naming where it was: a spin-wait wh
 something on each pass, or a calibration loop that sees no time pass. `--timeout` (wall
 seconds) ends a run stuck in code without points, as `timeout`.
 
-`[sched] preempt = "traps"` in `patina.toml` is a diagnostic: threads switch only at system
-calls, spin hints and spin probes. It tells whether a finding needs a switch inside computation.
+`--preempt traps` (or `[sched] preempt = "traps"` in `patina.toml`; the default is `--preempt
+points`) is a diagnostic: threads switch only at system calls, spin hints and spin probes. It
+tells whether a finding needs a switch inside computation.
 
 ## Deeper search: rebuilt code
 

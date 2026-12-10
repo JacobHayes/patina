@@ -147,6 +147,11 @@ patina sweep --seeds 1..200 --faults net,partition,crash -- sh test.sh
   it (`stat`, `access`, `open`) and its use: a symlink, a rename into its place, a rename away.
   In no class: it models another writer, so a finding is a bug only where the program must
   withstand one (a server reading a shared directory).
+- **Buggify.** `--faults buggify` enables the program's SDK fault points; `--fault
+  buggify:LABEL=P` sets one point's rate directly. Each site applies geometric backoff after 32
+  full-rate firings, halving up to a default cap of 128 firings per site
+  (`--fault buggify-max-fires-per-site=N`, `0` disables both cap and backoff;
+  `--fault buggify-max-fires-per-run=N` caps total firings per machine; `patina guide sdk`).
 
 A failing group says which classes injected in every failing run, and in none (`faults in every
 failing run: fs-short      in none: fs-error, fsync-error`). `patina minimize RUNDIR` then drops

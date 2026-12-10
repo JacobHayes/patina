@@ -15,7 +15,11 @@ patina_dst::delay!("pre-heartbeat-stall");
 patina_dst::control("settle").ok(); // end the faults, wait for the machines to recover
 ```
 
-A failed `always!` ends the run with outcome `violation` and `label: detail`. Fault points
-fire only in a run with `--faults buggify`, on evaluations chosen from the seed and the label. Every
-call is in the run's boundary log, so replay checks it. The crate docs (`src/lib.rs`) have the
-details; `sdk/c/patina.h` documents the wire.
+A failed `always!` records the violation (default `--sdk-always=record`, letting later checks
+and external `--check` scripts still run) and ends the run with outcome `violation` and
+`label: detail`; pass `--sdk-always=stop` to halt immediately on the first failure. Fault points
+fire only in a run with `--faults buggify`, on evaluations chosen from the seed and the label,
+with built-in per-site geometric backoff (32 full-rate firings, then halving up to 128 per site
+by default; configurable via `--fault buggify-max-fires-per-site=N`). Every call is in the run's
+boundary log, so replay checks it. The crate docs (`src/lib.rs`) have the details; `sdk/c/patina.h`
+documents the wire.

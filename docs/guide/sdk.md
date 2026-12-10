@@ -39,18 +39,30 @@ if patina_dst::buggify!("batch-commit") && !ledger.is_empty() { /* the rare path
 
 ## What each does
 
-- **`always`** must hold and **`unreachable`** must not be reached: either ends the run
-  `violation`, named by its label, with the detail as the example.
+- **`always`** must hold and **`unreachable`** must not be reached. By default
+  (`--sdk-always=record`, or `[run] sdk-always = "record"`), a failing `always` or `unreachable`
+  records the first violation and increments per-site failure counts in `result.json` while
+  letting the program continue so later assertions and external `--check` scripts still run; any
+  recorded violation still ends the run `violation`, named by its label with the detail as the
+  example. Pass `--sdk-always=stop` (or `[run] sdk-always = "stop"`) to halt the run immediately
+  at the first failing assertion (useful with `patina debug` or when continuing after corruption
+  would cascade).
 - **`sometimes`** and **`reachable`** must hold or be reached in at least one run of a sweep,
   or the sweep ends `vacuous`. Put one where the interesting state is (a retry taken, a
   recovery run, a leader changed): a sweep that never got there found nothing there.
 - **`buggify`** is a fault point: under `--faults buggify` each point is on in about a quarter
   of the seeds and fires on about a quarter of its evaluations. Take the rare path there (a
-  retry, an early timeout, a slow branch) only where the real program can. `--fault
-  buggify:LABEL=1000` fires one point at every evaluation; without the class, only the points
-  named fire. A point that never fired makes the sweep `vacuous` when that was unlikely: no run
-  of 20 or more reached it, or it was reached often enough that it should have fired. In a
-  smaller sweep, or after a few evaluations, it is only noted.
+  retry, an early timeout, a slow branch) only where the real program can. To keep a hot loop
+  from drowning out the rest of a run, each site has built-in geometric backoff: it fires at
+  full rate for its first 32 firings, then halves its firing probability on each subsequent firing
+  up to a default cap of 128 firings per site per run. Tune or disable this with `--fault
+  buggify-max-fires-per-site=N` (`0` disables both the cap and geometric backoff) and `--fault
+  buggify-max-fires-per-run=N` (per-machine total cap across all sites; `0` is unlimited).
+  `--fault buggify:LABEL=1000` fires one point at every evaluation (subject to the site cap);
+  without the class, only the points named fire. A point that never fired makes the sweep
+  `vacuous` when that was unlikely: no run of 20 or more reached it, or it was reached often
+  enough that it should have fired. In a smaller sweep, or after a few evaluations, it is only
+  noted.
 - **`knob`** is a seed-chosen value in `lo..hi` under `--faults buggify` (`d` otherwise);
   **`delay`** sleeps a seed-chosen virtual time on drawn evaluations.
 - **`mark`** records a label in the run's log, in clear (`mark("ack 17")`): a checker reads it
@@ -58,6 +70,11 @@ if patina_dst::buggify!("batch-commit") && !ledger.is_empty() { /* the rare path
 - **`control`** is a control call, as `patina ctl` (`patina guide machines`). `control("settle")`
   ends the seed's faults and returns once every machine has recovered (`patina guide faults`); a
   signal that interrupts its wait is handled and the wait goes on.
+
+Passive SDK calls (`always` in record mode or when passing, `sometimes`, `reachable`, `mark`)
+do not perturb the deterministic schedule or virtual clock. In Rust and C, `patina_dst::quiet`
+(and `PATINA_QUIET_BEGIN()` / `PATINA_QUIET_END()`) also shield observation-only code from
+affecting compute-point scheduling.
 
 A label is the finding's name, so make it say what broke (`acked-records-kept`). A library's
 sites that a program does not reach would make its sweeps `vacuous`: give them a prefix and

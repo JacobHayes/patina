@@ -1,9 +1,15 @@
-# Profiling: attribution, CPU flamegraphs, traces and edge coverage
+# Profiling: attribution, CPU flamegraphs, traces, coverage and CmpLog
 
 Patina can profile any unmodified Linux program deterministically without relying on host
 performance counters (`perf_event_open` is not needed, so profiling works inside unprivileged
 containers). Every profile metric is derived either offline from a run directory or from
-deterministic opt-in sidecars that never change the boundary log or the schedule.
+deterministic sidecars that never change the boundary log or the schedule.
+
+**When to use what:**
+
+- **Understand where a run spent time, I/O, or memory:** run `patina inspect profile RUNDIR`, `patina inspect html`, or `patina inspect serve` on any existing run or sweep (zero extra overhead during the run).
+- **Find hot functions in guest code:** re-run or replay with `--profile-cpu` and open the flamegraph via `patina inspect html` or `patina inspect folded`.
+- **Guide fuzzers and seed search:** black-box ELF edge coverage (`--coverage`) and comparison logging (`--cmplog`) are **on by default** on every run, sweep, and batch pool.
 
 ## Profiling any existing run (`patina inspect profile`)
 
@@ -83,23 +89,44 @@ biases to `boot-K/cpu_profile.bin`.
 - `patina inspect profile` resolves guest addresses offline against `.symtab` and `.dynsym` of the mapped
   ELF binaries.
 
-## Black-box ELF-rewriter edge coverage (`--coverage`)
+## Black-box ELF-rewriter edge coverage (`--coverage`, on by default)
 
-Pass `--coverage` to `patina run`, `patina replay`, `patina verify`, `patina sweep`, or
-`patina batch` to collect deterministic control-flow edge coverage from unmodified Linux binaries
-without recompiling them:
+Black-box control-flow edge coverage is **enabled by default** on `patina run`, `patina replay`,
+`patina verify`, `patina sweep`, and `patina batch` without recompiling the binary. Pass
+`--no-coverage` to turn it off (in `patina batch`, `--coverage=off` also disables it).
 
 <!-- no-run profile-coverage: example edge-coverage capture against a user program -->
 ```sh
-patina run --seed 1 --coverage -- ./app
+patina run --seed 1 -- ./app
 jq '.coverage' patina-out/run-1/result.json
 ```
 
-When `--coverage` is active, Patina's load-time ELF rewriter instruments branch and call sites to
+When coverage is active, Patina's load-time ELF rewriter instruments branch and call sites to
 update a shared 64 KiB edge bitmap with saturating byte counters. At the end of the run, Patina
 hashes each hit edge with its log2 hit-count bucket and emits a `coverage` object in
-`result.json` and in `patina batch` NDJSON responses:
+`result.json` and in `patina batch` responses:
 
 - `edges_hit`: number of distinct bitmap slots hit
 - `total_hits`: sum of saturated hits across slots
 - `edge_hashes`: sorted FNV-1a hashes of `(edge_index, hit_bucket)` for coverage-guided fuzzers
+
+**Filtering images (`--coverage-filter`).** By default (`sut-only`), coverage instruments the
+program and its non-system libraries while excluding standard system libraries so coverage signal
+stays focused on your code. Use `--coverage-filter SPEC` (or `[run] coverage-filter = "SPEC"` in
+`patina.toml`) with comma-separated globs (`!pattern` excludes, `*` instruments every mapped ELF
+image).
+
+**In `patina batch`.** Coverage defaults to `--coverage=new`, which tracks a virgin bitmap and
+emits only newly-discovered edges per run (`--coverage=full` emits all hit edges every run;
+`--shared-virgin` shares one atomic virgin map across `-j N` workers).
+
+## Runtime comparison logging (`--cmplog`, on by default)
+
+Comparison logging (`--cmplog`) is **enabled by default** on `patina run`, `patina replay`,
+`patina verify`, `patina sweep`, and `patina batch`; pass `--no-cmplog` to disable it.
+
+Patina's load-time rewriter captures runtime comparison operands (magic constants, integer
+comparisons, and byte comparisons) into compact tokens without requiring recompilation. In
+`patina batch`, captured tokens are returned in each response's `cmplog_tokens` field alongside
+static auto-dictionary tokens from `{"op": "dict"}` (`patina guide sweeps`), helping
+coverage-guided fuzzers solve narrow branches and multi-byte checks.

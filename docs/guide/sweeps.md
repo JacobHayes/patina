@@ -143,27 +143,52 @@ checker's table of expected differences (it answers 77, `expected: ...`), a know
 
 ## Persistent worker pool: `patina batch`
 
-When an external driver (such as a fuzzer or property-based test loop) needs to run thousands of
-short runs with varying seeds or arguments, `patina batch` avoids per-invocation CLI startup,
-preflight, rewrite-plan warming, and static sandbox setup overhead. It starts `-j N` pinned worker
-threads once, each reusing a persistent sandbox keeper whose immutable rootfs and outer namespaces
+Use `patina sweep` for fixed seed ranges, `--cases` suites, and `--crash-points` campaigns. Use
+`patina batch` when an external driver (such as a coverage-guided fuzzer or property-based test
+loop) needs to execute thousands of short runs with dynamically chosen seeds, arguments, or fault
+plans.
+
+`patina batch` avoids per-invocation CLI startup, preflight, rewrite-plan warming, and static
+sandbox setup overhead. It starts `-j N` pinned worker threads once, each reusing a persistent
+sandbox keeper (and zero-exec zygote where applicable) whose immutable rootfs and outer namespaces
 are built once while every run executes inside a fresh PID, mount, and IPC namespace with fresh
-writable tmpfs mounts and a fresh `execve` (automatically respawning the keeper if a run writes
-outside `/work`, `/tmp`, or `/guest`). It reads one JSON request per line on standard input,
-writing one JSON response per line on standard output as each run completes:
+writable tmpfs mounts (automatically respawning the keeper if a run writes outside `/work`,
+`/tmp`, or `/guest`).
+
+By default it reads one JSON request per line (NDJSON) on standard input and writes one JSON
+response per line on standard output as each run completes:
 
 ```text
 {"id": 1, "seed": 7, "args": ["arg1", "arg2"]}
 {"id": 2, "seed": 8, "args": ["arg1"], "out": "patina-out/keep-2"}
+{"op": "dict"}
 ```
 
-`id` defaults to the 0-based line index, `seed` defaults to `--seed`, `args` are appended to the
-command (or replace `{}` if present), and omitting `out` runs in an ephemeral temporary directory
-that is removed after the response is emitted.
+- `id` defaults to the 0-based line index, `seed` defaults to `--seed`, and `args` are appended
+  to the command (or replace `{}` if present).
+- Omitting `out` runs in an ephemeral temporary directory that is removed after the response is
+  emitted; add `--lean-log` to omit path strings in ephemeral runs for higher throughput.
+- Requests may also pass per-run overrides (`coverage`, `fault_classes`, `faults`, `buggify`,
+  `lean_log`).
+- Sending `{"op": "dict"}` returns static auto-dictionary tokens extracted from the target ELF
+  binary for fuzzing drivers.
+
+For high-throughput drivers, `patina batch` also supports Unix domain sockets and compact binary
+framing, plus built-in coverage and comparison feedback:
+
+| Option | Purpose |
+|---|---|
+| `--ipc unix:PATH` | listen on a Unix domain socket instead of stdio |
+| `--ipc-format ndjson\|bin`, `--binary` | wire format (`--binary` is shorthand for `--ipc-format bin`) |
+| `--coverage=new\|full\|off`, `--no-coverage` | edge coverage per response (default `new`: only edges unseen in the virgin map) |
+| `--shared-virgin` | share one atomic virgin coverage map across all `-j N` workers |
+| `--cmplog`, `--no-cmplog` | capture runtime comparison operands in `cmplog_tokens` (on by default) |
+| `--lean-log` | omit path strings in ephemeral runs |
 
 <!-- no-run batch-pool: example external driver feeding NDJSON lines -->
 ```sh
 printf '{"id":1,"seed":1}\n{"id":2,"seed":2}\n' | patina batch -j 8 -- ./app
+patina batch -j 8 --ipc unix:/tmp/patina.sock --binary --shared-virgin -- ./app
 ```
 
 ## Self-profiling

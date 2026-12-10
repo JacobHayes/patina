@@ -4,10 +4,14 @@ Patina runs an unmodified Linux program many times, each run under a seed that d
 order, the clock, randomness, and the disk, network and crash faults the program meets. The
 same seed gives the same run, so a failure seen once in a thousand runs becomes a command that
 reproduces it. Patina reports a run only when a check fails: a nonzero exit, a signal, a hang,
-a failed assertion, or a checker of your own. Use it for crash safety and durability, error
-handling under faults, concurrency, distributed systems, and flaky failures. This guide is
-built into the binary and describes this version: `patina guide TOPIC` for detail, `patina
-COMMAND --help` for every option.
+a failed assertion, or a checker of your own.
+
+Use it for bugs that depend on timing, interleaving, or faults: crash safety and durability,
+error handling under I/O and network faults, concurrency and deadlocks, distributed systems
+under partitions, and flaky tests. It is not for plain logic bugs a unit test catches, host
+wall-clock benchmarking, or programs that need the outside internet. This guide is built into
+the binary and describes this version: `patina guide TOPIC` for detail, `patina COMMAND --help`
+for every option.
 
 ## The workflow
 
@@ -88,13 +92,14 @@ sweeps`.
 its lowest seed (already replayed once) and the commands for that run. On a run directory:
 
 - `patina inspect story RUNDIR`: the run as a short story, ending with the event to stop at;
+- `patina inspect profile RUNDIR`: 4-bucket cost, virtual latency, memory, CPU, and coverage summary (`patina inspect html --out report.html DIR` or `patina inspect serve DIR` for an interactive dashboard);
 - `patina minimize RUNDIR`: the fewest fault settings that still fail the same way;
 - `patina debug RUNDIR`: the run stopped under gdb just before that event;
 - `patina replay RUNDIR`: the same run again, compared record by record;
 - `patina inspect summary DIR`: the summary again (`report.json` has every group);
 - `patina verify --seed N ...`: one seed under varied host conditions.
 
-`patina guide failures`.
+`patina guide failures` and `patina guide profiling`.
 
 **7. Triage each group, in this order.** (1) The harness or the check is wrong (a missing
 input, a checker bug). (2) A Patina limit: `unsupported`, a `refused:` call, `internal`
@@ -118,9 +123,9 @@ Keep run output out of your context: read the summary, `report.json`, `result.js
 - `patina guide crashes`: crash consistency: crash points and what a crash leaves on disk
 - `patina guide scheduling`: where threads switch, and what is not covered
 - `patina guide machines`: several machines in one run, and `patina ctl`
-- `patina guide sweeps`: seeds, test suites, kept runs, known findings
+- `patina guide sweeps`: seeds, test suites, kept runs, known findings, and `patina batch`
 - `patina guide failures`: reading a failing run: story, debug, replay, logs
-- `patina guide profiling`: 4-bucket attribution, Perfetto traces, CPU flamegraphs, edge coverage, HTML dashboards
+- `patina guide profiling`: 4-bucket attribution, Perfetto traces, CPU flamegraphs, edge coverage, CmpLog, HTML dashboards
 - `patina guide sdk`: the SDK in Rust, C, Go and Python
 - `patina guide limits`: host setup, containers, CI, and what Patina refuses
 - `patina guide config`: every `patina.toml` key

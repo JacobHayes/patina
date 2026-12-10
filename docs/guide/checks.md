@@ -133,12 +133,15 @@ every SDK call does nothing, so it can stay in production builds (`patina guide 
 | must hold in some run | `sometimes!(c, "l")` | `PATINA_SOMETIMES(c, "l")` | `Sometimes("l").Check(c)` | `Sometimes("l").check(c)` |
 | a promise, for a checker | `mark(s)` | `patina_mark(s)` | `Mark(s)` | `mark(s)` |
 
-A failed `always` ends the run `violation`, named by its label. A `sometimes` or `reachable`
-that no run of a sweep met makes the sweep `vacuous`: put one where the interesting state is (a
-retry taken, a recovery run), so a sweep that never got there says so. A check of the live
-system goes after `control("settle")` (`patina ctl settle` in a script), which ends the faults
-and waits for the system to recover (`patina guide faults`). `mark("ack 17")` records a promise in the log;
-`examples/checks/synced-before-mark` then checks that its data was synced first.
+A failed `always` or `unreachable` records the violation by default (`--sdk-always=record`,
+letting later assertions and `--check` scripts still run) and ends the run `violation`, named by
+its label; pass `--sdk-always=stop` to halt the run immediately on the first failure. A
+`sometimes` or `reachable` that no run of a sweep met makes the sweep `vacuous`: put one where
+the interesting state is (a retry taken, a recovery run), so a sweep that never got there says
+so. A check of the live system goes after `control("settle")` (`patina ctl settle` in a script),
+which ends the faults and waits for the system to recover (`patina guide faults`). `mark("ack
+17")` records a promise in the log; `examples/checks/synced-before-mark` then checks that its
+data was synced first.
 
 ## Prove the check can fail
 

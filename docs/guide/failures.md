@@ -6,6 +6,7 @@ classes in every failing run, and its run directory. Then, on that directory:
 | Command | What it gives |
 |---|---|
 | `patina inspect story RUNDIR` | the run as a short story, and the event to stop at |
+| `patina inspect profile RUNDIR` | 4-bucket cost, virtual latency, memory, CPU, and coverage summary (`patina inspect html` / `patina inspect serve` for an interactive dashboard) |
 | `patina minimize RUNDIR` | the fewest fault settings that still fail the same way, and their command |
 | `patina debug RUNDIR` | the run replayed and stopped under gdb just before that event |
 | `patina replay RUNDIR` | the run again, every system call compared with the recorded one |
@@ -74,6 +75,10 @@ session is the recorded run until it writes memory or registers, and the end say
 stayed identical. In gdb, `patina procs` lists the other processes and `patina attach PID`
 moves to one. `--no-gdb` prints how to attach another debugger. It needs gdb 12 or later, and a
 host that lets a user debug their own processes (`patina doctor` checks it).
+
+If a finding came from an SDK `always` assertion (which records and continues by default under
+`--sdk-always=record`), re-run that seed with `--sdk-always=stop` first if you want `patina
+debug` to freeze the world at the exact failing assertion instead of at exit.
 
 ## Replay, verify, and checking a fix
 
