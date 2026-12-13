@@ -327,7 +327,7 @@ pub struct Proc {
     pub from_zygote: bool,
 }
 
-pub struct Global<T>(UnsafeCell<T>);
+pub struct Global<T>(pub(crate) UnsafeCell<T>);
 unsafe impl<T> Sync for Global<T> {}
 
 static PROC: Global<Proc> = Global(UnsafeCell::new(Proc {

@@ -344,6 +344,33 @@ fn hex(s: &[u8]) -> u64 {
         .fold(0, |v, d| v * 16 + d as u64)
 }
 
+const VMA_CACHE_CAP: usize = 8;
+
+/// Small per-process cache of `[start, end)` ranges known to be plantable (private, executable,
+/// non-writable, outside the runtime's region). Cleared on every mapping change in `sys::mem`
+/// and `plans`, so single-step walks and spin probes avoid repeated `PROCMAP_QUERY` ioctls.
+struct VmaCache {
+    ranges: [(u64, u64); VMA_CACHE_CAP],
+    n: usize,
+    next: usize,
+}
+
+static VMA_CACHE: crate::state::Global<VmaCache> =
+    crate::state::Global(core::cell::UnsafeCell::new(VmaCache {
+        ranges: [(0, 0); VMA_CACHE_CAP],
+        n: 0,
+        next: 0,
+    }));
+
+#[inline]
+pub(crate) fn invalidate_vma_cache() {
+    unsafe {
+        let c = &mut *VMA_CACHE.0.get();
+        c.n = 0;
+        c.next = 0;
+    }
+}
+
 /// Whether a breakpoint may be planted at `a`: in a private, executable, non-writable mapping
 /// outside the runtime's region. Never a shared one, whose other views and processes would see
 /// it; never a writable one, where a store of the program's to the planted word (a JIT patching
@@ -352,9 +379,29 @@ pub(crate) fn plantable(a: u64) -> bool {
     if in_runtime(a) {
         return false;
     }
+    let cache = unsafe { &mut *VMA_CACHE.0.get() };
+    for &(lo, hi) in &cache.ranges[..cache.n] {
+        if a >= lo && a < hi {
+            return true;
+        }
+    }
     match vma(a, false) {
-        Some(q) => q.vma_flags & (VMA_WRITE | VMA_EXEC | VMA_SHARED) == VMA_EXEC,
-        None => false,
+        Some(q) if q.vma_flags & (VMA_WRITE | VMA_EXEC | VMA_SHARED) == VMA_EXEC => {
+            if q.vma_start < q.vma_end {
+                let slot = if cache.n < VMA_CACHE_CAP {
+                    let i = cache.n;
+                    cache.n += 1;
+                    i
+                } else {
+                    let i = cache.next;
+                    cache.next = (cache.next + 1) % VMA_CACHE_CAP;
+                    i
+                };
+                cache.ranges[slot] = (q.vma_start, q.vma_end);
+            }
+            true
+        }
+        _ => false,
     }
 }
 

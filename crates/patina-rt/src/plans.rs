@@ -351,6 +351,9 @@ pub fn on_map(a: u64, len: u64, prot: u64, map_prot: u64, fd: u64, off: u64, as_
         return false;
     };
     let applied_idx = apply(a, len, map_prot, fd, off, &w, plan);
+    if applied_idx.is_some() {
+        crate::spin::invalidate_vma_cache();
+    }
     unsafe { sc1(nr::CLOSE, plan) };
     count(if applied_idx.is_some() {
         proto::ctl::PLAN_APPLIED
@@ -880,6 +883,7 @@ pub fn try_cmplog(
 /// the trampolines' span that holds none is not the plan's). Nothing else is mapped: a page
 /// that was not patched, or was already put back, is left as it is.
 pub fn changing(a: u64, len: u64) {
+    crate::spin::invalidate_vma_cache();
     let lo = a & !(PAGE - 1);
     let hi = a.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
     for img in imgs().iter_mut() {
