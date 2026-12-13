@@ -364,6 +364,7 @@ impl Sup {
         self.refresh_pending(pid);
         if self.sproc(pid).sigfd & bit(sig) != 0 {
             // A signalfd of the process may now be readable: its waiters check again.
+            self.io.mark_sigfd(pid);
             let g = &self.ctl.io.gen;
             g.store(g.load(Relaxed) + 1, Relaxed);
         }

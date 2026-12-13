@@ -139,12 +139,17 @@ fn ppoll0(fds: u64, n: u64) -> i64 {
     }
 }
 
-fn first_fd(fds: u64, n: u64) -> i64 {
+fn first_fd_dir(fds: u64, n: u64) -> (i64, u64) {
     if fds == 0 || n == 0 {
-        -1
-    } else {
-        get::<i32>(fds).map_or(-1, |fd| fd as i64)
+        return (-1, proto::ctl::PARK_IN);
     }
+    let fd = get::<i32>(fds).map_or(-1, |fd| fd as i64);
+    if n == 1 && fd >= 0 {
+        if let Ok(ev) = get::<u16>(fds + 4) {
+            return (fd, proto::ctl::PARK_IN | ((ev as u64) << 32));
+        }
+    }
+    (fd, proto::ctl::PARK_IN)
 }
 
 /// poll(fds, n, timeout_ms) and ppoll(fds, n, tsp, sigmask, size).
@@ -175,7 +180,8 @@ pub fn poll(call: &mut dyn Call) -> i64 {
             Err(e) => return e,
         }
     };
-    let mut w = Waiter::new(first_fd(fds, n), proto::ctl::PARK_IN, call.nr());
+    let (fd0, dir) = first_fd_dir(fds, n);
+    let mut w = Waiter::new(fd0, dir, call.nr());
     w.nfds = n;
     let dl = timeout.map(|t| super::time::now().saturating_add(t));
     let r = super::sig::with_wait_mask(mask, || {
