@@ -273,13 +273,15 @@ impl Sup {
             }
         }
         let off = self.ctl.log_len.load(Relaxed);
-        self.ensure_log(off + REC_SIZE as u64);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                rec.as_bytes().as_ptr(),
-                self.log_base.add(off as usize),
-                REC_SIZE,
-            );
+        if self.ctl.config.log_discard == 0 {
+            self.ensure_log(off + REC_SIZE as u64);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rec.as_bytes().as_ptr(),
+                    self.log_base.add(off as usize),
+                    REC_SIZE,
+                );
+            }
         }
         self.ctl.log_len.store(off + REC_SIZE as u64, Relaxed);
         self.ctl
@@ -332,36 +334,42 @@ impl Sup {
     fn log_limit_verdict(&mut self) -> Verdict {
         let c = self.ctl;
         let all = c.log_len.load(Relaxed);
-        self.ensure_log(all);
-        let recs = unsafe {
-            std::slice::from_raw_parts(self.log_base, (all as usize / REC_SIZE) * REC_SIZE)
-        };
-        // Counted by (kind, nr), named once; an observation (`patina explain`'s replay) is not
-        // the run's.
-        let mut kinds: std::collections::HashMap<(u8, u32), u64> = Default::default();
-        let mut n = 0usize;
-        for r in recs.as_chunks::<REC_SIZE>().0 {
-            let r = Rec::from_bytes(r);
-            if r.kind != RecKind::Observe as u8 {
-                *kinds.entry((r.kind, r.nr)).or_default() += 1;
-                n += 1;
-            }
-        }
-        let len = (n * REC_SIZE) as u64;
-        let mut named: std::collections::BTreeMap<String, u64> = Default::default();
-        for ((kind, nr), v) in kinds {
-            let r = Rec {
-                kind,
-                nr,
-                ..Rec::from_bytes(&[0; REC_SIZE])
+        let (len, n, top) = if c.config.log_discard != 0 {
+            let len = all.saturating_sub(c.log_exempt.load(Relaxed));
+            (len, (len as usize) / REC_SIZE, String::new())
+        } else {
+            self.ensure_log(all);
+            let recs = unsafe {
+                std::slice::from_raw_parts(self.log_base, (all as usize / REC_SIZE) * REC_SIZE)
             };
-            *named.entry(record_kind(&r)).or_default() += v;
-        }
-        let top = named
-            .into_iter()
-            .max_by_key(|(k, v)| (*v, std::cmp::Reverse(k.clone())))
-            .map(|(k, v)| format!(", {}% {k}", v * 100 / n.max(1) as u64))
-            .unwrap_or_default();
+            // Counted by (kind, nr), named once; an observation (`patina explain`'s replay) is not
+            // the run's.
+            let mut kinds: std::collections::HashMap<(u8, u32), u64> = Default::default();
+            let mut n = 0usize;
+            for r in recs.as_chunks::<REC_SIZE>().0 {
+                let r = Rec::from_bytes(r);
+                if r.kind != RecKind::Observe as u8 {
+                    *kinds.entry((r.kind, r.nr)).or_default() += 1;
+                    n += 1;
+                }
+            }
+            let len = (n * REC_SIZE) as u64;
+            let mut named: std::collections::BTreeMap<String, u64> = Default::default();
+            for ((kind, nr), v) in kinds {
+                let r = Rec {
+                    kind,
+                    nr,
+                    ..Rec::from_bytes(&[0; REC_SIZE])
+                };
+                *named.entry(record_kind(&r)).or_default() += v;
+            }
+            let top = named
+                .into_iter()
+                .max_by_key(|(k, v)| (*v, std::cmp::Reverse(k.clone())))
+                .map(|(k, v)| format!(", {}% {k}", v * 100 / n.max(1) as u64))
+                .unwrap_or_default();
+            (len, n, top)
+        };
         let ops = (c.oplog_len.load(Relaxed) + c.opdata_len.load(Relaxed))
             .saturating_sub(c.log_exempt.load(Relaxed));
         let ops = if ops >= 1 << 20 {

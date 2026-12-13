@@ -394,6 +394,26 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
     if ts.traps & 1023 == 0 {
         crate::sup::outside_check();
     }
+    // Fast inline path for monotonic/realtime `clock_gettime` and `gettimeofday(tv, NULL)`:
+    // avoids `TrapCall`, `proto::row`, `sys::dispatch`, `hash_bufs`, and a second `guest::each`
+    // (`FAULT_JMP`), while emitting the exact bit-for-bit identical `Rec`, `out_hash`, and
+    // scheduling behavior.
+    let fast_nr = frame.nr();
+    if (fast_nr == nr::CLOCK_GETTIME || fast_nr == nr::GETTIMEOFDAY) && ctl().config.observe == 0 {
+        if let Some(arg0) = try_fast_clock(frame, ts, fast_nr) {
+            maybe_yield(ts);
+            crate::sys::sig::trap_exit(frame, Some((fast_nr, arg0)));
+            check_real_mask(frame_of(uc));
+            if view_valid {
+                keep_view_fresh(prev_seq, thread());
+            }
+            crate::compute::exit(thread());
+            let dt = crate::profile::now_ns().saturating_sub(t0);
+            crate::profile::record_sigsys(dt);
+            crate::profile::record_syscall(fast_nr, dt);
+            return;
+        }
+    }
     // The call's path buffers live in `ts.paths` until its record is written.
     let mut call = TrapCall::new(frame, ts);
     let nr = call.nr;
@@ -427,6 +447,61 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
     let dt = crate::profile::now_ns().saturating_sub(t0);
     crate::profile::record_sigsys(dt);
     crate::profile::record_syscall(nr, dt);
+}
+
+/// Inline fast path for `clock_gettime` (monotonic/boottime/realtime clocks) and
+/// `gettimeofday(tv, NULL)`. Returns `Some(arg0)` when handled (including `EFAULT`), or `None`
+/// to fall through to normal dispatch (CPU clocks, TAI, invalid clock IDs, non-NULL tz).
+#[inline]
+fn try_fast_clock(frame: &mut Frame, ts: &mut ThreadState, nr: u64) -> Option<u64> {
+    const NS: u64 = 1_000_000_000;
+    let a = frame.args();
+    let (ptr, val, rec_args) = if nr == nr::CLOCK_GETTIME {
+        let id = a[0] as i32 as i64;
+        let ns = match id {
+            1 | 4 | 6 | 7 | 9 => ctl().vclock_ns.load(Relaxed),
+            0 | 5 | 8 => crate::sys::time::realtime_ns(),
+            _ => return None,
+        };
+        (a[1], [ns / NS, ns % NS], [a[0], a[1], 0, 0, 0, 0])
+    } else {
+        // GETTIMEOFDAY: fast-path the common `tv != NULL, tz == NULL` case.
+        if a[0] == 0 || a[1] != 0 {
+            return None;
+        }
+        let ns = crate::sys::time::realtime_ns();
+        (a[0], [ns / NS, (ns % NS) / 1000], [a[0], 0, 0, 0, 0, 0])
+    };
+    ts.eff_class = proto::table::Class::Virt.code();
+    let (ret, out_hash) = match crate::guest::put(ptr, val) {
+        Ok(()) => {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&val[0].to_ne_bytes());
+            bytes[8..].copy_from_slice(&val[1].to_ne_bytes());
+            (0i64, crate::log::hash_inline(&bytes))
+        }
+        Err(e) => (e, 0),
+    };
+    #[cfg(not(patina_nolog))]
+    {
+        let c = ctl();
+        crate::log::append(&proto::rec::Rec {
+            seq: ts.seq,
+            vclock_ns: c.vclock_ns.load(Relaxed),
+            slot: ts.slot as u16,
+            kind: proto::RecKind::Trap as u8,
+            class: ts.eff_class,
+            nr: nr as u32,
+            args: rec_args,
+            ret,
+            out_hash,
+            in_hash: 0,
+        });
+    }
+    #[cfg(patina_nolog)]
+    let _ = (rec_args, out_hash);
+    frame.set_ret(ret);
+    Some(a[0])
 }
 
 fn frame_of<'a>(uc: *mut Frame) -> &'a Frame {
