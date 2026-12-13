@@ -864,7 +864,12 @@ impl Planner {
     ) -> Option<(File, [u64; REPLY_WORDS], u64, u32, u32)> {
         let f = File::open(base.with_extension("plan")).ok()?;
         let m = f.metadata().ok()?;
-        let ok = fs::read_to_string(base.with_extension("ok")).ok()?;
+        let ok_path = base.with_extension("ok");
+        let mut ok_file = File::open(&ok_path).ok()?;
+        let ok_mtime = ok_file.metadata().ok().and_then(|om| om.modified().ok());
+        let mut ok = String::new();
+        std::io::Read::read_to_string(&mut ok_file, &mut ok).ok()?;
+        drop(ok_file);
         let w: Vec<&str> = ok.split_whitespace().collect();
         let (hdr, counts, nc, nd) =
             header(&f, m.size(), sha, &self.build, img_cov, img_cmplog).ok()?;
@@ -880,12 +885,20 @@ impl Planner {
                 return None;
             }
             self.seal(base, &f, w[3]);
+        } else {
+            // The least recently used go first when the cache is full; throttle mtime touches
+            // to once per hour to avoid metadata write storms across sweep seeds.
+            let now = std::time::SystemTime::now();
+            let stale = ok_mtime
+                .and_then(|mt| now.duration_since(mt).ok())
+                .is_none_or(|age| age >= std::time::Duration::from_secs(3600));
+            if stale {
+                let _ = File::options()
+                    .append(true)
+                    .open(&ok_path)
+                    .and_then(|o| o.set_modified(now));
+            }
         }
-        // The least recently used go first when the cache is full.
-        let _ = File::options()
-            .append(true)
-            .open(base.with_extension("ok"))
-            .and_then(|o| o.set_modified(std::time::SystemTime::now()));
         Some((f, hdr, counts, nc, nd))
     }
 
