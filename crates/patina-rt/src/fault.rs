@@ -80,10 +80,26 @@ pub extern "C" fn on_fault(sig: i32, info: *mut SigInfo, uc: *mut Frame) {
     crate::spin::enter(thread(), Some(frame), false);
     crate::compute::enter(thread());
     let info: SigInfo = unsafe { core::ptr::read(info) };
+    let prev_seq = crate::state::ctl()
+        .seq
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let view_valid = crate::state::ctl()
+        .view
+        .seq
+        .load(core::sync::atomic::Ordering::Relaxed)
+        == prev_seq
+        && crate::state::ctl()
+            .view
+            .slot
+            .load(core::sync::atomic::Ordering::Relaxed)
+            == thread().slot as u64;
     for emu in EMULATORS {
         if emu(frame, sig, &info) {
             sig::trap_exit(frame, None);
             crate::entry::check_real_mask(frame);
+            if view_valid {
+                crate::entry::keep_view_fresh(prev_seq, thread());
+            }
             crate::compute::exit(thread());
             crate::spin::walk_go(thread(), frame);
             crate::profile::record_fault(crate::profile::now_ns().saturating_sub(t0));
