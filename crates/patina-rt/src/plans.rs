@@ -29,7 +29,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use proto::layout::{FD_PLAN, MMAP_FLOOR, PAGE, RT_BASE, RT_REGION_END};
 use proto::plan::*;
 
-pub const MAX_IMAGES: usize = 64;
+pub const MAX_IMAGES: usize = 256;
 
 /// One image with a plan, in this address space.
 #[derive(Clone, Copy)]
