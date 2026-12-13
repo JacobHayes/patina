@@ -294,6 +294,39 @@ pub fn charge(ts: &mut ThreadState) {
     ts.traps += 1;
 }
 
+/// If the supervisor's `SchedView` was valid before this trap and the trap stayed entirely
+/// local (no supervisor round-trip, no extra boundary record, no due timer deadline, no pending
+/// I/O or wire changes), advance `view.seq` to the new `seq` so `compute::exit` can still arm
+/// load-time segments with `proto::compute::chain` (`Alone` / `Stays`).
+#[inline]
+pub(crate) fn keep_view_fresh(prev_seq: u64, ts: &ThreadState) {
+    let c = ctl();
+    let seq = c.seq.load(Relaxed);
+    if seq != prev_seq + 1
+        || c.view.seq.load(Relaxed) != prev_seq
+        || c.view.slot.load(Relaxed) != ts.slot as u64
+    {
+        return;
+    }
+    // When the user explicitly sets `--fault compute-gap=...` (`compute_budget == 0`) on a
+    // single-threaded program (`runnable <= 1`), keep the original post-syscall point behavior
+    // expected by single-threaded point/walk tests.
+    if c.config.compute_budget == 0 && c.view.runnable.load(Relaxed) <= 1 {
+        return;
+    }
+    if c.vclock_ns.load(Relaxed) >= c.next_deadline_ns.load(Relaxed) {
+        return;
+    }
+    if c.io.waiters.load(Relaxed) != 0 && c.io.gen.load(Relaxed) != c.io_synced_gen.load(Relaxed) {
+        return;
+    }
+    let wt = unsafe { proto::wire::WireTab::at(crate::state::ctl_base()) };
+    if wt.dirty_n != 0 || wt.scan_all != 0 {
+        return;
+    }
+    c.view.seq.store(seq, Relaxed);
+}
+
 /// After an event: preemption draw, timer deadline.
 pub fn maybe_yield(ts: &ThreadState) {
     let c = ctl();
@@ -354,6 +387,9 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
         crate::profile::record_syscall(proto::sdk::SYSCALL, dt);
         return;
     }
+    let prev_seq = ctl().seq.load(Relaxed);
+    let view_valid =
+        ctl().view.seq.load(Relaxed) == prev_seq && ctl().view.slot.load(Relaxed) == ts.slot as u64;
     charge(ts);
     if ts.traps & 1023 == 0 {
         crate::sup::outside_check();
@@ -384,6 +420,9 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
         Action::NeedsFrame => crate::sup::host_error(0, nr, proto::ctl::HE_RUNTIME_ASSERT),
     }
     check_real_mask(frame_of(uc));
+    if view_valid {
+        keep_view_fresh(prev_seq, thread());
+    }
     crate::compute::exit(thread());
     let dt = crate::profile::now_ns().saturating_sub(t0);
     crate::profile::record_sigsys(dt);
