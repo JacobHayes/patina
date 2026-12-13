@@ -525,5 +525,19 @@ pub fn handle(call: &mut dyn Call) -> Action {
         }
         _ => return stop_here(call),
     };
+    if r >= 0
+        && matches!(
+            call.nr(),
+            nr::MMAP
+                | nr::MREMAP
+                | nr::MUNMAP
+                | nr::MPROTECT
+                | nr::PKEY_MPROTECT
+                | nr::SHMAT
+                | nr::SHMDT
+        )
+    {
+        crate::spin::invalidate_vma_cache();
+    }
     Action::Return(r)
 }
