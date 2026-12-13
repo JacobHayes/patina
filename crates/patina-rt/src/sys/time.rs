@@ -11,7 +11,7 @@ pub fn now() -> u64 {
 
 /// The realtime clock: virtual time from the epoch, plus the machine's offset (`clock-skew-ms`,
 /// `clock NAME`; 0 for main).
-fn realtime_ns() -> u64 {
+pub(crate) fn realtime_ns() -> u64 {
     let off = crate::state::clock_offset();
     crate::state::clock_read(off);
     (now() - VCLOCK_BOOT_NS + REALTIME_EPOCH_S * NS).saturating_add_signed(off)

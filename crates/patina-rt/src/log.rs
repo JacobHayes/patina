@@ -78,13 +78,15 @@ pub fn append(rec: &Rec) {
     if used + REC_SIZE as u64 > c.config.log_limit {
         crate::sup::log_limit();
     }
-    ensure(off + REC_SIZE as u64);
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            rec.as_bytes().as_ptr(),
-            (crate::state::log_base() + off) as *mut u8,
-            REC_SIZE,
-        );
+    if c.config.log_discard == 0 {
+        ensure(off + REC_SIZE as u64);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                rec.as_bytes().as_ptr(),
+                (crate::state::log_base() + off) as *mut u8,
+                REC_SIZE,
+            );
+        }
     }
     c.log_len.store(off + REC_SIZE as u64, Relaxed);
     c.log_hash
@@ -306,6 +308,21 @@ fn hash_bufs_lean(bufs: &[Out], args: &[u64; 6], ret: i64) -> u64 {
         }
     }
     h.finish()
+}
+
+/// Hash a small in-register output buffer identically to `hash_bufs` on a single `Len::Fixed`
+/// argument, avoiding a second `guest::each` / `FAULT_JMP` round-trip.
+#[inline]
+pub fn hash_inline(bytes: &[u8]) -> u64 {
+    if ctl().config.lean_log != 0 {
+        let mut h = LeanHasher::new();
+        h.update(bytes);
+        h.finish()
+    } else {
+        let mut h = Hasher::new();
+        h.update(bytes);
+        h.finish()
+    }
 }
 
 /// Hash the guest buffers described by `bufs` (output side: after the call).

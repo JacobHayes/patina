@@ -90,6 +90,10 @@ pub struct Config {
     /// Lean boundary logging (`--lean-log`): skip `log_paths` `Str` records and use a faster
     /// wide buffer hash while preserving `log_limit` semantics and determinism. 0: off, 1: on.
     pub lean_log: u64,
+    /// Discard `boundary.log` record bytes instead of writing them into `FD_LOG` while still
+    /// maintaining `log_len`, `log_limit` enforcement, and `log_hash` chaining. Only used by
+    /// ephemeral sweep/batch runs that will never inspect or persist `boundary.log`.
+    pub log_discard: u64,
 }
 
 /// The longest disk path, with its NUL.
@@ -177,6 +181,7 @@ impl Config {
             profile_cpu_interval: 0,
             coverage: 0,
             lean_log: 0,
+            log_discard: 0,
         }
     }
 }
