@@ -503,6 +503,9 @@ struct Export<'a, W: Write> {
     /// Each machine's disk (`work` of its `[machine.NAME]`; main's is `work`).
     machine_disk: Vec<String>,
     slot_machine: HashMap<u16, usize>,
+    /// Most recent `DEC_MACHINE_DOWN` boot number (1-based) per machine, used to match a
+    /// machine's `Op::CrashPoint` record even if `choose()` idle-jumped `vclock_ns` in between.
+    last_down_boot: HashMap<usize, u64>,
     machine: Option<usize>,
 }
 
@@ -570,6 +573,7 @@ impl<W: Write> Export<'_, W> {
             // [machine, boot, how, exit status or signal, processes killed, down ns].
             proto::ctl::DEC_MACHINE_DOWN => {
                 use proto::machine::*;
+                self.last_down_boot.insert(a[0] as usize, a[1] + 1);
                 l = Line::at("machine", k, r);
                 let (event, by) = match a[2] {
                     DOWN_KILL_SEED => ("kill", Some("seed")),
@@ -801,11 +805,26 @@ impl<W: Write> Export<'_, W> {
         // A machine's crash at its crash point: its point and what it lost are its
         // `downs` entry's (the run goes on; `machine` names it).
         if let Some(n) = self.machine.filter(|n| *n > 0) {
+            let down_boot = self.last_down_boot.get(&n).copied();
+            let t_ms = r.vclock_ns / 1_000_000;
             let d = self.result.as_ref().and_then(|v| {
-                v["machines"]["list"][n]["downs"]
-                    .as_array()?
-                    .iter()
-                    .find(|d| d["at_ms"] == r.vclock_ns / 1_000_000 && d["point"].is_u64())
+                let downs = v["machines"]["list"][n]["downs"].as_array()?;
+                down_boot
+                    .and_then(|b| {
+                        downs
+                            .iter()
+                            .find(|d| d["boot"].as_u64() == Some(b) && d["point"].is_u64())
+                    })
+                    .or_else(|| {
+                        downs
+                            .iter()
+                            .find(|d| d["at_ms"] == t_ms && d["point"].is_u64())
+                    })
+                    .or_else(|| {
+                        downs.iter().rev().find(|d| {
+                            d["point"].is_u64() && d["at_ms"].as_u64().is_some_and(|at| at <= t_ms)
+                        })
+                    })
                     .cloned()
             });
             if let Some(d) = d {
@@ -1206,6 +1225,7 @@ pub fn export(run: &Path, sel: &Select, out: impl Write) -> Res<()> {
         machines,
         machine_disk,
         slot_machine: HashMap::new(),
+        last_down_boot: HashMap::new(),
         machine: None,
     };
     let mut l = Line(format!("{{\"type\":\"header\",\"v\":{VERSION}"));
