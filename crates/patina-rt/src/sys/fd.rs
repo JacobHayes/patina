@@ -578,6 +578,7 @@ pub fn handle(call: &mut dyn Call) -> Action {
         nr::PREAD64 if proc().is_urandom(fd) => entropy(call, a1, a2),
         nr::READV | nr::PREADV | nr::PREADV2 if proc().is_urandom(fd) => readv_entropy(call),
         nr::CLOSE => {
+            let kind = proc().get_fd_kind(fd);
             let ino = crate::oplog::before_close(fd);
             let wire = super::inet::wire_idx(fd);
             let r = raw(call);
@@ -589,7 +590,11 @@ pub fn handle(call: &mut dyn Call) -> Action {
             }
             if r == 0 {
                 clear_marks(fd);
-                super::io::bump(); // the last close of an end changes its peer; locks are released
+                // Closing a known-plain regular file can only release flock/fcntl locks;
+                // skip bumping the global I/O generation when no thread is parked on a lock.
+                if kind != 1 || ctl().io.lock_waiters.load(Relaxed) != 0 {
+                    super::io::bump();
+                }
             } else if r != -e::EBADF {
                 proc().clear_fd_meta(fd);
             }

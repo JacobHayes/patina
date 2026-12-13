@@ -325,7 +325,7 @@ pub fn read(call: &mut dyn Call, fd: i64) -> i64 {
     }
     let Some(i) = idx(fd) else { return -e::EINVAL };
     let mask = mask_of(i);
-    let mut w = Waiter::new(fd, PARK_IN, call.nr());
+    let mut w = Waiter::new(fd, PARK_IN | proto::ctl::PARK_BROADCAST, call.nr());
     if flags & io::RWF_NOWAIT != 0 {
         w.nonblock = Some(true);
     }

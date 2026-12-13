@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 pub const MAGIC: u64 = 0x7461_705f_6c74_6321; // "!ctl_pat"
 #[cfg(not(feature = "profile"))]
-pub const LAYOUT_VERSION: u64 = 37;
+pub const LAYOUT_VERSION: u64 = 38;
 #[cfg(feature = "profile")]
-pub const LAYOUT_VERSION: u64 = 37 | (1 << 32);
+pub const LAYOUT_VERSION: u64 = 38 | (1 << 32);
 pub const MAX_THREADS: usize = 1024;
 
 /// `Ctl::sup_fast` capability bits published by the supervisor on each `reply`:
@@ -518,6 +518,9 @@ pub struct IoCtl {
     /// Threads parked on I/O (maintained by the supervisor). A thread that moves the
     /// generation while this is non-zero yields at the end of its call so they can re-attempt.
     pub waiters: AtomicU64,
+    /// Subset of `waiters` parked on file locks (`PARK_LOCK`), maintained by the supervisor.
+    /// Closing a known-plain regular file skips bumping `gen` when this is zero.
+    pub lock_waiters: AtomicU64,
     /// Parks sent (`Op::Park`).
     pub parks: AtomicU64,
     /// Attempts repeated after a park.
@@ -1122,6 +1125,9 @@ pub const PARK_IN: u64 = 1;
 pub const PARK_OUT: u64 = 2;
 pub const PARK_LOCK: u64 = 3;
 pub const PARK_OPEN: u64 = 4;
+/// Flag OR'd into `Park`'s `dir` argument to force conservative broadcast wakeup (e.g. signalfd).
+/// High bits `(dir >> 32) & 0xffff` carry the `pollfd.events` mask for single-fd `poll`/`ppoll`.
+pub const PARK_BROADCAST: u64 = 1 << 16;
 
 /// Decision code: timerfd expiry (args: [key, expirations added]).
 pub const DEC_TIMERFD: u32 = 0x101;
