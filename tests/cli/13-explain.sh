@@ -76,13 +76,14 @@ prun "$RUNS/pipe" --seed 1 -- /bin/sh -c 'echo one | cat'
 timeout 60 "$PATINA" inspect story "$RUNS/pipe" --full --format json >"$RUNS/pipe.story" || die "explain of a pipeline"
 "$PATINA" inspect events "$RUNS/pipe" --types sched >"$RUNS/pipe.sched"
 python3 -I -c 'import json,sys
-pids = {e["slot"]: e["pid"] for e in map(json.loads, open(sys.argv[2])) if e.get("op") == "Hello"}
+hellos = [(e["slot"], e["pid"]) for e in map(json.loads, open(sys.argv[2])) if e.get("op") == "Hello"]
+main_pid = next(p for s, p in hellos if s == 0)
 whos = {l["who"] for l in map(json.loads, open(sys.argv[1])) if l.get("who")}
 named = {w for w in whos if "/p" in w}
 assert named, whos
 for w in named:
     t, p = w.split("/p")
-    assert pids[int(t[1:])] == int(p) != pids[0], (w, pids)
+    assert (int(t[1:]), int(p)) in hellos and int(p) != main_pid, (w, hellos)
 print("pipeline actors:", sorted(whos))' "$RUNS/pipe.story" "$RUNS/pipe.sched" || die "process names in the story"
 # Again: the replay is reused (its result is not rewritten).
 m=$(stat -c %Y.%y "$r/explain/result.json")
