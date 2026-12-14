@@ -1007,9 +1007,21 @@ mod tests {
             s.add(i, pid + i as i32, pid, 0);
         }
         let mut p1 = [0i32; 2];
-        let mut p2 = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(p1.as_mut_ptr()) }, 0);
-        assert_eq!(unsafe { libc::pipe(p2.as_mut_ptr()) }, 0);
+        let mut s2 = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(p1.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // Use a UNIX socketpair for the EOF check so `shutdown(SHUT_WR)` delivers
+        // EOF immediately even if a parallel unit test concurrently calls `fork()`.
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    s2.as_mut_ptr(),
+                )
+            },
+            0
+        );
 
         assert_eq!(
             io.park(
@@ -1027,7 +1039,7 @@ mod tests {
                 &mut s,
                 c,
                 2,
-                [0, NO_DEADLINE, p2[0] as u64, PARK_IN, proto::nr::READ, 1],
+                [0, NO_DEADLINE, s2[0] as u64, PARK_IN, proto::nr::READ, 1],
                 100,
                 Some(MayPark::for_test(2)),
             ),
@@ -1037,7 +1049,7 @@ mod tests {
         assert_eq!(c.io.waiters.load(Relaxed), 2);
         assert_eq!(c.io.lock_waiters.load(Relaxed), 0);
 
-        // Unrelated generation bump: neither pipe is readable, neither wakes.
+        // Unrelated generation bump: neither fd is readable, neither wakes.
         bump(c);
         io.sync(&mut s, c);
         assert!(!s.is_runnable(1) && !s.is_runnable(2));
@@ -1052,9 +1064,8 @@ mod tests {
         assert!(!s.is_runnable(2));
         assert_eq!(c.io.waiters.load(Relaxed), 1);
 
-        // Closing write end of pipe 2 delivers POLLHUP (EOF): slot 2 wakes cleanly
-        // (proving the supervisor held no lingering reference to p2).
-        unsafe { libc::close(p2[1]) };
+        // Shutting down the peer write half delivers EOF (POLLIN | POLLRDHUP): slot 2 wakes cleanly.
+        assert_eq!(unsafe { libc::shutdown(s2[1], libc::SHUT_WR) }, 0);
         bump(c);
         io.sync(&mut s, c);
         assert!(s.is_runnable(2));
@@ -1063,7 +1074,8 @@ mod tests {
         unsafe {
             libc::close(p1[0]);
             libc::close(p1[1]);
-            libc::close(p2[0]);
+            libc::close(s2[0]);
+            libc::close(s2[1]);
         }
     }
 
@@ -1082,8 +1094,8 @@ mod tests {
         assert!(ep1 >= 0 && ep2 >= 0);
         let mut p1 = [0i32; 2];
         let mut p2 = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(p1.as_mut_ptr()) }, 0);
-        assert_eq!(unsafe { libc::pipe(p2.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe2(p1.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        assert_eq!(unsafe { libc::pipe2(p2.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
 
         // Register p1[0] with EPOLLET on ep1, p2[0] on ep2.
         let mut ev1 = libc::epoll_event {
