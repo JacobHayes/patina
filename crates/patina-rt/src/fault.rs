@@ -98,7 +98,13 @@ pub extern "C" fn on_fault(sig: i32, info: *mut SigInfo, uc: *mut Frame) {
             sig::trap_exit(frame, None);
             crate::entry::check_real_mask(frame);
             if view_valid {
-                crate::entry::keep_view_fresh(prev_seq, thread());
+                crate::entry::keep_view_fresh(
+                    prev_seq,
+                    crate::state::ctl()
+                        .next_deadline_ns
+                        .load(core::sync::atomic::Ordering::Relaxed),
+                    thread(),
+                );
             }
             crate::compute::exit(thread());
             crate::spin::walk_go(thread(), frame);

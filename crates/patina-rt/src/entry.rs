@@ -299,19 +299,22 @@ pub fn charge(ts: &mut ThreadState) {
 /// I/O or wire changes), advance `view.seq` to the new `seq` so `compute::exit` can still arm
 /// load-time segments with `proto::compute::chain` (`Alone` / `Stays`).
 #[inline]
-pub(crate) fn keep_view_fresh(prev_seq: u64, ts: &ThreadState) {
+pub(crate) fn keep_view_fresh(prev_seq: u64, prev_deadline: u64, ts: &ThreadState) {
     let c = ctl();
     let seq = c.seq.load(Relaxed);
     if seq != prev_seq + 1
         || c.view.seq.load(Relaxed) != prev_seq
         || c.view.slot.load(Relaxed) != ts.slot as u64
+        || c.next_deadline_ns.load(Relaxed) != prev_deadline
     {
         return;
     }
-    // When the user explicitly sets `--fault compute-gap=...` (`compute_budget == 0`) on a
-    // single-threaded program (`runnable <= 1`), keep the original post-syscall point behavior
-    // expected by single-threaded point/walk tests.
-    if c.config.compute_budget == 0 && c.view.runnable.load(Relaxed) <= 1 {
+    // At `compute_gap == 1` (point on every count, e.g. single-threaded interior/walk tests),
+    // preserve the post-syscall point so single-threaded tests observe points. Note: never gate
+    // on `compute_budget`, so naming a seed's drawn default gap produces the exact same digest.
+    if (c.config.compute_gap == 1 || c.config.compute_walk_forced != 0)
+        && c.view.runnable.load(Relaxed) <= 1
+    {
         return;
     }
     if c.vclock_ns.load(Relaxed) >= c.next_deadline_ns.load(Relaxed) {
@@ -388,6 +391,7 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
         return;
     }
     let prev_seq = ctl().seq.load(Relaxed);
+    let prev_deadline = ctl().next_deadline_ns.load(Relaxed);
     let view_valid =
         ctl().view.seq.load(Relaxed) == prev_seq && ctl().view.slot.load(Relaxed) == ts.slot as u64;
     charge(ts);
@@ -405,7 +409,7 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
             crate::sys::sig::trap_exit(frame, Some((fast_nr, arg0)));
             check_real_mask(frame_of(uc));
             if view_valid {
-                keep_view_fresh(prev_seq, thread());
+                keep_view_fresh(prev_seq, prev_deadline, thread());
             }
             crate::compute::exit(thread());
             let dt = crate::profile::now_ns().saturating_sub(t0);
@@ -441,7 +445,7 @@ pub extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut Frame) {
     }
     check_real_mask(frame_of(uc));
     if view_valid {
-        keep_view_fresh(prev_seq, thread());
+        keep_view_fresh(prev_seq, prev_deadline, thread());
     }
     crate::compute::exit(thread());
     let dt = crate::profile::now_ns().saturating_sub(t0);

@@ -94,6 +94,8 @@ pub struct Config {
     /// maintaining `log_len`, `log_limit` enforcement, and `log_hash` chaining. Only used by
     /// ephemeral sweep/batch runs that will never inspect or persist `boundary.log`.
     pub log_discard: u64,
+    /// Non-zero when `PATINA_TEST_COMPUTE_WALK` explicitly requested walks (test-only).
+    pub compute_walk_forced: u64,
 }
 
 /// The longest disk path, with its NUL.
@@ -182,6 +184,7 @@ impl Config {
             coverage: 0,
             lean_log: 0,
             log_discard: 0,
+            compute_walk_forced: 0,
         }
     }
 }
