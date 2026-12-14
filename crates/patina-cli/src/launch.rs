@@ -739,6 +739,76 @@ pub fn run_one_profiled(
     }
 }
 
+/// Like [`run_one`], executing in-process on a persistent [`BatchWorker`] (reusable sandbox,
+/// plan broker with warm `Planner.known`, memfds, and `ScanTab`) and optionally asking a
+/// persistent serving checker `server` directly.
+///
+/// When `bw.log_policy()` is [`LogPolicy::MemfdLazy`], the final boot's `boundary.log` is flushed
+/// to disk (cut if over `cut_over`) only when `flush_lazy_on_fail` is true and the run is kept
+/// (non-ok outcome or self-check failure). Passing runs write zero `boundary.log` bytes to disk.
+#[allow(clippy::too_many_arguments)]
+pub fn run_one_with_batch_worker(
+    o: &Opts,
+    out: &Path,
+    cpu: usize,
+    no_personality: bool,
+    bw: &mut BatchWorker,
+    server: Option<&crate::check::Server>,
+    flush_lazy_on_fail: bool,
+) -> Res<(RunEnd, serde_json::Value)> {
+    fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    if out.join("result.json").exists() || out.join("boot-1").exists() {
+        return Err(format!("{} already holds a run", out.display()));
+    }
+    crate::result::write_json(&out.join("run.json"), &crate::result::run_json(o)?)?;
+    let mut end = crate::launcher::boots::run_chain_with_batch_worker(
+        o,
+        Some(out),
+        cpu,
+        no_personality,
+        None,
+        bw,
+        crate::launcher::boots::CoverageMode::Full,
+        None,
+    )?;
+    let write = |end: &RunEnd| -> Res<serde_json::Value> {
+        let mut r = crate::result::result_json(end, &crate::result::classified(end));
+        r["signature"] = crate::signature::of(&r, out);
+        crate::result::write_json(&out.join("result.json"), &r)?;
+        Ok(r)
+    };
+    let ok = crate::result::classified(&end).outcome == crate::outcome::Outcome::Ok;
+    if let LogPolicy::MemfdLazy { cut_over, cut_keep } = bw.log_policy() {
+        let defect = end.self_check.as_ref().is_some_and(Result::is_err);
+        if flush_lazy_on_fail && (!ok || defect) && !o.cfg.observe && end.boots > 0 {
+            let last_bdir = out.join(crate::durability::check::boot_dir(end.boots - 1));
+            if !last_bdir.join("boundary.log").exists() {
+                crate::log::write_cut_bytes(&last_bdir, bw.boundary_log(), cut_over, cut_keep)?;
+            }
+        }
+    }
+    if o.cfg.check.is_some() {
+        end.check = Some(if ok {
+            crate::check::Verdict::pending()
+        } else {
+            crate::check::Verdict::not_run()
+        });
+    }
+    if o.cfg.check.is_some() && ok {
+        let _ = write(&end)?;
+        if let Some(c) = &o.cfg.check {
+            let v = crate::check::run_on(c, out, o.cfg.seed, end.verdict.exit_status, server);
+            if crate::sys::in_process_cancel() && crate::sys::term_signaled() {
+                // Stopped during check: leave `result.json` as `pending` (same as subprocess).
+                return Err("interrupted".into());
+            }
+            end.check = Some(v);
+        }
+    }
+    let r = write(&end)?;
+    Ok((end, r))
+}
+
 /// Where a boot starts: its number, `/in`, the boundary sequence number and
 /// virtual time it continues from, and its fault configuration.
 pub struct Start<'a> {
@@ -1572,6 +1642,28 @@ fn fd_size(fd: RawFd) -> u64 {
     }
 }
 
+/// How `boundary.log` is stored for disk-mode (`out: Some(dir)`) boots on a [`BatchWorker`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogPolicy {
+    /// Standard on-disk `boot-K/boundary.log` (used by `patina run`, `--keep all`, `--observe`,
+    /// `--crash-points`, or checkers that may read `boundary.log`).
+    #[default]
+    Disk,
+    /// Write `boundary.log` into the worker's reused memfd during each boot, then flush directly
+    /// to disk as a cut log (`boundary.log` head + `boundary.tail` + `boundary.cut`) when over
+    /// `cut_over` (or whole when `<= cut_over`). Produces byte-for-byte identical files to
+    /// `sweep::cut()` while avoiding multi-hundred-MiB NVMe write/read/truncate storms.
+    MemfdCut { cut_over: u64, cut_keep: u64 },
+    /// Write `boundary.log` into the worker's reused memfd during each boot; flush earlier boots
+    /// on crash-restart and flush the final boot only when the run is kept (non-ok or defect).
+    /// Passing single-boot runs write zero `boundary.log` bytes to disk.
+    MemfdLazy { cut_over: u64, cut_keep: u64 },
+    /// Do not materialize `boundary.log` bytes at all (`Config::log_discard = 1`), while still
+    /// computing the exact `log_hash`, `log_len`, and enforcing `log_limit`. Used by `Keep::None`
+    /// when no faults or log-reading checkers are active.
+    Discard,
+}
+
 /// Persistent per-worker state for `patina batch` (owned by one batch worker thread):
 /// - reusable `SandboxWorker` (including `--coverage`)
 /// - persistent plan `Broker` thread + socket pair
@@ -1589,6 +1681,7 @@ pub struct BatchWorker {
     log_file_cap: u64,
     last_log_len: usize,
     log_dirty: bool,
+    log_policy: LogPolicy,
     opmeta_fd: Option<OwnedFd>,
     opdata_fd: Option<OwnedFd>,
     sandbox_log_fd: Option<OwnedFd>,
@@ -1627,6 +1720,7 @@ impl BatchWorker {
             log_file_cap: 0,
             last_log_len: 0,
             log_dirty: false,
+            log_policy: LogPolicy::Disk,
             opmeta_fd: None,
             opdata_fd: None,
             sandbox_log_fd: None,
@@ -1654,6 +1748,20 @@ impl BatchWorker {
         } else {
             unsafe { std::slice::from_raw_parts(self.log_ptr, self.last_log_len) }
         }
+    }
+
+    pub fn log_policy(&self) -> LogPolicy {
+        self.log_policy
+    }
+
+    pub fn set_log_policy(&mut self, policy: LogPolicy) {
+        self.log_policy = policy;
+    }
+
+    /// Drop any cached `SandboxWorker` so the next boot builds a fresh rootfs layout (needed when
+    /// a sweep worker switches between `--cases` that carry different `--disk`/`--mount` settings).
+    pub fn reset_sandbox(&mut self) {
+        self.sandbox = None;
     }
 
     /// Slice of the worker's persistently mmapped coverage bitmap (`COVERAGE_SIZE` bytes).
@@ -1927,11 +2035,13 @@ fn run_boot_inner(
     let mut owned_stdout: Option<OwnedFd> = None;
     let mut owned_stderr: Option<OwnedFd> = None;
 
+    let effective_log_policy = if bdir_buf.is_none() || c.observe {
+        LogPolicy::Disk
+    } else {
+        bw.as_deref().map_or(LogPolicy::Disk, |w| w.log_policy)
+    };
     let (log_fd, opmeta_fd, opdata_fd, sandbox_log_fd, export_fd, stdin_fd, stdout_fd, stderr_fd) =
         if let Some(dir) = &bdir_buf {
-            if let Some(w) = bw.as_deref_mut() {
-                w.last_log_len = 0;
-            }
             fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
             let create = |name: &str| -> Res<File> {
                 OpenOptions::new()
@@ -1941,16 +2051,28 @@ fn run_boot_inner(
                     .open(dir.join(name))
                     .map_err(|e| format!("create {name}: {e}"))
             };
-            let log = create("boundary.log")?;
-            // Blocks allocated eagerly (`LOG_INIT` first, growing geometrically in `rt::log::grow` and
-            // `sup::ensure_log` up to `LOG_STEP`): a full filesystem fails here or at an extension,
-            // never as a store through the mapping.
-            let r = unsafe { libc::fallocate(log.as_raw_fd(), 0, 0, LOG_INIT as i64) };
-            if r != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EOPNOTSUPP) {
-                return Err(format!("boundary.log: {}", std::io::Error::last_os_error()));
-            }
-            log.set_len(LOG_INIT)
-                .map_err(|e| format!("boundary.log: {e}"))?;
+            let log_raw = if effective_log_policy != LogPolicy::Disk {
+                bw.as_deref_mut().unwrap().prepare_ephemeral_log()?
+            } else {
+                if let Some(w) = bw.as_deref_mut() {
+                    w.last_log_len = 0;
+                }
+                let log = create("boundary.log")?;
+                // Blocks allocated eagerly (`LOG_INIT` first, growing geometrically in `rt::log::grow` and
+                // `sup::ensure_log` up to `LOG_STEP`): a full filesystem fails here or at an extension,
+                // never as a store through the mapping.
+                let r = unsafe { libc::fallocate(log.as_raw_fd(), 0, 0, LOG_INIT as i64) };
+                if r != 0
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::EOPNOTSUPP)
+                {
+                    return Err(format!("boundary.log: {}", std::io::Error::last_os_error()));
+                }
+                log.set_len(LOG_INIT)
+                    .map_err(|e| format!("boundary.log: {e}"))?;
+                let raw = log.as_raw_fd();
+                disk_log = Some(log);
+                raw
+            };
             let opmeta = create("oplog.meta")?;
             let opdata = create("oplog.data")?;
             let stdin_fd = match &c.stdin {
@@ -1978,7 +2100,7 @@ fn run_boot_inner(
             let export = create("live.tree")?;
 
             let fds = (
-                log.as_raw_fd(),
+                log_raw,
                 opmeta.as_raw_fd(),
                 opdata.as_raw_fd(),
                 sandbox_log.as_raw_fd(),
@@ -1987,7 +2109,6 @@ fn run_boot_inner(
                 stdout_mem.as_raw_fd(),
                 stderr_mem.as_raw_fd(),
             );
-            disk_log = Some(log);
             disk_opmeta = Some(opmeta);
             disk_opdata = Some(opdata);
             disk_sandbox_log = Some(sandbox_log);
@@ -2154,6 +2275,9 @@ fn run_boot_inner(
     if !c.machines.is_empty() {
         cfg.machines = c.machines.len() as u64 + 1;
     }
+    if effective_log_policy == LogPolicy::Discard {
+        cfg.log_discard = 1;
+    }
     unsafe { Ctl::init(ctl_ptr as *mut Ctl, cfg) };
     // Seed carried ScanTab entries into the fresh control region (touching only the
     // active prefix so untouched pages are never faulted in).
@@ -2270,7 +2394,12 @@ fn run_boot_inner(
     // boots `start.k > 0` (`FD_RESTORE` carrying the encoded `Tree` archive via `SCM_RIGHTS`).
     // Set `PATINA_NO_SANDBOX_REUSE=1` to force cold sandbox spawn for parity tests.
     let has_worker_slot = bw.is_some() || legacy_worker.is_some();
+    // A worker started without `--disk` has no `/.patina/in` bind mount, whereas cold
+    // crash-restart (`start.k > 0`) adds `/.patina/in` before `/work`, shifting `/work`'s mount
+    // table index (and thus virtual `st_dev`). Require `start.k == 0 || c.disk.is_some()` so
+    // reused-worker boots match cold `patina replay` bit-for-bit on every `stat`/`fstat`.
     let reuse_eligible = has_worker_slot
+        && (start.k == 0 || c.disk.is_some())
         && c.machines.is_empty()
         && !no_personality
         && !perturb
@@ -2555,6 +2684,9 @@ fn run_boot_inner(
             }
             drop(persistent_guard);
             if waited == Waited::Terminated {
+                if crate::sys::in_process_cancel() {
+                    return Err("interrupted".into());
+                }
                 exit_terminated();
             }
             if timed_out {
@@ -2751,6 +2883,9 @@ fn run_boot_inner(
             drop(persistent_guard);
             if waited == Waited::Terminated {
                 // Stopped (a sweep interrupted): the sandbox is gone; no result is written.
+                if crate::sys::in_process_cancel() {
+                    return Err("interrupted".into());
+                }
                 exit_terminated();
             }
             if timed_out {
@@ -2932,18 +3067,19 @@ fn run_boot_inner(
         );
     }
     let log_len = ctl.log_len.load(Relaxed);
-    if let Some(dir) = &bdir_buf {
-        disk_log
-            .as_ref()
-            .unwrap()
-            .set_len(log_len)
+    if let (Some(dir), Some(f)) = (&bdir_buf, disk_log.as_ref()) {
+        f.set_len(log_len)
             .map_err(|e| format!("truncate boundary.log: {e}"))?;
         if c.observe {
             crate::log::take_observations(dir)?;
         }
     } else if let Some(w) = bw.as_deref_mut() {
-        let log_cap = ctl.log_cap.load(Relaxed);
-        w.finalize_ephemeral_log(log_len as usize, log_cap, timed_out || worker_dirty)?;
+        if effective_log_policy == LogPolicy::Discard {
+            w.last_log_len = 0;
+        } else {
+            let log_cap = ctl.log_cap.load(Relaxed);
+            w.finalize_ephemeral_log(log_len as usize, log_cap, timed_out || worker_dirty)?;
+        }
     }
     // Capture any newly scanned RO mappings into the worker's carried ScanTab.
     if use_scan_cache && !timed_out && !worker_dirty && verdict.class != "infra" {

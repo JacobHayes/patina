@@ -1324,10 +1324,48 @@ pub fn parse_profile_cpu(a: &Args) -> Res<Option<u64>> {
     Ok(Some(n))
 }
 
+/// Explicit case metadata passed by `patina sweep` when resolving per-case configs in-process
+/// (avoids mutating process-global `PATINA_CASE*` environment variables across worker threads).
+#[derive(Clone, Debug)]
+pub struct CaseOverride {
+    pub shown: String,
+    pub name: String,
+    pub id: String,
+    pub line: String,
+}
+
 pub fn resolve(a: &Args) -> Res<Config> {
     let c = resolve_any(a)?;
     if c.cmd.is_empty() {
         return Err("no command for main: give one after `--` or as [machine.main] run".into());
+    }
+    Ok(c)
+}
+
+/// Like [`resolve`], applying explicit sweep `--cases` metadata instead of reading
+/// `PATINA_CASE*` from the process environment.
+pub fn resolve_with_case(a: &Args, case: Option<&CaseOverride>) -> Res<Config> {
+    let mut c = resolve(a)?;
+    match case {
+        Some(ov) => {
+            c.case = Some(RunCase {
+                id: ov.id.clone(),
+                line: ov.line.clone(),
+            });
+            if let Some(k) = c.check.as_mut() {
+                k.case = Some(crate::check::Case {
+                    text: ov.shown.clone(),
+                    name: ov.name.clone(),
+                    id: Some(ov.id.clone()),
+                });
+            }
+        }
+        None => {
+            c.case = None;
+            if let Some(k) = c.check.as_mut() {
+                k.case = None;
+            }
+        }
     }
     Ok(c)
 }

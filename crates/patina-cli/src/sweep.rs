@@ -32,6 +32,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     INTERRUPTED.store(true, SeqCst);
+    crate::sys::signal_term();
 }
 
 /// The seeds of a sweep that names none.
@@ -671,15 +672,27 @@ enum Then {
 /// With `serve` (a serving checker), each worker keeps one checker server and lends it to the
 /// runs it starts; one that died or was killed for a bad answer is started again for the next
 /// run, and each is ended with its worker.
+type InProcFn<'a> = dyn Fn(
+        &Job,
+        usize,
+        &mut crate::launch::BatchWorker,
+        &mut Option<Option<usize>>,
+        Option<&crate::check::Server>,
+    ) -> Option<(Vec<u8>, Vec<u8>)>
+    + Sync
+    + 'a;
+
 fn pool(
     jobs: Vec<Job>,
     width: usize,
     child: &(dyn Fn(&Job) -> Command + Sync),
+    inproc: Option<&InProcFn<'_>>,
     serve: Option<&crate::check::Check>,
     mut event: impl FnMut(Option<Done>, usize, usize) -> Then,
 ) -> usize {
     let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
     let running: Mutex<Vec<i32>> = Mutex::new(vec![]);
+    let inproc_running = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     // Jobs taken from the queue whose event has not been handled (one may come back).
     let pending = AtomicUsize::new(0);
@@ -688,11 +701,20 @@ fn pool(
     let (tx, rx) = mpsc::channel::<Done>();
     std::thread::scope(|sc| {
         for w in 0..width {
-            let (tx, queue, running, stop, pending, now) =
-                (tx.clone(), &queue, &running, &stop, &pending, &now);
+            let (tx, queue, running, inproc_running, stop, pending, now) = (
+                tx.clone(),
+                &queue,
+                &running,
+                &inproc_running,
+                &stop,
+                &pending,
+                &now,
+            );
             let cpu = cpus[w * cpus.len() / width];
             sc.spawn(move || {
                 let mut server = Held(None);
+                let mut bw = inproc.map(|_| crate::launch::BatchWorker::new());
+                let mut last_case: Option<Option<usize>> = None;
                 loop {
                     if stop.load(SeqCst) || w >= now.load(SeqCst) {
                         return;
@@ -712,45 +734,58 @@ fn pool(
                         std::thread::sleep(Duration::from_millis(20));
                         continue;
                     };
-                    let mut cmd = child(&job);
                     if let (Some(c), Job::Run { .. }) = (serve, &job) {
                         if !server.0.as_mut().is_some_and(|s| s.alive()) {
                             // A run that finds no server starts its own, and says why it failed.
                             server = Held(crate::check::Server::start(c).ok());
                         }
-                        if let Some(s) = &server.0 {
+                    }
+                    let inproc_out = if let (Some(run_inproc), Some(worker)) = (inproc, bw.as_mut())
+                    {
+                        inproc_running.fetch_add(1, SeqCst);
+                        let res = run_inproc(&job, cpu, worker, &mut last_case, server.0.as_ref());
+                        inproc_running.fetch_sub(1, SeqCst);
+                        res
+                    } else {
+                        None
+                    };
+                    let (stdout, stderr) = if let Some(out) = inproc_out {
+                        out
+                    } else {
+                        let mut cmd = child(&job);
+                        if let (Some(s), Job::Run { .. }) = (&server.0, &job) {
                             s.lend(&mut cmd);
                         }
-                    }
-                    cmd.stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-                    unsafe {
-                        use std::os::unix::process::CommandExt;
-                        cmd.pre_exec(move || {
-                            // One CPU: the run's own pinning picks it (launch::default_cpu).
-                            let mut set: libc::cpu_set_t = std::mem::zeroed();
-                            libc::CPU_SET(cpu, &mut set);
-                            libc::sched_setaffinity(
-                                0,
-                                std::mem::size_of::<libc::cpu_set_t>(),
-                                &set,
-                            );
-                            Ok(())
-                        });
-                    }
-                    let (stdout, stderr) = match cmd.spawn() {
-                        Ok(c) => {
-                            let pid = c.id() as i32;
-                            running.lock().unwrap().push(pid);
-                            let o = c.wait_with_output();
-                            running.lock().unwrap().retain(|p| *p != pid);
-                            match o {
-                                Ok(o) => (o.stdout, o.stderr),
-                                Err(e) => (vec![], e.to_string().into_bytes()),
-                            }
+                        cmd.stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        unsafe {
+                            use std::os::unix::process::CommandExt;
+                            cmd.pre_exec(move || {
+                                // One CPU: the run's own pinning picks it (launch::default_cpu).
+                                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                                libc::CPU_SET(cpu, &mut set);
+                                libc::sched_setaffinity(
+                                    0,
+                                    std::mem::size_of::<libc::cpu_set_t>(),
+                                    &set,
+                                );
+                                Ok(())
+                            });
                         }
-                        Err(e) => (vec![], format!("spawn patina: {e}").into_bytes()),
+                        match cmd.spawn() {
+                            Ok(c) => {
+                                let pid = c.id() as i32;
+                                running.lock().unwrap().push(pid);
+                                let o = c.wait_with_output();
+                                running.lock().unwrap().retain(|p| *p != pid);
+                                match o {
+                                    Ok(o) => (o.stdout, o.stderr),
+                                    Err(e) => (vec![], e.to_string().into_bytes()),
+                                }
+                            }
+                            Err(e) => (vec![], format!("spawn patina: {e}").into_bytes()),
+                        }
                     };
                     // A server whose run did not get a verdict from it (an error: the run killed
                     // it; pending: the run was stopped while asking) is ended and reaped here, so
@@ -783,7 +818,7 @@ fn pool(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let got = d.is_some();
-            let n = running.lock().unwrap().len();
+            let n = running.lock().unwrap().len() + inproc_running.load(SeqCst);
             match event(d, n, now.load(SeqCst)) {
                 Then::Go => {}
                 Then::Stop => stop.store(true, SeqCst),
@@ -880,7 +915,9 @@ fn cut(dir: &Path, r: &serde_json::Value) -> bool {
                 .map(|m| m.len())
                 .unwrap_or(0)
         };
-        if size("boundary.log") > CUT_OVER {
+        if bdir.join("boundary.cut").is_file() {
+            cut = true;
+        } else if size("boundary.log") > CUT_OVER {
             cut |= crate::log::cut(&bdir, CUT_KEEP).is_ok();
         }
         if size("oplog.meta") + size("oplog.data") > CUT_OVER {
@@ -1355,6 +1392,189 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         c
     };
 
+    // Pre-resolve base Opts once per case (or once for the sweep) so worker threads execute
+    // `Job::Run` in-process on persistent `BatchWorker` instances (reusing `SandboxWorker`,
+    // `PersistentBroker`/`Planner.known`, `ScanTab`, and memfds) without per-seed subprocess
+    // spawns or re-hashing the guest binary on every seed.
+    let use_inproc =
+        !crate::profile::enabled() && std::env::var_os("PATINA_NO_SWEEP_BATCH").is_none();
+    let resolve_base = |case: Option<usize>| -> Res<crate::config::Opts> {
+        let mut argv: Vec<String> = vec!["--seed".into(), "1".into()];
+        argv.extend(pass.iter().cloned());
+        if let (Some(i), Some(cs)) = (case, &cases) {
+            for (f, v) in &cs[i].flags {
+                argv.push(f.to_string());
+                argv.push(v.clone());
+            }
+        }
+        argv.push("--".into());
+        argv.extend(cmd_of(case).iter().cloned());
+        let parsed = crate::cli::parse(crate::cli::Cmd::Run, &argv)?;
+        let case_ov = match (case, &cases) {
+            (Some(i), Some(cs)) => Some(crate::config::CaseOverride {
+                shown: cs[i].shown.clone(),
+                name: cs[i].dir.clone(),
+                id: cs[i].id.clone(),
+                line: cs[i].text.clone(),
+            }),
+            _ => None,
+        };
+        let c = crate::config::resolve_with_case(&parsed, case_ov.as_ref())?;
+        let o = c.opts()?;
+        crate::launch::preflight(&o)?;
+        Ok(o)
+    };
+    let pre_single: Option<Res<crate::config::Opts>> =
+        (use_inproc && cases.is_none()).then(|| resolve_base(None));
+    let pre_cases: Vec<Res<crate::config::Opts>> = if use_inproc {
+        match &cases {
+            Some(cs) => (0..cs.len()).map(|i| resolve_base(Some(i))).collect(),
+            None => vec![],
+        }
+    } else {
+        vec![]
+    };
+    let crash_faults_for = |point: &Option<report::Point>| -> Vec<String> {
+        if kind.is_none() {
+            return vec![];
+        }
+        let at = |s: &str| format!("@{s}");
+        match point {
+            Some(p) if p.n2 > 0 => vec![
+                format!("crash-at={}@{}", p.n, p.machine),
+                format!("crash-at={}@{}", p.n2, p.machine2),
+            ],
+            Some(p) if p.n > 0 && !p.machine.is_empty() => {
+                let others: Vec<&str> = scope_machines
+                    .iter()
+                    .filter(|n| **n != p.machine)
+                    .map(String::as_str)
+                    .collect();
+                let mut v = vec![format!("crash-at={}{}", p.n, at(&p.machine))];
+                if pairs.is_some() {
+                    v.push(format!("crash-permille=0@{}", others.join(",")));
+                }
+                v
+            }
+            Some(p) if p.n > 0 => vec![format!("crash-at={}", p.n)],
+            _ => vec![format!(
+                "crash-permille=0{}",
+                scope.as_deref().map(at).unwrap_or_default()
+            )],
+        }
+    };
+    let log_policy_for = |o: &crate::config::Opts| -> crate::launch::LogPolicy {
+        if o.cfg.observe || kind.is_some() || keep == Keep::All {
+            return crate::launch::LogPolicy::Disk;
+        }
+        if keep == Keep::None {
+            if o.cfg
+                .check
+                .as_ref()
+                .is_some_and(crate::check::reads_boundary_log)
+            {
+                return crate::launch::LogPolicy::Disk;
+            }
+            if o.cfg.fault_classes.is_empty()
+                && o.cfg.faults.is_empty()
+                && o.cfg.machines.is_empty()
+            {
+                return crate::launch::LogPolicy::Discard;
+            }
+            return crate::launch::LogPolicy::MemfdLazy {
+                cut_over: CUT_OVER,
+                cut_keep: CUT_KEEP,
+            };
+        }
+        // Keep::Fail:
+        if let Some(c) = o.cfg.check.as_ref() {
+            if crate::check::reads_boundary_log(c) {
+                crate::launch::LogPolicy::Disk
+            } else {
+                crate::launch::LogPolicy::MemfdCut {
+                    cut_over: CUT_OVER,
+                    cut_keep: CUT_KEEP,
+                }
+            }
+        } else {
+            crate::launch::LogPolicy::MemfdLazy {
+                cut_over: CUT_OVER,
+                cut_keep: CUT_KEEP,
+            }
+        }
+    };
+    let inproc_runner = |job: &Job,
+                         cpu: usize,
+                         bw: &mut crate::launch::BatchWorker,
+                         last_case: &mut Option<Option<usize>>,
+                         server: Option<&crate::check::Server>|
+     -> Option<(Vec<u8>, Vec<u8>)> {
+        let Job::Run {
+            seed,
+            case,
+            dir,
+            point,
+        } = job
+        else {
+            return None;
+        };
+        let base = match case {
+            Some(i) => pre_cases.get(*i)?,
+            None => pre_single.as_ref()?,
+        };
+        let base = match base {
+            Ok(o) => o,
+            Err(e) => {
+                let v = error_json(Outcome::Error, "usage", e);
+                return Some((serde_json::to_vec(&v).unwrap_or_default(), vec![]));
+            }
+        };
+        let cf = crash_faults_for(point);
+        let o = match base.for_batch_with_overrides(
+            *seed,
+            &[],
+            &[],
+            &cf,
+            &std::collections::BTreeMap::new(),
+            None,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                let v = error_json(Outcome::Error, "usage", &e);
+                return Some((serde_json::to_vec(&v).unwrap_or_default(), vec![]));
+            }
+        };
+        // Different `--cases` may carry different `--disk`/`--mount` layouts: drop any cached
+        // `SandboxWorker` when switching cases while keeping `PersistentBroker`/`Planner.known`.
+        if *last_case != Some(*case) {
+            bw.reset_sandbox();
+            *last_case = Some(*case);
+        }
+        bw.set_log_policy(log_policy_for(&o));
+        let flush_lazy_on_fail = keep != Keep::None;
+        match crate::launch::run_one_with_batch_worker(
+            &o,
+            dir,
+            cpu,
+            false,
+            bw,
+            server,
+            flush_lazy_on_fail,
+        ) {
+            Ok((_, r)) => Some((serde_json::to_vec(&r).unwrap_or_default(), vec![])),
+            Err(e) => {
+                if INTERRUPTED.load(SeqCst) {
+                    Some((vec![], vec![]))
+                } else {
+                    let v = error_json(Outcome::Internal, "internal", &e);
+                    Some((serde_json::to_vec(&v).unwrap_or_default(), e.into_bytes()))
+                }
+            }
+        }
+    };
+    let inproc_opt: Option<&InProcFn<'_>> = use_inproc.then_some(&inproc_runner);
+
+    crate::sys::enable_in_process_cancel();
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -1426,7 +1646,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     let mut not_started = if st.stopped.is_some() {
         jobs.len()
     } else {
-        pool(jobs, width, &child, serve, |d, running, now| {
+        pool(jobs, width, &child, inproc_opt, serve, |d, running, now| {
             st.event(d, running, now)
         })
     };
@@ -1592,9 +1812,14 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             not_started = if st.stopped.is_some() {
                 children.len()
             } else {
-                pool(children, st.width, &child, serve, |d, running, now| {
-                    st.event(d, running, now)
-                })
+                pool(
+                    children,
+                    st.width,
+                    &child,
+                    inproc_opt,
+                    serve,
+                    |d, running, now| st.event(d, running, now),
+                )
             };
             st.flush(true);
         }
@@ -1650,7 +1875,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
                 "sweep: replaying the first seed of {}",
                 report::count(replays.len(), "finding")
             ));
-            pool(replays, st.width, &child, None, |d, _, _| {
+            pool(replays, st.width, &child, None, None, |d, _, _| {
                 if let Some(d) = d {
                     replayed(d);
                 }

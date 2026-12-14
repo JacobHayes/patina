@@ -68,28 +68,61 @@ pub fn pidfd_open(pid: i32) -> io::Result<i32> {
 /// readable, so every later wait sees it. Whoever waits on a sandbox or a checker then ends it,
 /// waits until its processes are gone, and exits (`exit_terminated`): patina never leaves a
 /// process behind when it is stopped. Installed on first use.
-pub fn term_fd() -> i32 {
-    static FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    static WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static TERM_FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+static TERM_WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static IN_PROCESS_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERM_SIGNALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn init_term_pipe(install_sigterm: bool) -> i32 {
     extern "C" fn on_term(_: libc::c_int) {
-        let fd = WRITE.load(std::sync::atomic::Ordering::Relaxed);
-        if fd >= 0 {
-            unsafe { libc::write(fd, b"t".as_ptr().cast(), 1) };
-        }
+        signal_term();
     }
-    *FD.get_or_init(|| unsafe {
+    *TERM_FD.get_or_init(|| unsafe {
         let mut p = [-1i32; 2];
         if libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) != 0 {
             return -1;
         }
-        WRITE.store(p[1], std::sync::atomic::Ordering::Relaxed);
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_term as *const () as libc::sighandler_t;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        TERM_WRITE.store(p[1], std::sync::atomic::Ordering::Relaxed);
+        if install_sigterm {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_term as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        }
         p[0]
     })
+}
+
+pub fn term_fd() -> i32 {
+    init_term_pipe(!IN_PROCESS_CANCEL.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Enable cooperative in-process cancellation (used by `patina sweep` when running jobs on
+/// worker threads instead of spawning a child `patina run` per seed): initializes `term_fd()`
+/// without installing the default `SIGTERM` handler (the caller's handler calls `signal_term()`),
+/// and lets `launch`/`check` kill their child processes and return cleanly instead of calling
+/// `std::process::exit`.
+pub fn enable_in_process_cancel() {
+    IN_PROCESS_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = init_term_pipe(false);
+}
+
+/// Wake all in-flight `wait_fd` / `wait_fd_out` calls as `Waited::Terminated`. Async-signal-safe.
+pub fn signal_term() {
+    TERM_SIGNALED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let fd = TERM_WRITE.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        unsafe { libc::write(fd, b"t".as_ptr().cast(), 1) };
+    }
+}
+
+pub fn in_process_cancel() -> bool {
+    IN_PROCESS_CANCEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn term_signaled() -> bool {
+    TERM_SIGNALED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Exit as SIGTERM asked, once what this process started is gone.
