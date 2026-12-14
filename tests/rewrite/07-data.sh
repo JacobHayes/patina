@@ -10,7 +10,7 @@ die() { echo "FAIL: $*"; exit 1; }
 G=$(realpath "$PATINA_GUESTS")
 o=$RUNS/07-data
 rm -rf "${o:?}" && mkdir -p "$o"
-export XDG_CACHE_HOME=$o/cache
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$o/cache}"
 "$PATINA" run --seed 1 --out "$o/run" --mount "$G":/guest:copy --env LD_PRELOAD=/guest/librw-data.so -- /bin/true >"$o.txt" 2>&1 || true
 r=$o/run/result.json
 oc=$(jq -r .outcome "$r" 2>/dev/null || echo none)

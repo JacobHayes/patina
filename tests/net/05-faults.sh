@@ -39,8 +39,9 @@ pair blackout net-blackout=5000+10000 partition partitioned
 grep -h 'application timeout\|tick 05' "$o/blackout-on/boot-1/stdout"
 # net-reset is drawn once per connection, so its attribution counts connections, and no
 # connection is reset twice: at 1000 per mille, injected never exceeds eligible.
-for s in $(seq 1 20); do run "$o/rate-$s" "$s" --fault net-reset-permille=1000 -- /guest/sockets all >/dev/null; done
-python3 -I - "$o"/rate-*/result.json <<'PY' || exit 1
+"$PATINA" sweep --seeds 1..20 -j 4 --keep all --out "$o/rate" --fault net-reset-permille=1000 \
+    --mount "$PATINA_GUESTS":/guest:copy -- /guest/sockets all >/dev/null 2>&1 || true
+python3 -I - "$o"/rate/seed-*/result.json <<'PY' || exit 1
 import json, sys
 inj = elig = 0
 for p in sys.argv[1:]:

@@ -33,7 +33,7 @@ F=$G/rw-fid
 o=$RUNS/03-fidelity
 rm -rf "${o:?}"
 mkdir -p "$o"
-export XDG_CACHE_HOME=$o/cache
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$o/cache}"
 pts() { # OUT SEED ARGS...: one run under; must end ok
     r=$1 s=$2; shift 2
     "$PATINA" run --seed "$s" --out "$r" -- "$@" >/dev/null 2>&1 || true

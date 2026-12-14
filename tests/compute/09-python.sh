@@ -39,8 +39,8 @@ sw() { # NAME N [options] -- PROG...: a sweep of seeds 1-N into $o/NAME
 n=40; [ "${CHECK_TIER:-}" != quick ] || n=10
 sw stock $n -- $PY "$PC" cache 200
 grep -q "^outcomes: ok $n\$" "$o/stock.txt" || die "b. stock: $(grep outcomes "$o/stock.txt")"
-sw cache 40 $CP "$PC" cache 200
-grep -q '^outcomes: failure' "$o/cache.txt" || die "b. compute points: $(grep outcomes "$o/cache.txt")"
+sw cache 40 --max-findings 1 $CP "$PC" cache 200
+grep -q '^outcomes:.*failure' "$o/cache.txt" || die "b. compute points: $(grep outcomes "$o/cache.txt")"
 grep -q 'replayed: identical' "$o/cache.txt" || die "b. the first failing seed does not replay: $(grep -A1 '^failure' "$o/cache.txt")"
 grep -q "^compute points: $PY (lines)" "$o/cache.txt" || die "b. no compute line naming $PY: $(grep 'compute points' "$o/cache.txt")"
 echo "b. stock: $(grep outcomes "$o/stock.txt"); compute points: $(grep outcomes "$o/cache.txt"), $(grep -m1 'first: seed' "$o/cache.txt" | sed 's/^ *//')"

@@ -11,19 +11,22 @@ for seed in 1; do
     echo "  PIDs printed per run: $(grep -oE '(pid|child|a|b|ppid|last)=[0-9]+' "$o/v$seed/run-0/boot-1/stdout" | wc -l), all identical over 3 runs"
     [ "$(tail -1 "$o/v$seed/run-0/boot-1/stdout")" = ok ] || die "seed $seed: the guest did not finish"
 done
-for batch in "1 2 3"; do
+for batch in "2 3"; do
     for seed in $batch; do (run_ok "$o/s$seed" "$seed" /guest/fork-exec) & done
     wait
 done
-for seed in 1 2 3; do
-    [ "$(field "$o/s$seed/result.json" outcome)" = ok ] || die "seed $seed: not ok"
-    field "$o/s$seed/result.json" digest
-done >"$o/digests.txt"
+{
+    field "$o/v1/run-0/result.json" digest
+    for seed in 2 3; do
+        [ "$(field "$o/s$seed/result.json" outcome)" = ok ] || die "seed $seed: not ok"
+        field "$o/s$seed/result.json" digest
+    done
+} >"$o/digests.txt"
 n=$(sort -u "$o/digests.txt" | wc -l)
 echo "distinct digests over seeds 1-3: $n"
 [ "$n" -ge 2 ] || die "only $n distinct digests over 3 seeds"
-n=$(for seed in 1 2 3; do grep '^tree' "$o/s$seed/boot-1/stdout" | sha256sum; done | sort -u | wc -l)
+n=$(for d in "$o/v1/run-0" "$o/s2" "$o/s3"; do grep '^tree' "$d/boot-1/stdout" | sha256sum; done | sort -u | wc -l)
 echo "distinct fork-tree orders over seeds 1-3: $n"
-echo "W7 $(counts "$o/s1")"
+echo "W7 $(counts "$o/v1/run-0")"
 no_leftovers "$o"
 echo "no process of these runs left"

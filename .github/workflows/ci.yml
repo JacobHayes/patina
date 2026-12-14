@@ -25,6 +25,7 @@ env:
   CARGO_TERM_COLOR: never
   # The runner has four cores.
   CHECK_SLOTS: "4"
+  CARGO_BUILD_JOBS: "4"
   # The check's output and guest cache (./check), outside target/: Swatinem/rust-cache saves and
   # restores all of target/, and a stale copy of the read-only guests restored with it makes the
   # guests' own cache fail to restore over it.
@@ -42,9 +43,8 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libsqlite3-dev libssl-dev
           # tests/debug drives patina debug with gdb (and skips without it).
-          sudo apt-get install -y -qq --no-install-recommends gdb
+          sudo apt-get install -y -qq --no-install-recommends libsqlite3-dev libssl-dev gdb
       - uses: ./.github/actions/setup-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
@@ -66,9 +66,11 @@ jobs:
       - name: Build the guests
         run: |
           [ ! -d "$PATINA_CHECK_DIR/guests" ] || find "$PATINA_CHECK_DIR/guests" -mindepth 2 -maxdepth 2 -exec touch -h {} +
-          # The Rust guests build offline.
-          cargo fetch --locked --manifest-path tests/guests/fjall-harness/Cargo.toml
-          cargo fetch --locked --manifest-path tests/guests/tokio-mt/Cargo.toml
+          # Only fetch Rust guest crates when the exact guest cache missed (the builds are offline).
+          if [ "${{ steps.guests.outputs.cache-hit }}" != "true" ]; then
+            cargo fetch --locked --manifest-path tests/guests/fjall-harness/Cargo.toml
+            cargo fetch --locked --manifest-path tests/guests/tokio-mt/Cargo.toml
+          fi
           mise exec -- bash tests/guests.sh
       - if: always() && steps.guests.outputs.cache-matched-key != steps.guests.outputs.cache-primary-key
         uses: actions/cache/save@v6
@@ -94,9 +96,8 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libsqlite3-dev libssl-dev
           # tests/debug drives patina debug with gdb (and skips without it).
-          sudo apt-get install -y -qq --no-install-recommends gdb
+          sudo apt-get install -y -qq --no-install-recommends libsqlite3-dev libssl-dev gdb
       - uses: ./.github/actions/setup-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
@@ -115,9 +116,10 @@ jobs:
       - name: Build the guests
         run: |
           [ ! -d "$PATINA_CHECK_DIR/guests" ] || find "$PATINA_CHECK_DIR/guests" -mindepth 2 -maxdepth 2 -exec touch -h {} +
-          # The Rust guests build offline.
-          cargo fetch --locked --manifest-path tests/guests/fjall-harness/Cargo.toml
-          cargo fetch --locked --manifest-path tests/guests/tokio-mt/Cargo.toml
+          if [ "${{ steps.guests.outputs.cache-hit }}" != "true" ]; then
+            cargo fetch --locked --manifest-path tests/guests/fjall-harness/Cargo.toml
+            cargo fetch --locked --manifest-path tests/guests/tokio-mt/Cargo.toml
+          fi
           mise exec -- bash tests/guests.sh
       - if: always() && steps.guests.outputs.cache-matched-key != steps.guests.outputs.cache-primary-key
         uses: actions/cache/save@v6

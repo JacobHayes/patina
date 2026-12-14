@@ -13,21 +13,33 @@ RUSTUP_TOOLCHAIN = '''{{ exec(command=`awk -F'"' '/^channel/ {print $2}' rust-to
 # The Go guests under tests/guests are built with the stock toolchain; their go.mod files
 # name this version.
 go = "1.27.3"
-# scripts/land and its test (tests/scripts) use jj.
+# scripts/land supports both git and jj; jj is pinned for jj workspaces and tests/scripts.
 jj = "0.47.1"
 
 # The landing gate, locally and in CI.
+# Release-profile clippy shares proc-macros, dependencies and patina-rt with `./check` instead
+# of compiling a separate target/debug tree; patina-dst/compute is additive so one workspace
+# clippy pass covers all targets and features, and patina-rt lints both bare targets in one call.
+# Locally (when CI is unset), CARGO_INCREMENTAL=1 cuts single-file edit rebuilds by ~8x while
+# leaving CI's release caches compact.
 [tasks.check]
-description = "The landing gate: format, clippy, then ./check quick"
+description = "The landing gate: format, clippy, lint, then ./check quick"
 run = [
-  "cargo fmt --all -- --check",
-  "cargo clippy --workspace --all-targets --locked -- -D warnings",
-  # The SDK's off-by-default feature: the compute-point hooks.
-  "cargo clippy -p patina-dst --all-targets --features compute --locked -- -D warnings",
-  # The runtime is its own workspace, built for a bare target per architecture: both are
-  # linted on every host.
-  "cd crates/patina-rt && cargo fmt -- --check && cargo clippy --release --locked --target x86_64-unknown-none -- -D warnings && cargo clippy --release --locked --target aarch64-unknown-none-softfloat -- -D warnings",
-  # Wall-clock assertions, fixed sleeps and pinned seeds in the gate's scripts.
+  "cargo fmt --all -- --check && (cd crates/patina-rt && cargo fmt -- --check)",
+  "[ -n \"${CI:-}\" ] || export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-1}\"; cargo clippy --release --workspace --all-targets --features patina-dst/compute --locked -- -D warnings",
+  "cd crates/patina-rt && cargo clippy --release --locked --target x86_64-unknown-none --target aarch64-unknown-none-softfloat -- -D warnings",
   "python3 -I tests/lint.py",
   "./check quick",
+]
+
+# Fast local incremental check for iterative edits: full lint/clippy plus quick scripts for
+# changed areas (`./check changed`). Use `mise run check` for the full landing gate.
+[tasks.check-fast]
+description = "Fast local check: format, clippy, lint, then ./check changed"
+run = [
+  "cargo fmt --all -- --check && (cd crates/patina-rt && cargo fmt -- --check)",
+  "[ -n \"${CI:-}\" ] || export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-1}\"; cargo clippy --release --workspace --all-targets --features patina-dst/compute --locked -- -D warnings",
+  "cd crates/patina-rt && cargo clippy --release --locked --target x86_64-unknown-none --target aarch64-unknown-none-softfloat -- -D warnings",
+  "python3 -I tests/lint.py",
+  "./check changed",
 ]

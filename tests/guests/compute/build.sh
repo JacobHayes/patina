@@ -68,28 +68,52 @@ fi
 cp="-g -pthread -fsanitize-coverage=trace-pc,trace-loads,trace-stores -fno-sanitize-link-runtime"
 hook=$root/sdk/c/patina_compute.c
 g=$root/tests/guests
-clang -O1 $cp -o "$out/races" "$here/races.c" "$hook"
-clang -O1 -g -pthread -o "$out/races-stock" "$here/races.c"
-clang -O2 $cp -o "$out/pool" "$here/pool.c" "$hook"
-clang -O1 -g -pthread -o "$out/pool-stock" "$here/pool.c"
-clang -O2 $cp -o "$out/spinpoints" "$g/threads/spinpoints.c" "$hook"
-clang -O2 $cp -o "$out/spinwait" "$g/costs/spinwait.c" "$hook"
-clang -O2 $cp -o "$out/cellpoke" "$here/cellpoke.c" "$hook"
-clang -O2 $cp -o "$out/loop" "$here/loop.c" "$hook"
-clang -O2 -g -o "$out/loop-stock" "$here/loop.c"
-clang -O2 $cp -o "$out/mixed" "$here/mixed.c" "$hook"
-clang -O2 $cp -o "$out/deadline" "$here/deadline.c" "$hook"
-clang -O2 -g -o "$out/deadline-stock" "$here/deadline.c"
+# Compile the hook object once per compiler/mode instead of once per binary, and check every
+# background compiler's exit status.
+obj=$PATINA_BUILD_DIR/compute-hooks-$$
+mkdir -p "$obj"
+trap 'rm -rf "${obj:?}"' EXIT
+pids=""
+bg() { "$@" & pids="$pids $!"; }
+flush() { for _p in $pids; do wait "$_p"; done; pids=""; }
+
+bg clang -O2 -g -pthread -c -o "$obj/hook-clang.o" "$hook"
+bg clang -O2 -g -pthread -fPIC -c -o "$obj/hook-clang-pic.o" "$hook"
+bg clang++ -O2 -g -pthread -c -x c++ -o "$obj/hook-clangxx.o" "$hook"
+bg gcc -O2 -c -o "$obj/hook-gcc.o" "$hook"
+flush
+bg g++ -O2 -g -pthread -c -x c++ -o "$obj/hook-gxx.o" "$hook"
+bg g++ -O2 -g -pthread -fPIC -c -x c++ -o "$obj/hook-gxx-pic.o" "$hook"
+flush
+
 gp="-g -pthread -fsanitize-coverage=trace-pc"
-gcc -O2 -c -o "$out/hook-gcc.o" "$hook"
-gcc -O1 $gp -o "$out/races-gcc" "$here/races.c" "$out/hook-gcc.o"
-rm "$out/hook-gcc.o"
-gcc -O2 $gp -o "$out/pool-gcc" "$here/pool.c" "$hook"
-clang++ -O2 $cp -o "$out/cxx" "$here/cxx.cc" -x c++ "$hook"
-g++ -O2 $gp -o "$out/cxx-gcc" "$here/cxx.cc" -x c++ "$hook"
-clang -O2 $cp -fPIC -shared -DLIB=comp -o "$out/libcomp.so" "$here/shlib-lib.c" "$hook"
-g++ -O2 $gp -fPIC -shared -DLIB=compdl -o "$out/libcompdl.so" -x c++ "$here/shlib-lib.c" "$hook"
-clang -O2 -g -pthread -fPIC -shared -DLIB=plain -o "$out/libplain.so" "$here/shlib-lib.c"
+# Batch independent C/C++ compiles in small bounded waves (at most 4 at once).
+bg clang -O1 $cp -o "$out/races" "$here/races.c" "$obj/hook-clang.o"
+bg clang -O1 -g -pthread -o "$out/races-stock" "$here/races.c"
+bg clang -O2 $cp -o "$out/pool" "$here/pool.c" "$obj/hook-clang.o"
+bg clang -O1 -g -pthread -o "$out/pool-stock" "$here/pool.c"
+flush
+bg clang -O2 $cp -o "$out/spinpoints" "$g/threads/spinpoints.c" "$obj/hook-clang.o"
+bg clang -O2 $cp -o "$out/spinwait" "$g/costs/spinwait.c" "$obj/hook-clang.o"
+bg clang -O2 $cp -o "$out/cellpoke" "$here/cellpoke.c" "$obj/hook-clang.o"
+bg clang -O2 $cp -o "$out/loop" "$here/loop.c" "$obj/hook-clang.o"
+flush
+bg clang -O2 -g -o "$out/loop-stock" "$here/loop.c"
+bg clang -O2 $cp -o "$out/mixed" "$here/mixed.c" "$obj/hook-clang.o"
+bg clang -O2 $cp -o "$out/deadline" "$here/deadline.c" "$obj/hook-clang.o"
+bg clang -O2 -g -o "$out/deadline-stock" "$here/deadline.c"
+flush
+bg gcc -O1 $gp -o "$out/races-gcc" "$here/races.c" "$obj/hook-gcc.o"
+# pool-gcc compiles $hook directly under $gp to keep exercising gcc's no_sanitize_coverage attribute.
+bg gcc -O2 $gp -o "$out/pool-gcc" "$here/pool.c" "$hook"
+bg clang++ -O2 $cp -o "$out/cxx" "$here/cxx.cc" "$obj/hook-clangxx.o"
+bg g++ -O2 $gp -o "$out/cxx-gcc" "$here/cxx.cc" "$obj/hook-gxx.o"
+flush
+bg clang -O2 $cp -fPIC -shared -DLIB=comp -o "$out/libcomp.so" "$here/shlib-lib.c" "$obj/hook-clang-pic.o"
+bg g++ -O2 $gp -fPIC -shared -DLIB=compdl -o "$out/libcompdl.so" -x c++ "$here/shlib-lib.c" -x none "$obj/hook-gxx-pic.o"
+bg clang -O2 -g -pthread -fPIC -shared -DLIB=plain -o "$out/libplain.so" "$here/shlib-lib.c"
+flush
 link="-L$out -Wl,-rpath,\$ORIGIN -lcomp -lplain -ldl"
-clang -O2 $cp -o "$out/shlib" "$here/shlib.c" "$hook" $link
-clang -O2 -g -o "$out/shlib-stock" "$here/shlib.c" $link
+bg clang -O2 $cp -o "$out/shlib" "$here/shlib.c" "$obj/hook-clang.o" $link
+bg clang -O2 -g -o "$out/shlib-stock" "$here/shlib.c" $link
+flush
