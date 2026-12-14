@@ -1156,7 +1156,8 @@ mod tests {
         // EPOLLET edge on ep1 was NOT consumed by supervisor's nested epoll_wait!
         let mut out = libc::epoll_event { events: 0, u64: 0 };
         assert_eq!(unsafe { libc::epoll_wait(ep1, &mut out, 1, 0) }, 1);
-        assert_eq!(out.u64, 11);
+        let got = out.u64;
+        assert_eq!(got, 11);
 
         // Signalfd wakeup for pid wakes remaining ep2 waiter even without kernel readiness.
         io.mark_sigfd(pid);

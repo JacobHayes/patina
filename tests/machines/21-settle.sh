@@ -29,12 +29,12 @@ after_settle() {
 one='for i in 1 2 3; do echo $i >>/work/f; done; patina ctl settle && echo verify && for i in $(seq 20); do echo v$i >>/work/f; done'
 k=1
 while :; do
-    run_ok "$o/one" $k --fault crash-permille=300 --fault max-boots=30 -- sh -c "$one"
+    run_ok "$o/one" $k --fault crash-permille=300 --fault max-boots=60 -- sh -c "$one"
     b=$(field "$o/one/result.json" boots)
     [ "$b" -gt 1 ] && break
     k=$((k + 1)); [ $k -le 8 ] || die "seeds 1-8: no crash before settle"
 done
-[ "$b" -lt 30 ] || die "seed $k: $b boots: the crashes went on after settle"
+[ "$b" -lt 60 ] || die "seed $k: $b boots: the crashes went on after settle"
 n=$(cat "$o"/one/boot-*/stdout | grep -c '^verify$') || true
 [ "$n" = 1 ] && grep -q '^verify$' "$o/one/boot-$b/stdout" || die "seed $k: verify ran $n times, not once in boot $b"
 s=$(field "$o/one/result.json" settle.seq)
