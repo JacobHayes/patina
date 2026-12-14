@@ -181,6 +181,9 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         p.push_startup("preflight", "launcher", t0);
     }
 
+    // Raise soft RLIMIT_NOFILE up to min(rlim_max, 65536) before spawning worker threads.
+    crate::sys::raise_nofile_soft_limit(crate::sys::WORKER_NOFILE_TARGET);
+
     // Warm runtime file, sandbox static caches, and rewrite planner ONCE.
     let t0 = crate::profile::stamp();
     let _ = crate::launch::rt_file().map_err(internal)?;

@@ -1503,77 +1503,9 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             }
         }
     };
-    let inproc_runner = |job: &Job,
-                         cpu: usize,
-                         bw: &mut crate::launch::BatchWorker,
-                         last_case: &mut Option<Option<usize>>,
-                         server: Option<&crate::check::Server>|
-     -> Option<(Vec<u8>, Vec<u8>)> {
-        let Job::Run {
-            seed,
-            case,
-            dir,
-            point,
-        } = job
-        else {
-            return None;
-        };
-        let base = match case {
-            Some(i) => pre_cases.get(*i)?,
-            None => pre_single.as_ref()?,
-        };
-        let base = match base {
-            Ok(o) => o,
-            Err(e) => {
-                let v = error_json(Outcome::Error, "usage", e);
-                return Some((serde_json::to_vec(&v).unwrap_or_default(), vec![]));
-            }
-        };
-        let cf = crash_faults_for(point);
-        let o = match base.for_batch_with_overrides(
-            *seed,
-            &[],
-            &[],
-            &cf,
-            &std::collections::BTreeMap::new(),
-            None,
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                let v = error_json(Outcome::Error, "usage", &e);
-                return Some((serde_json::to_vec(&v).unwrap_or_default(), vec![]));
-            }
-        };
-        // Different `--cases` may carry different `--disk`/`--mount` layouts: drop any cached
-        // `SandboxWorker` when switching cases while keeping `PersistentBroker`/`Planner.known`.
-        if *last_case != Some(*case) {
-            bw.reset_sandbox();
-            *last_case = Some(*case);
-        }
-        bw.set_log_policy(log_policy_for(&o));
-        let flush_lazy_on_fail = keep != Keep::None;
-        match crate::launch::run_one_with_batch_worker(
-            &o,
-            dir,
-            cpu,
-            false,
-            bw,
-            server,
-            flush_lazy_on_fail,
-        ) {
-            Ok((_, r)) => Some((serde_json::to_vec(&r).unwrap_or_default(), vec![])),
-            Err(e) => {
-                if INTERRUPTED.load(SeqCst) {
-                    Some((vec![], vec![]))
-                } else {
-                    let v = error_json(Outcome::Internal, "internal", &e);
-                    Some((serde_json::to_vec(&v).unwrap_or_default(), e.into_bytes()))
-                }
-            }
-        }
-    };
-    let inproc_opt: Option<&InProcFn<'_>> = use_inproc.then_some(&inproc_runner);
-
+    if use_inproc {
+        crate::sys::raise_nofile_soft_limit(crate::sys::WORKER_NOFILE_TARGET);
+    }
     crate::sys::enable_in_process_cancel();
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
@@ -1621,24 +1553,124 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             report::bytes(st.run_bytes)
         )));
     }
-    // With load-time points, the plans of each program and the libraries it names, made
-    // once here on the sweep's width before its runs start, each pinned to one CPU, find them
-    // in the plan cache (a run that meets a file not planned yet waits for the one that plans
-    // it: `rewrite::cache`).
-    if todo > 0 && !planned.is_empty() {
+    // With load-time points, warm and keep a shared `Planner` per `(coverage, cmplog, filter)`
+    // (all sharing one `known` FD cache) so all in-process `BatchWorker` threads reuse a single
+    // read-only `.plan` FD per ELF image (`O(#images)` instead of `O(jobs * #images)`) and never
+    // re-run `warm_all` on every seed.
+    type PlanKey = (bool, bool, Option<String>);
+    let mut shared_planners: std::collections::BTreeMap<PlanKey, crate::rewrite::cache::Planner> =
+        std::collections::BTreeMap::new();
+    if (todo > 0 || (use_inproc && kind.is_some())) && !planned.is_empty() {
         let build = crate::result::build().map_err(error)?;
         let threads = width.min(crate::rewrite::default_threads());
+        let mut root_planner: Option<crate::rewrite::cache::Planner> = None;
         for (key, coverage, cmplog, filter_spec) in &planned {
-            let filter = match filter_spec.as_deref() {
-                Some(spec) => crate::rewrite::cache::CoverageFilter::parse(spec),
-                None => crate::rewrite::cache::CoverageFilter::default_sut_only(),
-            };
-            let p = crate::rewrite::cache::Planner::new_with_coverage(build, threads, *coverage)
-                .with_cmplog(*cmplog)
-                .with_coverage_filter(filter);
-            crate::rewrite::cache::warm_all(&p, &programs[key].host);
+            let plan_key = (*coverage, *cmplog, filter_spec.clone());
+            let p = shared_planners.entry(plan_key).or_insert_with(|| {
+                let filter = match filter_spec.as_deref() {
+                    Some(spec) => crate::rewrite::cache::CoverageFilter::parse(spec),
+                    None => crate::rewrite::cache::CoverageFilter::default_sut_only(),
+                };
+                match &root_planner {
+                    Some(root) => root.session_with_config(*coverage, *cmplog, filter),
+                    None => {
+                        let created = crate::rewrite::cache::Planner::new_with_coverage(
+                            build, threads, *coverage,
+                        )
+                        .with_cmplog(*cmplog)
+                        .with_coverage_filter(filter);
+                        root_planner = Some(created.session());
+                        created
+                    }
+                }
+            });
+            if todo > 0 || kind.is_some() {
+                crate::rewrite::cache::warm_all(p, &programs[key].host);
+            }
+        }
+        if !use_inproc {
+            shared_planners.clear();
         }
     }
+    let inproc_runner = |job: &Job,
+                         cpu: usize,
+                         bw: &mut crate::launch::BatchWorker,
+                         last_case: &mut Option<Option<usize>>,
+                         server: Option<&crate::check::Server>|
+     -> Option<(Vec<u8>, Vec<u8>)> {
+        let Job::Run {
+            seed,
+            case,
+            dir,
+            point,
+        } = job
+        else {
+            return None;
+        };
+        let base = match case {
+            Some(i) => pre_cases.get(*i)?,
+            None => pre_single.as_ref()?,
+        };
+        let base = match base {
+            Ok(o) => o,
+            Err(e) => {
+                let v = error_json(Outcome::Error, "usage", e);
+                return Some((serde_json::to_vec(&v).unwrap_or_default(), vec![]));
+            }
+        };
+        let cf = crash_faults_for(point);
+        let o = match base.for_batch_with_overrides(
+            *seed,
+            &[],
+            &[],
+            &cf,
+            &std::collections::BTreeMap::new(),
+            None,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                let v = error_json(Outcome::Error, "usage", &e);
+                return Some((serde_json::to_vec(&v).unwrap_or_default(), vec![]));
+            }
+        };
+        // Different `--cases` may carry different `--disk`/`--mount` layouts: drop any cached
+        // `SandboxWorker` when switching cases while keeping `PersistentBroker`/shared `Planner`.
+        if *last_case != Some(*case) {
+            bw.reset_sandbox();
+            *last_case = Some(*case);
+        }
+        bw.set_log_policy(log_policy_for(&o));
+        let flush_lazy_on_fail = keep != Keep::None;
+        let shared_planner = o
+            .cfg
+            .preempt
+            .points()
+            .then(|| {
+                shared_planners.get(&(o.cfg.coverage, o.cfg.cmplog, o.cfg.coverage_filter.clone()))
+            })
+            .flatten();
+        match crate::launch::run_one_with_batch_worker(
+            &o,
+            dir,
+            cpu,
+            false,
+            shared_planner,
+            bw,
+            server,
+            flush_lazy_on_fail,
+        ) {
+            Ok((_, r)) => Some((serde_json::to_vec(&r).unwrap_or_default(), vec![])),
+            Err(e) => {
+                if INTERRUPTED.load(SeqCst) {
+                    Some((vec![], vec![]))
+                } else {
+                    let v = error_json(Outcome::Internal, "internal", &e);
+                    Some((serde_json::to_vec(&v).unwrap_or_default(), e.into_bytes()))
+                }
+            }
+        }
+    };
+    let inproc_opt: Option<&InProcFn<'_>> = use_inproc.then_some(&inproc_runner);
     let serve = cfg.check.as_ref().filter(|k| k.serve);
     // Runs judged again count as finished runs: pruned or cut by --keep, their findings
     // toward --max-findings, which may stop the sweep before it starts a run.

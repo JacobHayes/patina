@@ -140,7 +140,7 @@ impl Broker {
                 let answer = planner.answer(&file, off, &path);
                 busy.store(0, std::sync::atomic::Ordering::Relaxed);
                 match answer {
-                    Ok((w, plan)) => reply(fd, &w, plan.as_ref()),
+                    Ok((w, plan)) => reply(fd, &w, plan.as_deref()),
                     Err(e) => {
                         eprintln!("patina: plan of {path}: {e}");
                         w[R_STATUS] = (-(libc::EIO as i64)) as u64;

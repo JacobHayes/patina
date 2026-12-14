@@ -762,6 +762,7 @@ pub fn run_one_with_batch_worker(
     out: &Path,
     cpu: usize,
     no_personality: bool,
+    shared_planner: Option<&crate::launcher::plans::Planner>,
     bw: &mut BatchWorker,
     server: Option<&crate::check::Server>,
     flush_lazy_on_fail: bool,
@@ -776,7 +777,7 @@ pub fn run_one_with_batch_worker(
         Some(out),
         cpu,
         no_personality,
-        None,
+        shared_planner,
         bw,
         crate::launcher::boots::CoverageMode::Full,
         None,
@@ -1470,7 +1471,7 @@ impl PersistentBroker {
                     };
                     let mut p = st.phase.lock().unwrap();
                     if p.planner.is_some() {
-                        reply_plan(fd, &reply_data.0, reply_data.1.as_ref());
+                        reply_plan(fd, &reply_data.0, reply_data.1.as_deref());
                     }
                     p.busy = false;
                     st.idle.notify_all();
