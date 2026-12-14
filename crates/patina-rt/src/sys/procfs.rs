@@ -220,8 +220,7 @@ fn maps_line(w: &mut W, line: &[u8]) -> bool {
         let id = super::fs::ident(dev, real_ino);
         let is_host_or_ro = match path::mount_of(dev) {
             Some(m) => {
-                m.class == path::MountClass::HostRo
-                    || (m.class == path::MountClass::Tmpfs && m.ro)
+                m.class == path::MountClass::HostRo || (m.class == path::MountClass::Tmpfs && m.ro)
             }
             None => ma != 0,
         };

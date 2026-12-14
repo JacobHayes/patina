@@ -1171,7 +1171,13 @@ fn mount_tmpfs_at(path: &str, size: u64) -> Res<()> {
             "open",
         )?;
         let fs = at(libc::syscall(NR_FSOPEN, c"tmpfs".as_ptr(), 1u32), "fsopen")?;
-        for (k, v) in [("mode", "0755".to_string()), ("size", size.to_string())] {
+        // Source "tmpfs", as every other tmpfs the sandbox mounts: the runtime tells the
+        // sandbox's own tmpfs from a host tmpfs bound in by it (`path::read_mounts`).
+        for (k, v) in [
+            ("source", "tmpfs".to_string()),
+            ("mode", "0755".to_string()),
+            ("size", size.to_string()),
+        ] {
             let (k, v) = (c(k), c(&v));
             sys(
                 libc::syscall(
