@@ -3,7 +3,7 @@
 #     after a machine crash part way, the next boot keeps the synced records and fills the
 #     rest (kept + written fill the disk), the operation log's self-check passes and the run
 #     replays identically; a machine's own disk-mb, a range, is drawn per seed within it.
-#@ tier=quick budget=10 slots=0.5
+#@ tier=quick budget=10 slots=1.5
 . "$(dirname "$0")/lib/common.inc"
 o=$RUNS/24-disk-full
 mkdir -p "$o"
@@ -19,8 +19,11 @@ go() {
 full() { sed -n 's/^full after //p' "$1"; }
 kept() { sed -n 's/^kept //p' "$1"; }
 
-go "$o/a" --seed 1 -- python3 /guest/diskfull.py
-go "$o/b" --seed 1 -- python3 /guest/diskfull.py
+go "$o/a" --seed 1 -- python3 /guest/diskfull.py &
+p_a=$!
+go "$o/b" --seed 1 -- python3 /guest/diskfull.py &
+p_b=$!
+wait "$p_a" "$p_b"
 n=$(full "$o/a/boot-1/stdout")
 [ "$n" -gt 0 ] && [ "$n" -le "$records" ] || die "filled $n records of $records"
 [ "$(field "$o/a/result.json" digest)" = "$(field "$o/b/result.json" digest)" ] || die "two runs of seed 1 differ"
@@ -36,10 +39,13 @@ grep -q '^identical' "$o/c-replay.txt" || die "replay: $(head -1 "$o/c-replay.tx
 
 # A machine's own disk, drawn per seed from a range within the run's.
 printf '[run]\ndisk-mb = 4\n\n[machine.a]\nrun = ["python3", "/guest/diskfull.py"]\ndisk-mb = "1..4"\n' >"$o/machine.toml"
-sizes=
 for s in 1 2 3 4 5 6; do
     rm -rf "${o:?}/n$s"
-    timeout 600 "$PATINA" run --seed $s --config "$o/machine.toml" --out "$o/n$s" --mount "$PATINA_GUESTS":/guest -- python3 /guest/diskfull.py 1 >/dev/null 2>&1 || true
+    timeout 600 "$PATINA" run --seed $s --config "$o/machine.toml" --out "$o/n$s" --mount "$PATINA_GUESTS":/guest -- python3 /guest/diskfull.py 1 >/dev/null 2>&1 &
+done
+wait || true
+sizes=
+for s in 1 2 3 4 5 6; do
     r=$(full "$o/n$s/machine/a/boot-1/stdout")
     [ -n "$r" ] && [ "$r" -ge 1 ] && [ "$r" -le "$records" ] || die "seed $s: machine a filled ${r:-nothing}"
     sizes="$sizes $r"
