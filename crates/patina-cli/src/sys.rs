@@ -64,6 +64,58 @@ pub fn pidfd_open(pid: i32) -> io::Result<i32> {
     cvt(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) }).map(|r| r as i32)
 }
 
+/// Default soft `RLIMIT_NOFILE` target for in-process multi-worker commands (`patina sweep`,
+/// `patina batch`) so high `-j` worker pools with pipes, sockets, memfds, and shared `.plan`
+/// descriptors do not trip Linux's default 1024 soft limit.
+pub const WORKER_NOFILE_TARGET: u64 = 65_536;
+
+/// Best-effort raise of this process's soft `RLIMIT_NOFILE` up to `min(rlim_max, target)`.
+///
+/// Never lowers `rlim_cur` when it is already at least `want` (or `RLIM_INFINITY`). Returns the
+/// active soft limit when `getrlimit` succeeds, or `None` otherwise.
+///
+/// Determinism-safe: sandboxes raise their own soft `RLIMIT_NOFILE` to `rlim_max`
+/// (`sandbox::Worker`) and `patina-rt` virtualizes guest `RLIMIT_NOFILE` (`fdlim`).
+/// Compute the new soft `RLIMIT_NOFILE` value if raising `cur` toward `min(max, target)` is
+/// needed; returns `None` when `cur` is already at least `min(max, target)` (never lowers).
+fn nofile_raise_target(
+    cur: libc::rlim_t,
+    max: libc::rlim_t,
+    target: libc::rlim_t,
+) -> Option<libc::rlim_t> {
+    let want = if max == libc::RLIM_INFINITY {
+        target
+    } else {
+        max.min(target)
+    };
+    if cur == libc::RLIM_INFINITY || cur >= want {
+        return None;
+    }
+    Some(want)
+}
+
+pub fn raise_nofile_soft_limit(target: libc::rlim_t) -> Option<libc::rlim_t> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    let Some(want) = nofile_raise_target(lim.rlim_cur, lim.rlim_max, target) else {
+        return Some(lim.rlim_cur);
+    };
+    let new = libc::rlimit {
+        rlim_cur: want,
+        rlim_max: lim.rlim_max,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } == 0 {
+        Some(want)
+    } else {
+        Some(lim.rlim_cur)
+    }
+}
+
 /// SIGTERM (a sweep stopping its runs) as a descriptor: once the signal came it stays
 /// readable, so every later wait sees it. Whoever waits on a sandbox or a checker then ends it,
 /// waits until its processes are gone, and exits (`exit_terminated`): patina never leaves a
@@ -206,4 +258,49 @@ pub fn write_fd(fd: i32, data: &[u8]) -> io::Result<()> {
         off += r as usize;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nofile_raise_target_respects_bounds_and_never_lowers() {
+        assert_eq!(nofile_raise_target(1024, 524_288, 65_536), Some(65_536));
+        assert_eq!(nofile_raise_target(1024, 4096, 65_536), Some(4096));
+        assert_eq!(nofile_raise_target(65_536, 524_288, 65_536), None);
+        assert_eq!(nofile_raise_target(131_072, 524_288, 65_536), None);
+        assert_eq!(
+            nofile_raise_target(1024, libc::RLIM_INFINITY, 65_536),
+            Some(65_536)
+        );
+        assert_eq!(
+            nofile_raise_target(libc::RLIM_INFINITY, libc::RLIM_INFINITY, 65_536),
+            None
+        );
+    }
+
+    #[test]
+    fn raise_nofile_soft_limit_never_lowers_live_limit() {
+        let mut before = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+            0
+        );
+        let got = raise_nofile_soft_limit(1).expect("getrlimit works");
+        assert_eq!(got, before.rlim_cur);
+        let mut after = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) },
+            0
+        );
+        assert_eq!(after.rlim_cur, before.rlim_cur);
+        assert_eq!(after.rlim_max, before.rlim_max);
+    }
 }

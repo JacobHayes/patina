@@ -239,6 +239,11 @@ pub struct Planner {
     par: Par,
     notice: Arc<Notice>,
     known: KnownPlans,
+    /// True for per-run views created via `session()` / `session_with_config()` from a shared
+    /// pre-warmed `Planner` (`patina sweep`, `patina batch`). Entries already present in `known`
+    /// were warmed before the run (or by an earlier run), so hitting `known` reports `cache: "hit"`
+    /// rather than attributing the earlier `"made"`/`"rebuilt"` build to every subsequent run.
+    is_session: bool,
     /// Files the runtime asked for, in the order first asked.
     reported: Mutex<Vec<ImageReport>>,
     seen: Mutex<std::collections::HashSet<(Key, bool, bool)>>,
@@ -731,6 +736,7 @@ impl Planner {
                 done: Condvar::new(),
             }),
             known: Arc::new(Mutex::new(HashMap::new())),
+            is_session: false,
             reported: Mutex::new(vec![]),
             seen: Mutex::new(Default::default()),
         }
@@ -753,15 +759,29 @@ impl Planner {
     /// A per-run view sharing the in-memory plan lookup cache (`known`), with isolated
     /// `reported` and `seen` state so concurrent or sequential runs never mix image reports.
     pub fn session(&self) -> Planner {
+        self.session_with_config(self.coverage, self.cmplog, self.filter.clone())
+    }
+
+    /// A view sharing the in-memory plan lookup cache (`known`) and parallel planning budget
+    /// (`par`/`notice`) with different coverage/cmplog/filter settings (e.g. heterogeneous
+    /// `patina sweep --cases` entries). Since `known` is keyed by `(Key, img_cov, img_cmplog)`,
+    /// images with identical effective flags share a single read-only `.plan` FD across all cases.
+    pub fn session_with_config(
+        &self,
+        coverage: bool,
+        cmplog: bool,
+        filter: CoverageFilter,
+    ) -> Planner {
         Planner {
             dir: self.dir.clone(),
             build: self.build.clone(),
-            coverage: self.coverage,
-            cmplog: self.cmplog,
-            filter: self.filter.clone(),
+            coverage,
+            cmplog,
+            filter,
             par: self.par.clone(),
             notice: Arc::clone(&self.notice),
             known: Arc::clone(&self.known),
+            is_session: true,
             reported: Mutex::new(vec![]),
             seen: Mutex::new(Default::default()),
         }
@@ -1191,22 +1211,53 @@ impl Planner {
         let img_cov = self.coverage && matched;
         let img_cmplog = self.cmplog && matched;
         let k = (key(&m), img_cov, img_cmplog);
+        let as_hit = |mut e: Entry| -> Entry {
+            if self.is_session {
+                if let Entry::Plan { report, .. } = &mut e {
+                    report.cache = "hit";
+                    report.ms = 0;
+                }
+            }
+            e
+        };
         if let Some(e) = self.known.lock().unwrap().get(&k) {
-            return Ok((k, e.clone()));
+            return Ok((k, as_hit(e.clone())));
         }
         let e = self.entry(f, &m, path, img_cov, img_cmplog)?;
-        self.known.lock().unwrap().insert(k, e.clone());
-        Ok((k, e))
+        // Concurrent first-time misses for the same image (e.g. dlopen across workers) converge
+        // on a single cached `Entry::Plan` so duplicate `.plan` FDs are closed immediately.
+        let mut stale = None;
+        let kept = {
+            let mut known = self.known.lock().unwrap();
+            match known.get(&k) {
+                Some(existing) => {
+                    stale = Some(e);
+                    as_hit(existing.clone())
+                }
+                None => {
+                    known.insert(k, e.clone());
+                    e
+                }
+            }
+        };
+        drop(stale);
+        Ok((k, kept))
     }
 
     /// The broker's answer for a mapping of the file `f` (named `path` by the program) at the
-    /// file offset `off`: the reply's words and the plan file to send with them.
+    /// file offset `off`: the reply's words and the shared read-only plan file to send via
+    /// `SCM_RIGHTS`.
+    ///
+    /// Sharing the `Arc<File>` directly across concurrent workers without per-reply `dup()` is
+    /// offset-safe: every read on `.plan` descriptors in both `patina-cli` (`read_exact_at`) and
+    /// `patina-rt` (`pread64` / `mmap` / `fstat` / `close`) uses explicit offsets and never
+    /// touches the open file description's mutable cursor.
     pub fn answer(
         &self,
         f: &File,
         off: u64,
         path: &str,
-    ) -> Res<([u64; REPLY_WORDS], Option<File>)> {
+    ) -> Res<([u64; REPLY_WORDS], Option<Arc<File>>)> {
         let (k, e) = self.lookup(f, path)?;
         let report = match &e {
             Entry::Plan { report, .. } | Entry::None(_, report) => report,
@@ -1226,8 +1277,7 @@ impl Planner {
                 let mut w = hdr;
                 w[R_STATUS] = OK;
                 w[R_VADDR] = vaddr_of(&loads, off);
-                let dup = file.try_clone().map_err(|e| format!("{path}: {e}"))?;
-                Ok((w, Some(dup)))
+                Ok((w, Some(file)))
             }
         }
     }
@@ -1498,4 +1548,72 @@ pub fn warm_all(planner: &Planner, program: &Path) {
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     planner.par.each(&files, |_, (_, f)| planner.warm(f));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Seek;
+
+    #[test]
+    fn planner_sessions_share_single_plan_fd_across_threads() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let exe_path = exe.to_string_lossy().into_owned();
+        let root = Planner::new_with_coverage("shared-fd-test", 2, false);
+        root.warm(&exe);
+
+        // Spawn 8 concurrent sessions (including one via `session_with_config`) and ask for the
+        // same ELF image; every worker must receive the exact same underlying read-only `.plan` FD
+        // with isolated per-session image reports and untouched file offset.
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let sess = if i == 0 {
+                root.session_with_config(false, false, CoverageFilter::default_sut_only())
+            } else {
+                root.session()
+            };
+            let p = exe.clone();
+            let name = exe_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let f = File::open(&p).expect("open exe");
+                let (w, plan) = sess.answer(&f, 0, &name).expect("answer");
+                assert_eq!(w[R_STATUS], OK);
+                let plan = plan.expect("plan fd");
+                let mut hdr = [0u8; 64];
+                plan.read_exact_at(&mut hdr, 0).expect("pread header");
+                // Every session gets its own isolated reported list, and hitting an already-warmed
+                // entry in the shared cache reports `cache: "hit"` / `rewrite_ms: 0` (never `"made"`).
+                let imgs = sess.images();
+                assert_eq!(imgs.len(), 1);
+                assert_eq!(imgs[0]["cache"], "hit");
+                assert_eq!(imgs[0]["rewrite_ms"], 0);
+                (plan, hdr)
+            }));
+        }
+
+        let results: Vec<(Arc<File>, [u8; 64])> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first_fd = results[0].0.as_raw_fd();
+        let first_hdr = results[0].1;
+        for (plan, hdr) in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0].0, plan),
+                "sessions must share the exact same Arc<File>"
+            );
+            assert_eq!(
+                plan.as_raw_fd(),
+                first_fd,
+                "sessions must share a single .plan RawFd without per-worker duplication"
+            );
+            assert_eq!(
+                *hdr, first_hdr,
+                "concurrent pread must return identical bytes"
+            );
+        }
+        // Root planner's per-run reported list stayed untouched by child sessions.
+        assert!(root.images().is_empty());
+        // Explicit-offset `read_exact_at` never mutates the shared open file description offset.
+        let mut f_ref: &File = &results[0].0;
+        assert_eq!(f_ref.stream_position().unwrap(), 0);
+    }
 }
