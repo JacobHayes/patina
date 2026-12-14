@@ -597,7 +597,12 @@ pub fn sha256_file(p: &Path) -> Res<String> {
         .collect();
     if m.size() >= CACHED_FROM {
         // Best effort, written whole then renamed: a reader sees the old entry or the new one.
-        let tmp = at.with_extension(format!("{}", std::process::id()));
+        static SHA_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = at.with_extension(format!(
+            "{}-{}",
+            std::process::id(),
+            SHA_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::create_dir_all(at.parent().unwrap())
             .and_then(|_| std::fs::write(&tmp, format!("{key} {h}")))
             .and_then(|_| std::fs::rename(&tmp, &at));

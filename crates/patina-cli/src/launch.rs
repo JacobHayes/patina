@@ -45,6 +45,16 @@ pub fn cache_dir() -> PathBuf {
         .join("patina")
 }
 
+fn tmp_tag() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// The runtime the sandbox executes: the file `PATINA_TEST_RT` names (runtime development), else
 /// the embedded copy written once to `$XDG_CACHE_HOME/patina/rt-<hash>` (default
 /// `~/.cache`, else the temporary directory) and checked against the embedded bytes, again
@@ -77,7 +87,7 @@ pub fn rt_file() -> Res<File> {
         let mut have = Vec::with_capacity(RT.len());
         if f.read_to_end(&mut have).is_ok() && have == RT {
             if let Some(id) = id {
-                let tmp = dir.join(format!(".rt-ok-{}", std::process::id()));
+                let tmp = dir.join(format!(".rt-ok-{}", tmp_tag()));
                 if fs::write(&tmp, id)
                     .and_then(|_| fs::rename(&tmp, &ok))
                     .is_err()
@@ -89,7 +99,7 @@ pub fn rt_file() -> Res<File> {
         }
     }
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".rt-{}", std::process::id()));
+    let tmp = dir.join(format!(".rt-{}", tmp_tag()));
     let write = || -> std::io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
@@ -250,7 +260,7 @@ fn cached_alternatives() -> Option<Vec<(String, String)>> {
                 body.push_str(t);
                 body.push('\n');
             }
-            let tmp = cache_dir().join(format!(".alternatives-{}", std::process::id()));
+            let tmp = cache_dir().join(format!(".alternatives-{}", tmp_tag()));
             if fs::create_dir_all(cache_dir())
                 .and_then(|_| fs::write(&tmp, body))
                 .and_then(|_| fs::rename(&tmp, &cache_path))
@@ -1034,7 +1044,7 @@ pub fn preflight(o: &Opts) -> Res<()> {
         userns_allowed()?;
         let spin = facts.spin.is_ok();
         SPIN_OK_CACHED.store(spin as i8, Relaxed);
-        let tmp = cache_dir().join(format!(".preflight-{}", std::process::id()));
+        let tmp = cache_dir().join(format!(".preflight-{}", tmp_tag()));
         if fs::create_dir_all(cache_dir())
             .and_then(|_| fs::write(&tmp, format!("{key} {}\n", spin as u8)))
             .and_then(|_| fs::rename(&tmp, &cache_path))
@@ -2241,6 +2251,7 @@ fn run_boot_inner(
     cfg.compute_gap = o.plan.compute_gap;
     cfg.compute_budget = o.plan.compute_budget as u64;
     cfg.compute_walk = o.plan.compute_walk;
+    cfg.compute_walk_forced = c.compute_walk.is_some() as u64;
     cfg.compute_charge_ns = proto::compute::CHARGE_NS;
     cfg.log_limit = (c.log_limit << 20).saturating_sub(start.log_used);
     // Lean log (`--lean-log`): only active on ephemeral (`out: null`) runs so persisted disk runs and
