@@ -103,8 +103,15 @@ pub fn pack(bdir: &Path, post: bool) -> Result<(), String> {
 pub fn pack_run(run: &Path, post: bool) {
     // Packing costs about as much CPU as the run that wrote the trees: four at once keep a
     // sweep's event loop from falling behind its jobs (a 30 MB tree holds about 100 MB while
-    // it is packed).
-    for some in bdirs(run).chunks(4) {
+    // it is packed). Single-boot runs pack inline to avoid per-seed thread spawn overhead.
+    let dirs = bdirs(run);
+    if dirs.len() <= 1 {
+        for bdir in &dirs {
+            let _ = pack(bdir, post);
+        }
+        return;
+    }
+    for some in dirs.chunks(4) {
         std::thread::scope(|s| {
             for bdir in some {
                 s.spawn(move || pack(bdir, post));

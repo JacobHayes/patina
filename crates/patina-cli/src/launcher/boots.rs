@@ -422,10 +422,32 @@ fn run_chain_inner(
         if let Some(bt) = end.timing.take() {
             profile_boots.push(bt);
         }
-        if let Some(dir) = bdir.as_deref() {
+        let log_policy = if bdir.is_none() || o.cfg.observe {
+            crate::launch::LogPolicy::Disk
+        } else {
+            bw.as_deref()
+                .map_or(crate::launch::LogPolicy::Disk, |w| w.log_policy())
+        };
+        if bdir.is_none() || log_policy != crate::launch::LogPolicy::Disk {
+            if let Some(w) = bw.as_deref() {
+                faults.add_boot_bytes(w.boundary_log(), k, &end);
+                if let Some(dir) = bdir.as_deref() {
+                    match log_policy {
+                        crate::launch::LogPolicy::MemfdCut { cut_over, cut_keep } => {
+                            crate::log::write_cut_bytes(dir, w.boundary_log(), cut_over, cut_keep)?;
+                        }
+                        crate::launch::LogPolicy::MemfdLazy { cut_over, cut_keep }
+                            if end.verdict.class == "crash" =>
+                        {
+                            // Multi-boot crash: flush this boot before the next boot reuses the memfd.
+                            crate::log::write_cut_bytes(dir, w.boundary_log(), cut_over, cut_keep)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some(dir) = bdir.as_deref() {
             faults.add_boot(dir, k, &end);
-        } else if let Some(w) = bw.as_deref() {
-            faults.add_boot_bytes(w.boundary_log(), k, &end);
         }
         if let (Some(n), Some(dir)) = (end.machines.as_mut(), out) {
             let works: Vec<&str> = o.cfg.machines.iter().map(|n| n.disk_path()).collect();

@@ -92,6 +92,80 @@ fn serves(words: &[String], dir: &Path, program: &Path) -> bool {
         })
 }
 
+/// Whether checker `c` may inspect the full uncut `boundary.log` during `check::run_on`.
+///
+/// Conservatively returns `true` for compiled binaries, unknown interpreters, large/non-UTF-8
+/// files, scripts that spawn subprocesses/source other files, or any script referencing
+/// `boundary`, `inspect`, or the `PATINA` binary variable. Returns `false` only when we inspect
+/// a small plain-text script that provably only reads other run artifacts (e.g. `stdout`,
+/// `result.json`, `post-crash/`), allowing `patina sweep --keep fail` to stream `boundary.log`
+/// into a reused memfd and write only its cut head/tail to disk.
+pub fn reads_boundary_log(c: &Check) -> bool {
+    const MAX_SCRIPT: u64 = 256 << 10;
+    let interp_name = c.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let script_path = if std::fs::read(&c.program)
+        .ok()
+        .is_some_and(|b| b.starts_with(b"#!"))
+    {
+        c.program.clone()
+    } else if matches!(
+        interp_name,
+        "python" | "python3" | "sh" | "bash" | "dash" | "zsh" | "perl" | "ruby" | "node"
+    ) {
+        let Some(arg) = c.words.get(1) else {
+            return true;
+        };
+        if arg.starts_with('-') {
+            return true;
+        }
+        let p = c.dir.join(arg);
+        if !p.is_file() {
+            return true;
+        }
+        p
+    } else {
+        return true;
+    };
+    let Ok(meta) = std::fs::metadata(&script_path) else {
+        return true;
+    };
+    if meta.len() > MAX_SCRIPT {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(&script_path) else {
+        return true;
+    };
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("boundary") || lower.contains("inspect") {
+        return true;
+    }
+    // Check for references to the `PATINA` binary env var (ignoring known non-binary env vars
+    // like `PATINA_CHECK_SERVE`, `PATINA_CASE*`, `PATINA_SEED`, `PATINA_EXIT`, `PATINA_RUN`),
+    // or invoking external commands / sourcing helper scripts that might inspect the log.
+    for pat in [
+        "$PATINA",
+        "${PATINA",
+        "\"PATINA\"",
+        "'PATINA'",
+        "patina ",
+        "patina	",
+        "source ",
+        "
+. ",
+        ";. ",
+        "subprocess",
+        "os.system",
+        "os.popen",
+        "exec(",
+        "eval(",
+    ] {
+        if text.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The checker's output file in the run directory.
 pub const OUTPUT: &str = "check.out";
 
@@ -649,6 +723,9 @@ fn ask(ch: Channel, line: &str, timeout: u64) -> (Verdict, String, Vec<u8>) {
                 }
                 crate::sys::Waited::Terminated => {
                     kill();
+                    if crate::sys::in_process_cancel() {
+                        return (Verdict::pending(), String::new(), vec![]);
+                    }
                     crate::sys::exit_terminated();
                 }
             },
@@ -675,6 +752,9 @@ fn ask(ch: Channel, line: &str, timeout: u64) -> (Verdict, String, Vec<u8>) {
             }
             crate::sys::Waited::Terminated => {
                 kill();
+                if crate::sys::in_process_cancel() {
+                    return (Verdict::pending(), String::new(), got);
+                }
                 crate::sys::exit_terminated();
             }
         }
@@ -780,6 +860,9 @@ fn run_inner(c: &Check, rundir: &Path, seed: u64, exit: Option<i64>, timeout: u6
         .map_err(|e| format!("wait for the checker: {e}"))?;
     if waited == crate::sys::Waited::Terminated {
         // Stopped: the checker's group is ended; `result.json` stays `pending`.
+        if crate::sys::in_process_cancel() {
+            return Ok(Verdict::pending());
+        }
         crate::sys::exit_terminated();
     }
     let mut raw = vec![];
@@ -872,5 +955,44 @@ mod tests {
             let w = crate::sweep::words(spec).unwrap();
             assert_eq!(crate::sweep::words(&join(&w)).unwrap(), w, "{spec}");
         }
+    }
+
+    #[test]
+    fn reads_boundary_log_classifies_scripts_conservatively() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("patina-chk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let make = |name: &str, body: &[u8]| {
+            let p = base.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Check::resolve(&format!("./{name}"), &base).unwrap()
+        };
+        let stdout_only = make(
+            "stdout.py",
+            b"#!/usr/bin/env python3
+import os, sys
+if os.environ.get('PATINA_CHECK_SERVE') == '1': pass
+open(sys.argv[1] + '/boot-1/stdout')
+",
+        );
+        assert!(!reads_boundary_log(&stdout_only));
+
+        let uses_inspect = make("insp.sh", b"#!/bin/sh\n\"$PATINA\" inspect events \"$1\"\n");
+        assert!(reads_boundary_log(&uses_inspect));
+
+        let uses_boundary = make(
+            "bnd.py",
+            b"#!/usr/bin/env python3
+open(sys.argv[1] + '/boot-1/boundary.log')
+",
+        );
+        assert!(reads_boundary_log(&uses_boundary));
+
+        let elf_bin = make("opaque.bin", b"ELF ");
+        assert!(reads_boundary_log(&elf_bin));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

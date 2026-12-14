@@ -92,6 +92,38 @@ pub fn cut(bdir: &Path, keep: u64) -> Res<()> {
     )
 }
 
+/// Write `data` (a boot's in-memory `boundary.log`) to `bdir`: whole when `data.len() <= cut_over`
+/// (or `n <= 2 * k`), or directly as a cut log (`boundary.log` head + `boundary.tail` +
+/// `boundary.cut`) byte-for-byte identical to writing `data` and running [`cut`].
+/// Returns whether the log was cut.
+pub fn write_cut_bytes(bdir: &Path, data: &[u8], cut_over: u64, cut_keep: u64) -> Res<bool> {
+    let log = bdir.join("boundary.log");
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let len = data.len() as u64;
+    let n = len / REC_SIZE as u64;
+    let k = cut_keep / REC_SIZE as u64;
+    if len <= cut_over || n <= 2 * k {
+        std::fs::write(&log, data).map_err(|e| err(&log, e))?;
+        return Ok(false);
+    }
+    let c = Cut {
+        records: n,
+        head: k,
+        tail_from: n - k,
+    };
+    let head_end = (c.head as usize) * REC_SIZE;
+    let tail_start = (c.tail_from as usize) * REC_SIZE;
+    let tail_path = bdir.join("boundary.tail");
+    std::fs::write(&tail_path, &data[tail_start..]).map_err(|e| err(&tail_path, e))?;
+    std::fs::write(&log, &data[..head_end]).map_err(|e| err(&log, e))?;
+    // Last: a log is read as cut only once it is.
+    crate::result::write_json(
+        &bdir.join("boundary.cut"),
+        &serde_json::to_value(&c).unwrap(),
+    )?;
+    Ok(true)
+}
+
 /// The observations of `patina explain`'s replay (`RecKind::Observe`), moved out of the
 /// boot's `boundary.log` into `observe.log`: what stays is the log the run would have
 /// written without them, record for record, which the replay comparison then checks.
@@ -615,5 +647,40 @@ mod tests {
         let b: Vec<Rec> = Rec::strs(1, 0, 0, 7, STR_TEXT, &[2; 100], false).collect();
         let mut s = Str::start(&a[0]).unwrap();
         assert!(!s.push(&b[0]) && !s.push(&b[1]) && !s.whole());
+    }
+
+    #[test]
+    fn write_cut_bytes_matches_disk_cut_byte_for_byte() {
+        let base = std::env::temp_dir().join(format!("patina-cut-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d_disk = base.join("disk");
+        let d_mem = base.join("mem");
+        std::fs::create_dir_all(&d_disk).unwrap();
+        std::fs::create_dir_all(&d_mem).unwrap();
+
+        let cut_keep = (REC_SIZE as u64) * 5;
+        let cut_over = (REC_SIZE as u64) * 12;
+
+        // 1. Small log (<= cut_over): written whole, no boundary.cut/tail.
+        let small: Vec<u8> = (0..(REC_SIZE * 8)).map(|i| (i * 13 % 251) as u8).collect();
+        assert!(!write_cut_bytes(&d_mem, &small, cut_over, cut_keep).unwrap());
+        assert_eq!(std::fs::read(d_mem.join("boundary.log")).unwrap(), small);
+        assert!(!d_mem.join("boundary.tail").exists());
+        assert!(!d_mem.join("boundary.cut").exists());
+
+        // 2. Large log (> cut_over): head, tail, and boundary.cut match disk `cut()` byte-for-byte.
+        let large: Vec<u8> = (0..(REC_SIZE * 25)).map(|i| (i * 29 % 251) as u8).collect();
+        std::fs::write(d_disk.join("boundary.log"), &large).unwrap();
+        cut(&d_disk, cut_keep).unwrap();
+        assert!(write_cut_bytes(&d_mem, &large, cut_over, cut_keep).unwrap());
+
+        for name in ["boundary.log", "boundary.tail", "boundary.cut"] {
+            assert_eq!(
+                std::fs::read(d_mem.join(name)).unwrap(),
+                std::fs::read(d_disk.join(name)).unwrap(),
+                "{name} differed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
