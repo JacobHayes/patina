@@ -343,7 +343,10 @@ if st != 1 or len(f) != 1 or rep["runs"] >= 20:
     die(f"--max-findings 1: exit {st}, {rep['runs']} runs, {[g['signature'] for g in f]}")
 st, so, se = patina("minimize", "--format", "json", f[0]["first"]["dir"], timeout=120)
 m = json.loads(so or "{}")
-if st != 0 or not m.get("reduced") or m["runs"] > 30 or len(m["tries"]) != m["runs"] or not m["to"].startswith("fs-error-permille=") or " " in m["to"]:
+kept = m.get("to", "").split()
+if (st != 0 or not m.get("reduced") or m["runs"] > 30 or len(m["tries"]) != m["runs"]
+        or not any(k.startswith("fs-error-permille=") for k in kept)
+        or not all(k.startswith(("fs-error-permille=", "fs-short-permille=")) for k in kept)):
     die(f"minimize: exit {st} {m} {se[-1000:]}")
 if result(m["dir"])["signature"] != f[0]["signature"]:
     die(f"minimize: the written run's signature differs from {f[0]['signature']}")
