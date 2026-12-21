@@ -14,5 +14,5 @@ runs:
     # version and config, so the cache always matches what is installed.
     - uses: jdx/mise-action@v3
       with:
-        version: 2026.10.17
+        version: 2026.12.14
         install_args: --locked
