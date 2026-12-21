@@ -8,5 +8,5 @@ edition = "2021"
 publish = false
 
 [dependencies]
-tokio = { version = "=1.53.1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio = { version = "=1.55.0", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 patina-dst = { path = "../../crates/patina" }

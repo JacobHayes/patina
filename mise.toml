@@ -12,7 +12,7 @@ RUSTUP_TOOLCHAIN = '''{{ exec(command=`awk -F'"' '/^channel/ {print $2}' rust-to
 [tools]
 # The Go guests under tests/guests are built with the stock toolchain; their go.mod files
 # name this version.
-go = "1.27.3"
+go = "1.27.5"
 # scripts/land supports both git and jj; jj is pinned for jj workspaces and tests/scripts.
 jj = "0.47.1"
 
