@@ -20,6 +20,7 @@ jj = "0.47.1"
 [tasks.check]
 description = "The landing gate: format, clippy, then ./check quick"
 run = [
+  "mise lock --check --platform linux-x64,linux-arm64",
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   # The SDK's off-by-default feature: the compute-point hooks.
