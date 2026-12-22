@@ -45,6 +45,10 @@ The first run of a program rewrites each file once, and keeps the plans in
 says so on stderr. `[run] cpus` (default 4) is the CPU count the program sees, which sizes its
 thread pools; another count gives every seed another schedule.
 
+For stripped Go executables, Patina can also locate functions from `.gopclntab`. When that
+adds function starts, `rewrite.images[].go_anchors` in `result.json` counts the additional
+starts for that file, not how many ran. This does not require debug information.
+
 ## What is not covered
 
 - **Code made at run time** (JIT output: V8, the JVM) and code the rewriter cannot see as code

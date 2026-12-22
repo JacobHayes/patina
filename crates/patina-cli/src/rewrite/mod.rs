@@ -74,12 +74,17 @@ pub fn make_plan_full(
     cmplog: bool,
     par: &par::Par,
 ) -> Res<Plan> {
-    match elf.machine {
+    let mut plan = match elf.machine {
         #[cfg(target_arch = "x86_64")]
         elf::EM_X86_64 => x86::make_plan(elf, build, coverage, cmplog, par),
         elf::EM_AARCH64 => a64::make_plan_full(elf, build, coverage, cmplog, par),
         _ => Err("unsupported architecture: x86_64 files are planned on x86_64 hosts".into()),
+    }?;
+    if elf.go_anchors != 0 {
+        plan.counts
+            .push(("go-anchors".into(), elf.go_anchors as u64));
     }
+    Ok(plan)
 }
 
 /// The plan for `elf`, its bytes, and every way it fails to be a sound plan for it (the

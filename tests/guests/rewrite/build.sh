@@ -7,6 +7,7 @@
 #   rw-cxx            diff.cc, static: threads, std::atomic, exceptions, virtual calls, maps
 #   rw-rs             diff.rs, static-PIE (crt-static): threads, channels, Mutex, RwLock, atomics
 #   rw-go             go/, static (no cgo): goroutines, channels, maps, sort, sync/atomic
+#   rw-go-external, rw-go-stripped   the same Go guest externally linked, before and after strip
 #   rw-fid            fidelity.c, dynamic (PIE): what a program sees of its patched code
 #                     (tests/rewrite/03-fidelity)
 #   rw-races          races.c, dynamic: races whose window is straight-line code
@@ -36,3 +37,8 @@ $cc -nostdlib -static -no-pie -o "$out/rw-interior" "$interior"
 $cc -nostdlib -static-pie -o "$out/rw-interior-pie" "$interior"
 $cc -shared -nostdlib -fPIC -o "$out/librw-data.so" "$here/data.c"
 (cd "$here/go" && GOCACHE=${PATINA_BUILD_DIR:?}/gocache GOTOOLCHAIN=local CGO_ENABLED=0 go build -o "$out/rw-go" .)
+# Force external linking so startup goes through libc. Keep the symbolized twin
+# as an independent address oracle, but only run the stripped executable.
+(cd "$here/go" && GOCACHE=${PATINA_BUILD_DIR:?}/gocache GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 \
+    go build -ldflags=-linkmode=external -o "$out/rw-go-external" .)
+strip --strip-all -o "$out/rw-go-stripped" "$out/rw-go-external"

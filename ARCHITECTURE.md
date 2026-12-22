@@ -914,6 +914,12 @@ which decodes no instruction.
   instruction, code that reads instruction bytes) taints the span between the neighbouring
   function starts. `int3` (`cd 03`, Go's breakpoint) is not a refusal: it traps as natively. Everything else is *dark*: counted, never patched. Jump tables are not
   followed and data is not scanned for code pointers: both found code that was not.
+- **Go function starts** (`elf/go.rs`): for `ET_EXEC` with a Go 1.20-format `.gopclntab`,
+  `elf.rs` adds function starts to the same anchors, not extents. The PC offsets are relative
+  to `runtime.text`, which can differ from ELF `.text`. A unique `moduledata` in `.go.module`
+  or `.noptrdata` must agree with the table and its PC bounds; each entry must match its
+  `_func`. Missing or inconsistent metadata adds nothing. This lets the ordinary rewriter
+  reach startup code called indirectly through libc even after ELF symbols are stripped.
 - **Sites and counts** (`points.rs`, `flags.rs`): backward branches, backward calls, indirect
   jumps and atomic instructions. Each patch replaces one whole instruction of 5 bytes or more,
   so no address but its first byte changes meaning: `call f` becomes `call T` (the return

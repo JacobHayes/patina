@@ -3,6 +3,8 @@
 //! function symbols, unwind entries, relocated pointers). Facts only: what is code is decided in
 //! `code.rs` (the rewriter) and again, separately, in `verify.rs`.
 
+mod go;
+
 use super::plan::PAGE;
 use crate::cli::Res;
 use sha2::{Digest, Sha256};
@@ -52,6 +54,8 @@ pub struct Elf<'a> {
     pub sdk_ranges: Vec<(u64, u64)>,
     /// Function starts inside `text`, sorted, without duplicates.
     pub anchors: Vec<u64>,
+    /// Additional distinct anchors from Go runtime metadata.
+    pub go_anchors: usize,
     /// Function extents `[start, end)` from unwind entries and sized symbols, sorted.
     pub extents: Vec<(u64, u64)>,
     /// arm64: data inside text by the assembler's mapping symbols (`$d` up to the next `$x`
@@ -184,6 +188,7 @@ impl<'a> Elf<'a> {
             text: vec![],
             sdk_ranges: vec![],
             anchors: vec![],
+            go_anchors: 0,
             extents: vec![],
             asm_data: vec![],
             bti,
@@ -296,6 +301,14 @@ impl<'a> Elf<'a> {
         anchors.retain(|&a| e.in_text(a));
         anchors.sort_unstable();
         anchors.dedup();
+        let find = |key: &[u8]| secs.iter().find(|s| name(s) == key);
+        if let Some(pcs) = go::starts(&e, find) {
+            let before = anchors.len();
+            anchors.extend(pcs);
+            anchors.sort_unstable();
+            anchors.dedup();
+            e.go_anchors = anchors.len() - before;
+        }
         extents.retain(|&(lo, hi)| lo < hi && e.in_text(lo));
         extents.sort_unstable();
         extents.dedup();

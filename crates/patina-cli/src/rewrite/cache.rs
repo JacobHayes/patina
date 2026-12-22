@@ -1511,6 +1511,9 @@ impl ImageReport {
                 n("found"),
             )
             .into();
+            if self.get("go-anchors") != 0 {
+                v["go_anchors"] = self.get("go-anchors").into();
+            }
             v["cpuid_patched"] = self.get("cpuid-patched").into();
             v["cpuid_unpatched"] = self.get("cpuid-unpatched").into();
             v["cache"] = self.cache.into();
