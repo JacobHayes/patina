@@ -48,8 +48,11 @@ pub enum MountClass {
 #[derive(Clone, Copy)]
 pub struct Mount {
     pub id: u64,
-    /// `st_dev` encoding of the mount's device.
+    /// `st_dev` encoding of the mount's device in `/proc/self/mountinfo`.
     pub dev: u64,
+    /// Alternate `st_dev` returned by `stat(point)` when a filesystem reports a different
+    /// anonymous device for `stat` than for `mountinfo` (e.g. btrfs subvolumes); 0 if same.
+    pub stat_dev: u64,
     pub class: MountClass,
     /// Mount point (NUL-padded) and whether it is `/work`.
     pub point: [u8; 64],
@@ -66,6 +69,7 @@ pub struct Mounts {
 const EMPTY: Mount = Mount {
     id: 0,
     dev: 0,
+    stat_dev: 0,
     class: MountClass::HostRo,
     point: [0; 64],
     work: false,
@@ -89,10 +93,15 @@ pub fn makedev(ma: u64, mi: u64) -> u64 {
     ((ma & 0xfff) << 8) | ((ma & !0xfff) << 32) | (mi & 0xff) | ((mi & !0xff) << 12)
 }
 
-/// Index of the mount with device `dev` (the first one in mountinfo order).
+/// Index of the mount with device `dev` (the first one in mountinfo order; falls back to
+/// `stat_dev` for filesystems like btrfs whose subvolume `st_dev` differs from mountinfo).
 pub fn mount_index(dev: u64) -> Option<usize> {
     let t = mounts();
-    t.m[..t.n].iter().position(|m| m.dev == dev)
+    t.m[..t.n].iter().position(|m| m.dev == dev).or_else(|| {
+        t.m[..t.n]
+            .iter()
+            .position(|m| m.stat_dev != 0 && m.stat_dev == dev)
+    })
 }
 
 pub fn mount_of(dev: u64) -> Option<&'static Mount> {
@@ -104,10 +113,72 @@ pub fn is_work(dev: u64) -> bool {
     mount_of(dev).is_some_and(|m| m.work)
 }
 
+/// Decode octal escape sequences (`\040`, `\011`, `\012`, `\134`, etc.) used by Linux in
+/// `/proc/self/mountinfo` path fields into `out` (NUL-terminated).
+fn unescape_mountinfo(raw: &[u8], out: &mut PathBuf) -> bool {
+    out.n = 0;
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && i + 3 < raw.len()
+            && (b'0'..=b'7').contains(&raw[i + 1])
+            && (b'0'..=b'7').contains(&raw[i + 2])
+            && (b'0'..=b'7').contains(&raw[i + 3])
+        {
+            let byte =
+                ((raw[i + 1] - b'0') << 6) | ((raw[i + 2] - b'0') << 3) | (raw[i + 3] - b'0');
+            if !out.push_byte(byte) {
+                out.terminate();
+                return false;
+            }
+            i += 4;
+        } else {
+            if !out.push_byte(raw[i]) {
+                out.terminate();
+                return false;
+            }
+            i += 1;
+        }
+    }
+    out.terminate();
+    true
+}
+
+/// Query `(st_dev, stx_mnt_id)` for a mount point via `statx` so we only record a filesystem's
+/// alternate `stat` device (e.g. btrfs subvolume `st_dev`) when `point` actually resolves to
+/// that mount ID and is not shadowed by a stacked mount.
+fn statx_dev_and_mnt(point: &PathBuf) -> Option<(u64, u64)> {
+    const STATX_MNT_ID: u32 = 0x1000;
+    let mut buf = [0u8; 256];
+    let r = unsafe {
+        sc6(
+            nr::STATX,
+            AT_FDCWD as u64,
+            point.as_ptr() as u64,
+            0,
+            STATX_MNT_ID as u64,
+            buf.as_mut_ptr() as u64,
+            0,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let mask = u32::from_ne_bytes(buf[0..4].try_into().ok()?);
+    if mask & STATX_MNT_ID == 0 {
+        return None;
+    }
+    let dmaj = u32::from_ne_bytes(buf[136..140].try_into().ok()?) as u64;
+    let dmin = u32::from_ne_bytes(buf[140..144].try_into().ok()?) as u64;
+    let mnt_id = u64::from_ne_bytes(buf[144..152].try_into().ok()?);
+    Some((makedev(dmaj, dmin), mnt_id))
+}
+
 /// Build the mount table from the kernel's mountinfo (read by the runtime itself).
 pub fn read_mounts() {
     let mut buf = [0u8; 32768];
     let n = crate::loader::read_file(b"/proc/self/mountinfo\0", &mut buf);
+    let vfs = unsafe { proto::vfs::Vfs::at(crate::state::ctl_base()) };
     let t = mounts();
     t.n = 0;
     for line in buf[..n].split(|&c| c == b'\n') {
@@ -122,6 +193,8 @@ pub fn read_mounts() {
         let (ma, mi) = (dec(&mm[..colon]), dec(mm.get(colon + 1..).unwrap_or(b"")));
         let _root = f.next();
         let point = f.next().unwrap_or(b"");
+        let mopts = f.next().unwrap_or(b"");
+        let ro = mopts.split(|&c| c == b',').any(|o| o == b"ro");
         // fstype follows the " - " separator.
         let mut fstype: &[u8] = b"";
         let mut it = f.skip_while(|w| *w != b"-");
@@ -129,19 +202,35 @@ pub fn read_mounts() {
         if let Some(t) = it.next() {
             fstype = t;
         }
+        let dev = makedev(ma, mi);
+        // Sandbox tmpfs mounts are writable (`!ro`), or recorded in `vfs.sandbox_tmpfs` by
+        // the supervisor before a machine view remounts shared sandbox roots read-only.
+        // Read-only host tmpfs bind-mounts are neither, so they classify as `HostRo`.
         let class = match fstype {
             b"proc" => MountClass::Proc,
             b"sysfs" => MountClass::Sys,
             b"devtmpfs" | b"devpts" => MountClass::DevNodes,
-            b"tmpfs" if ma == 0 => MountClass::Tmpfs,
+            b"tmpfs" if ma == 0 && (!ro || vfs.is_sandbox_tmpfs(dev)) => MountClass::Tmpfs,
             _ => MountClass::HostRo,
         };
+        let mut stat_dev = 0u64;
+        if class == MountClass::HostRo && ma == 0 && !point.is_empty() {
+            let mut pb = PathBuf::new();
+            if unescape_mountinfo(point, &mut pb) {
+                if let Some((sd, mnt_id)) = statx_dev_and_mnt(&pb) {
+                    if mnt_id == id && sd != dev {
+                        stat_dev = sd;
+                    }
+                }
+            }
+        }
         let mut p = [0u8; 64];
         let l = point.len().min(63);
         p[..l].copy_from_slice(&point[..l]);
         t.m[t.n] = Mount {
             id,
-            dev: makedev(ma, mi),
+            dev,
+            stat_dev,
             class,
             point: p,
             // Each machine's own disk (main's is hidden under a machine's).

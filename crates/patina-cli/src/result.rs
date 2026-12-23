@@ -863,7 +863,7 @@ pub fn run_json(o: &crate::config::Opts) -> Res<Value> {
         "faults": o.plan.json(),
         "program": o.program,
         "host": host_facts(),
-        "inputs": crate::inputs::fingerprints(cfg),
+        "inputs": crate::inputs::fingerprints(o),
     });
     // Each machine's program, as `program` (`cfg.machines` order).
     if !o.machine_programs.is_empty() {

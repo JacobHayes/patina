@@ -1171,7 +1171,11 @@ fn mount_tmpfs_at(path: &str, size: u64) -> Res<()> {
             "open",
         )?;
         let fs = at(libc::syscall(NR_FSOPEN, c"tmpfs".as_ptr(), 1u32), "fsopen")?;
-        for (k, v) in [("mode", "0755".to_string()), ("size", size.to_string())] {
+        for (k, v) in [
+            ("source", "tmpfs".to_string()),
+            ("mode", "0755".to_string()),
+            ("size", size.to_string()),
+        ] {
             let (k, v) = (c(k), c(&v));
             sys(
                 libc::syscall(

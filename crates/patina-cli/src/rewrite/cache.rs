@@ -63,6 +63,8 @@ pub struct ImageReport {
     /// The path the runtime named (the program's view).
     pub path: String,
     pub sha256: String,
+    /// The backing file's inode number when planned (`fstat` on the open fd).
+    pub ino: u64,
     /// `planned`, or why not: `not-elf`, `refused`, `unverified`, `empty`, `changed` (written
     /// to while it was planned).
     pub status: &'static str,
@@ -1072,6 +1074,7 @@ impl Planner {
         let mut report = ImageReport {
             path: path.to_string(),
             sha256: hex(&sha),
+            ino: m.ino(),
             status: "planned",
             why: String::new(),
             counts: vec![],
@@ -1494,6 +1497,7 @@ impl ImageReport {
         let mut v = serde_json::json!({
             "path": self.path,
             "sha256": self.sha256,
+            "ino": self.ino,
             "status": self.status,
         });
         if !self.why.is_empty() {

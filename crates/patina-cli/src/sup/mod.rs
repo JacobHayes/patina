@@ -44,6 +44,39 @@ fn log_write_verdict(errno: i32, what: &str) -> Verdict {
     }
 }
 
+/// Record every writable sandbox tmpfs device visible in main's mount namespace into `Vfs`
+/// before any machine view (`Keeper::view`) remounts shared sandbox tmpfs roots read-only.
+fn record_sandbox_tmpfs(ctl: &Ctl) {
+    let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return;
+    };
+    let vfs = unsafe { proto::vfs::Vfs::at(ctl as *const Ctl as *mut u8) };
+    for line in mi.lines() {
+        let mut f = line.split(' ');
+        let _id = f.next();
+        let _parent = f.next();
+        let Some(mm) = f.next() else { continue };
+        let Some((ma, mi)) = mm.split_once(':') else {
+            continue;
+        };
+        let (Ok(ma), Ok(mi)) = (ma.parse::<u64>(), mi.parse::<u64>()) else {
+            continue;
+        };
+        let root = f.next().unwrap_or("");
+        let point = f.next().unwrap_or("");
+        let mopts = f.next().unwrap_or("");
+        let ro = mopts.split(',').any(|o| o == "ro");
+        let mut it = f.skip_while(|w| *w != "-");
+        let _ = it.next();
+        let fstype = it.next().unwrap_or("");
+        if fstype == "tmpfs" && ma == 0 && !ro && (root == "/" || point == "/") {
+            let dev =
+                ((ma & 0xfff) << 8) | ((ma & !0xfff) << 32) | (mi & 0xff) | ((mi & !0xff) << 12);
+            vfs.add_sandbox_tmpfs(dev);
+        }
+    }
+}
+
 /// For a copy into a sandbox tmpfs that failed with `ENOSPC`: the size that bounds it.
 fn tmpfs_hint(ctl: &Ctl, e: &str) -> String {
     if !e.contains("(os error 28)") {
@@ -1590,6 +1623,7 @@ pub fn main_with_sandbox_times(args: &[String], mut sandbox_times: [u64; 2]) -> 
     if let Err(e) = inherit::normalise(ctl.config.tmpfs_bytes) {
         sup.finish(Verdict::new("infra", e));
     }
+    record_sandbox_tmpfs(ctl);
     // This boot's shadow stores, which every guest the supervisor starts inherits.
     // Under `--zygote-child`, `Z'` pre-created them before `fork(G)` so both `G` and `__sup`
     // already share identical memfds at `FD_SHADOWS..`.

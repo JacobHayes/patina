@@ -88,14 +88,27 @@ fn observed(rundir: &Path) -> Result<PathBuf, Fail> {
         )));
     }
     // An earlier explain of this very run (its digest, in the marker and the replay's result):
-    // read again, not replayed.
+    // read again, not replayed — unless a host input, binary, or mapped library changed since
+    // the run (in which case re-run observed replay so `inputs-changed` is surfaced).
     let mine = crate::result::read_json(&out.join("result.json")).ok();
     if let (Ok(c), Some(m)) = (crate::result::read_json(&checked), mine) {
         if c["digest"] == recorded["digest"]
             && c["identical"] == true
             && m["digest"] == recorded["digest"]
         {
-            return Ok(out);
+            let o_check = cfg.opts_with(program.clone()).ok();
+            let inputs_ok = crate::result::read_json(&rundir.join("run.json"))
+                .ok()
+                .is_none_or(|run| {
+                    crate::inputs::replaced_programs(&run, &cfg).is_empty()
+                        && crate::inputs::replaced_images(&run, &recorded, None, &cfg).is_empty()
+                        && o_check
+                            .as_ref()
+                            .is_none_or(|o| crate::inputs::changed(&run, o).is_empty())
+                });
+            if inputs_ok {
+                return Ok(out);
+            }
         }
     }
     cfg.observe = true;

@@ -249,7 +249,11 @@ capability.
 ### Host-provided files
 
 A host-provided file is any file not on a sandbox tmpfs: `/usr` and the host libraries, the
-program's directory, `--mount` binds. Invariant: nothing about a host-provided file reaches the
+program's directory, `--mount` binds (including read-only binds of a host `tmpfs`: `sup`
+records every writable sandbox tmpfs device in `Vfs::sandbox_tmpfs` before machine views
+remount shared sandbox roots read-only, so `path::read_mounts` classifies read-only host
+tmpfs binds as `MountClass::HostRo`, and resolves `stat_dev` via `statx(STATX_MNT_ID)` for
+multi-subvolume filesystems like btrfs). Invariant: nothing about a host-provided file reaches the
 guest except its path, type, mode, size, content, inode number and modification time. The
 modification time stands for the content: it changes when the content does, and programs
 depend on it (Python takes a cached `.pyc` only when its source's time matches the one it
@@ -272,10 +276,14 @@ filesystem's allocation), so `stat`, `fstat`, `newfstatat` and `statx` report
 | `statx` attributes, direct-I/O alignment, subvolume | not reported (mount root kept) |
 
 A program comparing the times of host files (`make`, a cache) compares their modification
-times, as natively. A `touch` of a host file the program reads, or a file added to or removed
-from a directory it lists (which moves the directory's modification time), is a change of the
-program's inputs, as an edit is; a hard link made elsewhere, a `chmod`, or a read is not.
-`patina replay` tells the two apart for `--mount` sources (`inputs.rs`).
+times, as natively. A `touch` of a host file the program reads, a file added to or removed
+from a directory it lists (which moves the directory's modification time), or replacing a
+host binary, mapped shared library, or mounted file with a byte-identical copy (which assigns
+a new host inode) is a change of the program's inputs, as an edit is; a hard link made
+elsewhere, a `chmod`, or a read is not. `patina replay` tells the two apart for `--mount`
+sources, non-copied program binaries (`Program::host_ino`), and mapped host ELF images
+(`rewrite.images[].ino`, `inputs.rs`, `replay.rs`), reporting `inputs-changed` rather than a
+Patina divergence.
 
 `getdents` on a host directory is the kernel's: the order and offsets are the filesystem's,
 the same for an unchanged directory on one host, not across hosts. `statfs` reports fixed

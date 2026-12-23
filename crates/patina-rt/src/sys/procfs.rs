@@ -154,6 +154,30 @@ fn now_ns() -> u64 {
 }
 
 /// Rewrite the device and inode of one mapping line (`/proc/self/maps` format).
+/// Decode `\012` (newline) escapes that Linux's `/proc/self/maps` (`seq_file_path(..., "\n")`)
+/// emits in mapping pathnames into `out` (NUL-terminated).
+fn unescape_maps_path(raw: &[u8], out: &mut path::PathBuf) -> bool {
+    out.n = 0;
+    let mut i = 0;
+    while i < raw.len() {
+        if i + 3 < raw.len() && &raw[i..i + 4] == b"\\012" {
+            if !out.push_byte(b'\n') {
+                out.terminate();
+                return false;
+            }
+            i += 4;
+        } else {
+            if !out.push_byte(raw[i]) {
+                out.terminate();
+                return false;
+            }
+            i += 1;
+        }
+    }
+    out.terminate();
+    true
+}
+
 fn maps_line(w: &mut W, line: &[u8]) -> bool {
     let mut f = line.splitn(6, |&c| c == b' ');
     let range = f.next().unwrap_or(b"");
@@ -208,7 +232,25 @@ fn maps_line(w: &mut W, line: &[u8]) -> bool {
     let (vdev, vino) = if ma == 0 && mi == 0 {
         (0, real_ino)
     } else {
-        let id = super::fs::ident(path::makedev(ma, mi), real_ino);
+        let mut raw_dev = path::makedev(ma, mi);
+        // On multi-subvolume filesystems like btrfs, `/proc/self/maps` prints the superblock
+        // device while `stat`/`fstat` report the subvolume's `st_dev`. Resolve the backing
+        // file's `st_dev` when it matches `real_ino` so maps and stat agree across snapshots.
+        if ma == 0
+            && pathname.starts_with(b"/")
+            && path::mount_of(raw_dev).is_some_and(|m| m.class == path::MountClass::HostRo)
+        {
+            let mut pb = path::PathBuf::new();
+            if unescape_maps_path(pathname, &mut pb) {
+                if let Some(st) = super::fs::fstatat_raw(super::fs::AT_FDCWD, pb.as_ptr() as u64, 0)
+                {
+                    if st.ino() == real_ino {
+                        raw_dev = st.dev();
+                    }
+                }
+            }
+        }
+        let id = super::fs::ident(raw_dev, real_ino);
         (id.dev, id.ino)
     };
     let l0 = w.n;
