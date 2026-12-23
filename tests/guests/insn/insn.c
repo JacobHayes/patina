@@ -50,6 +50,23 @@ static void tsc(void) {
         prev = b;
         prevns = ns1;
     }
+    /* Consecutive counter reads must have non-constant positive deltas (GCD = 1, no long constant
+     * runs) so SP 800-90B jitter health checks such as aws-lc-rs pass while staying monotonic. */
+    {
+        uint64_t t = rdtsc(), prev_d = 0, run = 0, max_run = 0, g = 0;
+        for (int i = 0; i < 256; i++) {
+            uint64_t next = rdtsc();
+            CHECK(next > t, "jitter not increasing at %d", i);
+            uint64_t d = next - t;
+            t = next;
+            run = (d == prev_d) ? run + 1 : 1;
+            if (run > max_run) max_run = run;
+            prev_d = d;
+            while (d) { uint64_t r = g % d; g = d; d = r; }
+        }
+        CHECK(max_run < 16, "constant counter deltas (max run %llu)", (unsigned long long)max_run);
+        CHECK(g == 1, "counter delta gcd %llu != 1", (unsigned long long)g);
+    }
 }
 
 #define RD(insn, width, reg)                                                                  \

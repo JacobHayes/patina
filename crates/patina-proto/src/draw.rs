@@ -32,6 +32,9 @@ pub enum Stream {
     /// Machines: each machine's own draws (kill times, down times), keyed by machine, boot and a
     /// sub-key (`machine::NSUB_*`).
     Machine = 17,
+    /// Timestamp-counter jitter (`insn::tsc`): deterministic per-read jitter so consecutive
+    /// counter reads (`rdtsc`/`rdtscp`/`cntvct_el0`) have non-constant positive deltas.
+    Tsc = 18,
 }
 
 /// splitmix64 finaliser.
@@ -76,5 +79,63 @@ pub fn fill_from(seed: u64, stream: Stream, seq: u64, word0: u64, buf: &mut [u8]
         let w = mix64(base.wrapping_add((i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let b = w.to_le_bytes();
         chunk.copy_from_slice(&b[..chunk.len()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a
+    }
+
+    #[test]
+    fn tsc_stream_is_deterministic_with_non_constant_deltas() {
+        for seed in [1u64, 42, 0xdead_beef_cafe_babe] {
+            let mut vclock = 1_000_000_000u64;
+            let mut prev = vclock;
+            let mut prev_delta = 0u64;
+            let mut run = 0u64;
+            let mut max_run = 0u64;
+            let mut g = 0u64;
+            let mut seen = [false; 512];
+            let mut distinct = 0usize;
+
+            for seq in 1u64..=512 {
+                let d1 = draw(seed, Stream::Tsc, seq);
+                let d2 = draw(seed, Stream::Tsc, seq);
+                assert_eq!(d1, d2, "Stream::Tsc must be deterministic");
+                assert_ne!(
+                    d1,
+                    draw(seed, Stream::Entropy, seq),
+                    "Stream::Tsc must be independent of Stream::Entropy"
+                );
+                let jitter = d1 & 0x1ff;
+                vclock += 1_000 + jitter;
+                let delta = vclock - prev;
+                assert!((1_000..=1_511).contains(&delta));
+                if !seen[jitter as usize] {
+                    seen[jitter as usize] = true;
+                    distinct += 1;
+                }
+                run = if delta == prev_delta { run + 1 } else { 1 };
+                max_run = max_run.max(run);
+                prev_delta = delta;
+                g = gcd(g, delta);
+                prev = vclock;
+            }
+            assert!(
+                distinct > 200,
+                "seed {seed}: too few distinct deltas ({distinct})",
+            );
+            assert!(max_run < 16, "seed {seed}: constant delta run {max_run}");
+            assert_eq!(g, 1, "seed {seed}: delta GCD must be 1");
+        }
     }
 }
