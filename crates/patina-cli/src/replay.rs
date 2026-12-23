@@ -117,9 +117,15 @@ pub fn replay_into(
     rundir: &Path,
     out: &Path,
     cfg: Config,
-    program: Program,
+    mut program: Program,
     recorded: &serde_json::Value,
 ) -> Res<Replayed> {
+    use std::os::unix::fs::MetadataExt;
+    // Refresh the replay's own recorded host inode so `out/run.json` reflects the file
+    // actually executed; `replaced_programs` reads the original inode from `rundir/run.json`.
+    program.host_ino = (!program.copied)
+        .then(|| std::fs::metadata(&program.host).ok().map(|m| m.ino()))
+        .flatten();
     let out = out.to_path_buf();
     let o = cfg.opts_with(program)?;
     crate::launch::preflight(&o)?;
@@ -172,19 +178,37 @@ pub fn replay_into(
         None => None,
     };
     let key = |r: &serde_json::Value| crate::signature::check_key(&r["check"]);
-    // A difference after a mounted source changed is the program reading other inputs.
-    let changed = match &diverged {
+    // A difference after a mounted source or non-copied host binary/library changed is the
+    // program observing other host inputs (including a new host inode after a byte-identical
+    // replacement).
+    let (replaced, changed) = match &diverged {
         Some(_) => read_json(&rundir.join("run.json"))
-            .map(|run| crate::inputs::changed(&run, &cfg))
+            .map(|run| {
+                let mut rep = crate::inputs::replaced_programs(&run, &o.cfg);
+                for img in crate::inputs::replaced_images(&run, recorded, Some(&result), &o.cfg) {
+                    if !rep.contains(&img) {
+                        rep.push(img);
+                    }
+                }
+                (rep, crate::inputs::changed(&run, &o))
+            })
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new()),
     };
     let classified = match diverged {
+        Some(d) if !replaced.is_empty() => Some(Classified::new(
+            Outcome::Error,
+            "inputs-changed",
+            format!(
+                "host file changed: {}: the replay observed the changed host file (e.g. via /proc/self/maps or stat), so a difference is expected, not a Patina bug; first difference: {d}",
+                replaced.join(", ")
+            ),
+        )),
         Some(d) if !changed.is_empty() => Some(Classified::new(
             Outcome::Error,
             "inputs-changed",
             format!(
-                "the mounted {} changed since the run (an entry added, removed or modified): the replay read other inputs, so a difference is expected, not a Patina bug; first difference: {d}",
+                "the mounted {} changed since the run (an entry added, removed, replaced or modified): the replay read other inputs, so a difference is expected, not a Patina bug; first difference: {d}",
                 changed.join(", ")
             ),
         )),

@@ -6,6 +6,7 @@ use crate::cli::{Args, Res};
 use crate::durability::materialise::Model;
 use crate::faults;
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The CPU count a guest is told it has when `[run] cpus` is not given: a fixed number, not the
@@ -351,6 +352,10 @@ pub struct Program {
     /// directory: a program given by a host path runs from where it was given.
     pub dir: Option<PathBuf>,
     pub sha256: String,
+    /// The host inode when recorded (for non-copied programs, to distinguish a byte-identical
+    /// host replacement from a Patina divergence on replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ino: Option<u64>,
 }
 
 /// What the launcher runs: the configuration, its program and the parsed plans.
@@ -620,12 +625,14 @@ pub fn program(cmd0: &str, mounts: &[Mount]) -> Res<Program> {
             return Err(format!("program {cmd0}: not a regular file"));
         }
         let sha256 = sha256_file(&host)?;
+        let host_ino = (!copied).then_some(md.ino());
         Ok(Program {
             host,
             guest,
             copied,
             dir: None,
             sha256,
+            host_ino,
         })
     };
     if cmd0.is_empty() {
@@ -633,18 +640,22 @@ pub fn program(cmd0: &str, mounts: &[Mount]) -> Res<Program> {
     }
     if !cmd0.contains('/') {
         for dir in GUEST_PATH {
-            let hosts: Vec<PathBuf> = if dir == "/guest" {
+            let hosts: Vec<(PathBuf, bool)> = if dir == "/guest" {
                 mounts
                     .iter()
                     .filter(|m| m.dst == "/guest")
-                    .map(|m| m.src.join(cmd0))
+                    .map(|m| (m.src.join(cmd0), m.copy))
                     .collect()
             } else {
-                vec![Path::new(dir).join(cmd0)]
+                vec![(Path::new(dir).join(cmd0), false)]
             };
-            for h in hosts {
+            for (h, copy_mount) in hosts {
                 if h.is_file() {
-                    return file(h, format!("{dir}/{cmd0}"), false);
+                    let mut p = file(h, format!("{dir}/{cmd0}"), false)?;
+                    if copy_mount {
+                        p.host_ino = None;
+                    }
+                    return Ok(p);
                 }
             }
         }
@@ -667,6 +678,9 @@ pub fn program(cmd0: &str, mounts: &[Mount]) -> Res<Program> {
                     p.dir = std::fs::canonicalize(m.src.join(rest))
                         .ok()
                         .and_then(|f| f.parent().map(Path::to_path_buf));
+                }
+                if m.copy && p.dir.is_none() {
+                    p.host_ino = None;
                 }
                 return Ok(p);
             }

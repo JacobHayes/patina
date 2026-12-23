@@ -28,6 +28,9 @@ pub const MISSING_LEN: usize = 256;
 /// The first byte of a missing entry: what the guest tried to do with the path.
 pub const MISSING_EXEC: u8 = b'x';
 pub const MISSING_OPEN: u8 = b'o';
+/// Maximum number of sandbox-created tmpfs devices recorded at startup so read-only
+/// remounts in machine views (`Keeper::view`) stay classified as `MountClass::Tmpfs`.
+pub const SANDBOX_TMPFS_CAP: usize = 32;
 /// Guest paths the sandbox makes itself: a path under one is never the host's. (`/tmp` is
 /// the sandbox's too, but a host path under it can be mounted there: only `/tmp` itself is.)
 /// A file missing under one is not kept (a program probes many there); a program is (one run by
@@ -94,9 +97,24 @@ pub struct Vfs {
     pub missing: [[u8; MISSING_LEN]; MISSING_CAP],
     pub vino: [VinoEntry; VINO_CAP],
     pub vt: [VtEntry; VT_CAP],
+    pub sandbox_tmpfs_used: u64,
+    pub sandbox_tmpfs: [u64; SANDBOX_TMPFS_CAP],
 }
 
 impl Vfs {
+    pub fn add_sandbox_tmpfs(&mut self, dev: u64) {
+        let n = (self.sandbox_tmpfs_used as usize).min(SANDBOX_TMPFS_CAP);
+        if self.sandbox_tmpfs[..n].contains(&dev) || n == SANDBOX_TMPFS_CAP {
+            return;
+        }
+        self.sandbox_tmpfs[n] = dev;
+        self.sandbox_tmpfs_used = (n + 1) as u64;
+    }
+
+    pub fn is_sandbox_tmpfs(&self, dev: u64) -> bool {
+        let n = (self.sandbox_tmpfs_used as usize).min(SANDBOX_TMPFS_CAP);
+        self.sandbox_tmpfs[..n].contains(&dev)
+    }
     /// Where `key` is (`Ok`) or would go (`Err`, an empty entry); `None` when the table has
     /// neither (never at the occupancy the runtime allows).
     pub fn vt_find(&self, key: u64) -> Option<Result<usize, usize>> {
