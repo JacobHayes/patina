@@ -50,11 +50,12 @@ a profile for the paths they run from (`patina doctor` prints it); a copy run fr
 
 ## Checks and landing
 
-- **Tiers**: `quick` gates every landing (target 5 minutes on the arm64 runner, fails above 10;
-  `scripts/land` fails it past half that on four CPUs here); `./check AREA` runs an area's
-  quick and `area` scripts while working on it; `release` gates a release and runs nightly
-  (examples at 200 seeds, a determinism matrix, F2, pubsub, the machine, signal, mapping and
-  rewrite sweeps, install, doctor, replay; fails above 10 minutes); `evidence` is by hand.
+- **Tiers**: `quick` gates every landing (target 5 minutes on the arm64 runner, fails above 10);
+  `./check changed` (or `mise run check-fast`) runs only the `quick` scripts for areas touched
+  since `origin/main` for fast local iteration; `./check AREA` runs an area's quick and `area`
+  scripts while working on it; `release` gates a release and runs nightly (examples at 200 seeds,
+  a determinism matrix, F2, pubsub, the machine, signal, mapping and rewrite sweeps, install,
+  doctor, replay; fails above 10 minutes); `evidence` is by hand.
   `./check list` shows every script; each tier run ends with its time and share of the ceiling.
   The nightly also runs every area (`./check areas`) on both architectures, apart from the release
   job; a red area fails the nightly, whose result `scripts/land` prints first. Fix it forward.
@@ -62,10 +63,11 @@ a profile for the paths they run from (`patina doctor` prints it); a copy run fr
   break, on a seed or two. Sweeps over many seeds, planted-bug matrices and `verify --vary`
   repetitions go in `area` or `release` (or run fuller there: scripts see `CHECK_TIER`). A new
   quick script states its expected time on the arm64 runner in its header.
-- **The gate is `mise run check`**: fmt, clippy `-D warnings`, `tests/lint.py`, `./check quick`;
-  CI runs it on x86_64 (`check`) and arm64 (`check-arm64`). **Land with `scripts/land BRANCH`**
-  (`--dry-run` first): it rebases, runs the gate, pushes BRANCH, needs both jobs green on the
-  first attempt, fast-forwards `main` and deletes BRANCH. Never move `main` by hand.
+- **The gate is `mise run check`**: fmt, release-profile clippy `-D warnings`, `tests/lint.py`,
+  `./check quick`; CI runs it on x86_64 (`check`) and arm64 (`check-arm64`). **Land with
+  `scripts/land BRANCH`** (`--dry-run` first; supports both `jj` and `git`): it rebases, runs the
+  gate, pushes BRANCH, needs both jobs green on the first attempt, fast-forwards `main` and
+  deletes BRANCH. Never move `main` by hand.
 - **A check tests the build it just made.** `./check` stops on a failed patina or guest build;
   `tests/run.py` prints the build under test and refuses a binary older than its sources. A
   planted break that does not compile proves nothing unless the check failed on it.
@@ -80,8 +82,8 @@ a profile for the paths they run from (`patina doctor` prints it); a copy run fr
   (or `<!-- no-run NAME: REASON -->`) and runs in the quick tier (a sweep of many runs is
   `release-only`): exactly on the kind of host its numbers were written on, with numbers as N
   elsewhere (`tests/docs/transcripts.py` says how to mark one). A doc change that shows output
-  passes `./check docs` (`./check release` for a release-only block; `scripts/land` runs those
-  too for a change to code, guests or docs).
+  passes `./check docs` (`./check release` for a release-only block; `scripts/land` runs only the
+  release-only blocks when `README.md`, `docs/` or `examples/` changed).
 - **Evidence is never a gate.** A claim shown by volume (many seeds, a matrix, a soak) is a
   `tests/AREA/evidence-*.sh` script run once by hand (`./check evidence NAME`); its numbers go
   in the commit message or the report that asked for them, not a document. A claim in the user
@@ -90,9 +92,8 @@ a profile for the paths they run from (`patina doctor` prints it); a copy run fr
   raise a budget, add a shard or add a retry. No script re-runs another area's scripts.
   A script killed over its budget leaves `hang.txt` in its kept run directory (`tests/hang.py`:
   its processes and threads at the kill, and the last records of each run it left unfinished).
-  `tests/run.py` scales budgets and the ceiling by a calibration factor in [1x, 3x] measured
-  at the start of a tier (1x on an unloaded runner or a faster host; printed in the summary);
-  land's soft ceiling is not scaled.
+  `tests/run.py` scales budgets and the ceiling by a calibration factor in [1x, 3x] (from host
+  load locally, or a lightweight probe on CI / `CHECK_CALIBRATE=1`; printed in the summary).
 - **A planted bug is searched for, not counted.** How many seeds of a fixed range find a bug
   moves with the build, the host's interpreters and the seeds, so no test asserts a find rate
   or a mid-range count over seeds. Search seeds until the first finding within a generous
@@ -128,7 +129,7 @@ nothing changes. Those that set the run's configuration land in `run.json`, so a
 | `RT` | a runtime file instead of the embedded one | runtime development and benchmarks run a runtime built apart |
 | `TIMING` | print the launcher's start-up times | the start-up benchmark reads them |
 | `STDIO_MAX` | bytes of guest stdout or stderr kept before `output-limit` (default 1 GiB) | the limit test reaches it with 100 kB |
-| `PARALLEL`, `LOAD_THREADS` | `verify --vary` parallel's width, load's threads | the test runner shares the host's CPUs among many scripts |
+| `PARALLEL`, `LOAD_THREADS`, `SWEEP_JOBS` | `verify --vary` parallel's width, load's threads, default `sweep -j` cap | the test runner shares the host's CPUs among many scripts |
 | `TIME_GAP_S` | `verify --vary time`'s wait (default 61 s) | the quick tier cannot wait a minute |
 | `VERIFY_PRUNE` | delete each `verify` run directory once judged | a long soak would fill the disk |
 | `KEEP_NONE` | `1`: a sweep keeps no run's logs | benchmarks would fill the disk |

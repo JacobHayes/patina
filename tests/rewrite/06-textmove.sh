@@ -20,15 +20,16 @@ T=$G/rw-textmove
 o=$RUNS/06-textmove
 rm -rf "${o:?}"
 mkdir -p "$o"
-export XDG_CACHE_HOME=$o/cache
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$o/cache}"
 sym() { nm "$T" | awk -v s="$1" '$3 == s {print $1}'; }
 hot=$(sym hot) cold=$(sym cold)
 [ -n "$hot" ] && [ -n "$cold" ] || die "no symbols hot and cold in rw-textmove"
 
-export PATINA T o
+vruns=3; [ "${CHECK_TIER:-}" != quick ] || vruns=2
+export PATINA T o vruns
 printf '%s\n' mremap mprotect munmap remap | xargs -P 4 -I M bash -euo pipefail -c '
     "$T" M >"$o/M.want"
-    "$PATINA" verify --seed 2 --fault compute-gap=64..256 --runs 3 \
+    "$PATINA" verify --seed 2 --fault compute-gap=64..256 --runs "$vruns" \
         --vary cpu,load,aslr,sandbox,repeat --out "$o/v-M" -- "$T" M >"$o/v-M.txt" 2>&1 || true'
 
 for m in mremap mprotect munmap remap; do

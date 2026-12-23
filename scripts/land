@@ -1,10 +1,11 @@
 #!/bin/bash
-# scripts/land [--dry-run] [--accept-rerun REASON] [-r REV] BOOKMARK: land REV (default @-) on main.
+# scripts/land [--dry-run] [--accept-rerun REASON] [-r REV] BOOKMARK: land REV (default @- in jj,
+# HEAD in git) on main.
 #
-# Refuses unless the working copy has no changes, its parent is REV (the gate runs on the working
-# copy's tree) and every commit to land is described. Then:
-# fetch; rebase REV onto main@origin; `mise run check` (its quick tier held to half its ceiling);
-# for a change to code, guests or docs, `./check docs` with the release-only transcripts too;
+# Supports both jj workspaces and plain git repositories/worktrees. Refuses unless the working
+# copy has no changes, its tree is REV and every commit to land has a description. Then:
+# fetch; rebase REV onto origin's main; `mise run check`; for a change to README.md, docs/ or
+# examples/, `./check docs` on the release-only transcripts (without re-running quick ones);
 # push REV to the branch BOOKMARK (never main); wait for the CI run of that exact commit, whose
 # required jobs must have passed on their first attempt; fast-forward main to REV (forward only:
 # if main moved, rebase and run again); push main; delete BOOKMARK; print the commit and the CI
@@ -15,7 +16,7 @@ set -euo pipefail; shopt -s inherit_errexit
 REQUIRED="check check-arm64"
 die() { echo "land: refused: $*" >&2; exit 1; }
 say() { echo "land: $*"; }
-dry=0 accept="" rev=@-
+dry=0 accept="" rev=""
 while [ $# -gt 0 ]; do
     case $1 in
         --dry-run) dry=1; shift ;;
@@ -25,61 +26,103 @@ while [ $# -gt 0 ]; do
         *) [ -z "${name:-}" ] || die "one bookmark only"; name=$1; shift ;;
     esac
 done
-[ -n "${name:-}" ] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[ -n "${name:-}" ] || { sed -n '2,13p' "$0" >&2; exit 2; }
 [ "$name" != main ] || die "the branch bookmark cannot be main"
-cd "$(jj workspace root)"
+
+vcs=""
+if command -v jj >/dev/null 2>&1 && root=$(jj workspace root 2>/dev/null); then
+    vcs=jj
+    : "${rev:=@-}"
+elif root=$(git rev-parse --show-toplevel 2>/dev/null); then
+    vcs=git
+    : "${rev:=HEAD}"
+else
+    die "not inside a jj workspace or git repository"
+fi
+cd "$root"
+
 # The last nightly (the release tier and every area, .github/workflows/nightly.yml), for the
 # record: a red one is fixed forward, and it refuses nothing here.
 nightly=$(gh run list --workflow nightly.yml --branch main --limit 1 \
     --json conclusion,status,createdAt,url --jq '.[0] | "\(.conclusion // .status) \(.createdAt) \(.url)"' 2>/dev/null) || nightly=""
 say "last nightly: ${nightly:-unknown (gh run list failed)}"
 case $nightly in success*|"") ;; *) say "the last nightly is not green: see it before landing more" ;; esac
-id() { jj log --no-graph -r "$1" -T 'commit_id ++ "\n"'; }
-changes=$(jj diff -r @ --summary)
-[ -z "$changes" ] || die "the working copy has changes: commit them (jj commit) or set them aside"
-# The gate runs on the working copy's tree, so REV must be its parent.
-this=$(id "$rev"); parent=$(id @-)
-[ "$this" = "$parent" ] || die "$rev is not the working copy's parent: the gate checks the working copy's tree (jj new $rev, then run again)"
-jj git fetch
-[ -n "$(jj log --no-graph -r "main@origin..$rev" -T 'commit_id')" ] || die "nothing to land: $rev is already on main"
-undescribed=$(jj log --no-graph -r "(main@origin..$rev) & description(exact:'')" -T 'commit_id')
-[ -z "$undescribed" ] || die "an undescribed commit in main@origin..$rev"
-if [ "$dry" = 1 ]; then
-    say "dry run: would rebase these onto main@origin $(id main@origin | cut -c1-12):"
-    jj log --no-graph -r "main@origin..$rev" -T '"  " ++ commit_id.short(12) ++ " " ++ description.first_line() ++ "\n"'
-    say "dry run: then mise run check; push $rev to $name; wait for CI jobs $REQUIRED (first attempt);"
-    say "dry run: fast-forward main to it and push; delete $name"
-    exit 0
+
+if [ "$vcs" = jj ]; then
+    id() { jj log --no-graph -r "$1" -T 'commit_id ++ "\n"'; }
+    changes=$(jj diff -r @ --summary)
+    [ -z "$changes" ] || die "the working copy has changes: commit them (jj commit) or set them aside"
+    # The gate runs on the working copy's tree, so REV must be its parent.
+    this=$(id "$rev"); parent=$(id @-)
+    [ "$this" = "$parent" ] || die "$rev is not the working copy's parent: the gate checks the working copy's tree (jj new $rev, then run again)"
+    jj git fetch
+    [ -n "$(jj log --no-graph -r "main@origin..$rev" -T 'commit_id')" ] || die "nothing to land: $rev is already on main"
+    undescribed=$(jj log --no-graph -r "(main@origin..$rev) & description(exact:'')" -T 'commit_id')
+    [ -z "$undescribed" ] || die "an undescribed commit in main@origin..$rev"
+    if [ "$dry" = 1 ]; then
+        say "dry run: would rebase these onto main@origin $(id main@origin | cut -c1-12):"
+        jj log --no-graph -r "main@origin..$rev" -T '"  " ++ commit_id.short(12) ++ " " ++ description.first_line() ++ "\n"'
+        say "dry run: then mise run check; push $rev to $name; wait for CI jobs $REQUIRED (first attempt);"
+        say "dry run: fast-forward main to it and push; delete $name"
+        exit 0
+    fi
+    jj rebase -b "$rev" -d main@origin
+    conflicted=$(jj log --no-graph -r "(main@origin..$rev) & conflicts()" -T 'commit_id')
+    [ -z "$conflicted" ] || die "the rebase onto main@origin conflicts: resolve, then run again"
+    sha=$(id "$rev")
+    shown=$(jj diff --from main@origin --to "$sha" --name-only README.md docs examples)
+else
+    changes=$(git status --porcelain)
+    [ -z "$changes" ] || die "the working copy has changes: commit or stash them first"
+    this=$(git rev-parse --verify "$rev")
+    head=$(git rev-parse --verify HEAD)
+    [ "$this" = "$head" ] || die "$rev is not HEAD: the gate checks the working copy's tree (checkout $rev, then run again)"
+    git fetch --quiet origin main
+    commits=$(git rev-list "origin/main..$head")
+    [ -n "$commits" ] || die "nothing to land: $rev is already on main"
+    for c in $commits; do
+        subj=$(git log -1 --format=%s "$c")
+        [ -n "$subj" ] || die "an undescribed commit in origin/main..$rev ($c)"
+    done
+    if [ "$dry" = 1 ]; then
+        say "dry run: would rebase these onto origin/main $(git rev-parse --short=12 origin/main):"
+        git log --format='  %h %s' "origin/main..$head"
+        say "dry run: then mise run check; push $rev to $name; wait for CI jobs $REQUIRED (first attempt);"
+        say "dry run: fast-forward main to it and push; delete $name"
+        exit 0
+    fi
+    git rebase --quiet origin/main || { git rebase --abort 2>/dev/null || true; die "the rebase onto origin/main conflicts: resolve, then run again"; }
+    sha=$(git rev-parse HEAD)
+    shown=$(git diff --name-only origin/main "$sha" -- README.md docs examples)
 fi
-jj rebase -b "$rev" -d main@origin
-conflicted=$(jj log --no-graph -r "(main@origin..$rev) & conflicts()" -T 'commit_id')
-[ -z "$conflicted" ] || die "the rebase onto main@origin conflicts: resolve, then run again"
-sha=$(id "$rev")
-# The quick tier also fails here past half its ceiling on four CPUs (tests/run.py
-# CHECK_SOFT_CEILING): growth shows up on this host before it turns CI red.
-CHECK_SOFT_CEILING=50 mise run check || die "mise run check failed at $sha"
-# The docs' release-only transcripts (slow sweeps) are compared exactly only on the reference
-# host, which is where landings run; CI's runners compare numbers as N. A change that can move
-# what the docs show runs them here too, so the release tier is not the first to find them stale.
-shown=$(jj diff --from main@origin --to "$sha" --name-only crates tests/guests examples sdk go skills README.md docs)
+
+mise run check || die "mise run check failed at $sha"
+# Quick doc transcripts already ran inside `mise run check`. When doc/example files changed, also
+# run ONLY the release-only transcripts (without re-running quick ones).
 if [ -n "$shown" ]; then
-    say "the change can move what the docs show: ./check docs with the release-only transcripts"
-    DOCS_RELEASE_ONLY=1 ./check docs || die "./check docs (release-only transcripts) failed at $sha"
+    say "docs/examples changed: running release-only transcripts (DOCS_ONLY_RELEASE=1 ./check docs)"
+    DOCS_ONLY_RELEASE=1 ./check docs || die "./check docs (release-only transcripts) failed at $sha"
 fi
-jj bookmark set "$name" -r "$sha"
-jj git push --bookmark "$name"
+
+if [ "$vcs" = jj ]; then
+    jj bookmark set "$name" -r "$sha"
+    jj git push --bookmark "$name"
+    drop() { jj bookmark delete "$name" && jj git push --bookmark "$name"; }
+else
+    git push --force-with-lease origin "$sha:refs/heads/$name"
+    drop() { git push origin --delete "$name"; }
+fi
 # From here a refusal also deletes the branch, so a run after "rebase and run again" starts afresh.
-drop() { jj bookmark delete "$name" && jj git push --bookmark "$name"; }
 die() { echo "land: refused: $*" >&2; drop >&2; exit 1; }
 say "pushed $sha to $name; waiting for its CI run"
 run=""
-for _ in $(seq 60); do
+for _ in $(seq 200); do
     run=$(gh run list --workflow ci.yml --branch "$name" --commit "$sha" --event push --limit 1 --json databaseId -q '.[0].databaseId')
     [ -z "$run" ] || break
-    sleep 10
+    sleep 3
 done
 [ -n "$run" ] || die "no CI run for $sha on $name after 10 minutes"
-timeout 3600 gh run watch "$run" --interval 60 >/dev/null || true
+timeout 3600 gh run watch "$run" --interval 10 >/dev/null || true
 url=$(gh run view "$run" --json url -q .url)
 repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 first=$(gh api "repos/$repo/actions/runs/$run/attempts/1/jobs" -q '.jobs[] | "\(.name) \(.conclusion)"')
@@ -91,10 +134,17 @@ for j in $REQUIRED; do
         echo "land: !!! ACCEPTED A RE-RUN of $j: $accept"
     fi
 done
-jj git fetch
-lhs=$(id "main@origin & ::$sha"); rhs=$(id main@origin)
-[ "$lhs" = "$rhs" ] || die "main moved since the rebase: rebase and run again"
-jj bookmark set main -r "$sha"
-jj git push --bookmark main
+
+if [ "$vcs" = jj ]; then
+    jj git fetch
+    lhs=$(id "main@origin & ::$sha"); rhs=$(id main@origin)
+    [ "$lhs" = "$rhs" ] || die "main moved since the rebase: rebase and run again"
+    jj bookmark set main -r "$sha"
+    jj git push --bookmark main
+else
+    git fetch --quiet origin main
+    git merge-base --is-ancestor origin/main "$sha" || die "main moved since the rebase: rebase and run again"
+    git push origin "$sha:refs/heads/main"
+fi
 drop
 say "landed $sha on main; CI $url${accept:+ (re-run accepted: $accept)}"

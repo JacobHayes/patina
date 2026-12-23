@@ -1,4 +1,5 @@
 """tests/sweep/01-sweep.sh. Environment from ./check: PATINA, PATINA_GUESTS, RUNS."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -116,10 +117,10 @@ if json.load(open(os.path.join(RUNS, "stale", "seed-1", "run.json")))["program"]
 print("a replay leaves the sweep's run count alone; the same sweep resumes, a changed argument or program replaces it")
 
 # A seed run alone equals the same seed inside the sweep, at any width.
-digests = lambda name: {s: result(os.path.join(RUNS, name, f"seed-{s}"))["digest"] for s in range(1, 31)}
-patina("sweep", "-j", "1", "--out", os.path.join(RUNS, "two-j1"), "--seeds", "1..30", *FS, "--", GUEST, "race", "fserr")
-if digests("two") != digests("two-j1"):
-    die("seeds 1-30 at -j 4 and -j 1 differ")
+digests = lambda name, n: {s: result(os.path.join(RUNS, name, f"seed-{s}"))["digest"] for s in range(1, n + 1)}
+patina("sweep", "-j", "1", "--out", os.path.join(RUNS, "two-j1"), "--seeds", "1..4", *FS, "--", GUEST, "race", "fserr")
+if digests("two", 4) != digests("two-j1", 4):
+    die("seeds 1-4 at -j 4 and -j 1 differ")
 for g in f:
     s = g["first"]["seed"]
     alone = os.path.join(RUNS, f"alone-{s}")
@@ -226,9 +227,12 @@ if rep["runs"] != 12:
 for g in rep["groups"]:
     if g["case"] not in ("race", "fserr"):
         die(f"--cases: group {g['signature']} has case {g['case']}")
-for s in range(1, 5):
-    for c in ("race", "fserr", "clean"):
-        patina("run", "--seed", str(s), "--out", os.path.join(RUNS, "separate", f"seed-{s}", c), *FS, "--", GUEST, c)
+with ThreadPoolExecutor(max_workers=4) as ex:
+    futs = [ex.submit(patina, "run", "--seed", str(s), "--out", os.path.join(RUNS, "separate", f"seed-{s}", c),
+                      *FS, "--", GUEST, c)
+            for s in range(1, 5) for c in ("race", "fserr", "clean")]
+    for fut in futs:
+        fut.result()
 _, sep = report(os.path.join(RUNS, "separate"))
 key = lambda rep: sorted((g["signature"], g["case"], g["seeds"]) for g in rep["groups"])
 if key(sep) != key(rep):

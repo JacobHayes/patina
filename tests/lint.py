@@ -58,6 +58,19 @@ PRINT = re.compile(r"^\s*(?:echo|printf|print\(|f\.write\()")
 SEED = re.compile(r"""--seed["',= ]+\d""")
 FINDING = re.compile(r"\b(?:failure|violation|liveness|deadlock)\b")
 SHSLEEP = re.compile(r"(?:^|[;&|(]|\bthen|\bdo|\belse)\s*(?P<s>sleep)\s")
+SH_DO = re.compile(r"(?:^|[;\s])do(?:\s|$)")
+SH_DONE = re.compile(r"(?:^|[;\s])done\b")
+SHAPE_PLAIN = re.compile(r"[^'\"#\\()<\n$]+")
+SHAPE_DQ = re.compile(r"[^\"\\$\n]+")
+SHAPE_SQ = re.compile(r"[^'\n]+")
+HEREDOC_RE = re.compile(r"<<(-?)\s*['\"]?(\w+)['\"]?")
+NEG_END = re.compile(r";|&&|\|\||\n|\bthen\b")
+LBRACE = re.compile(r"(?:^|\s)\{(?:\s|$)")
+RBRACE = re.compile(r"(?:^|[\s;])\}")
+SUB_OPEN = re.compile(r"\$\(")
+COUNTED_PIPE = re.compile(r"\s*(?:wc|grep -c|awk)\b")
+RM_ARG1 = re.compile(r"\"?\$(?:\w|\{\w+(?!:\?)[^}]*\})")
+RM_ARG2 = re.compile(r"\"?\$\{\w+(?!:\?)[}#%/:-]")
 
 
 def code(line):
@@ -71,31 +84,47 @@ def allowed(lines, i, rule):
 
 
 def lint(path):
-    lines = open(path).read().split("\n")
+    text = open(path).read()
+    lines = text.split("\n")
     found, tainted = [], set()
+    tainted_re = None
+    is_sh = path.endswith((".sh", ".inc"))
+    loop_depth = 0
     for i, line in enumerate(lines):
         c = code(line)
-        names = r"(?<![\w-])(?:" + "|".join(map(re.escape, tainted)) + r")\b" if tainted else None
-        if CLOCK.search(c) or (names and re.search(names, c)):
+        if CLOCK.search(c) or (tainted_re and tainted_re.search(c)):
             m = ASSIGN.search(c)
             if m:
-                tainted.add(next(g for g in m.groups() if g))
+                name = next(g for g in m.groups() if g)
+                if name not in tainted:
+                    tainted.add(name)
+                    tainted_re = re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, tainted)) + r")\b")
             elif COMPARE.search(c) and not PRINT.search(c):
                 found.append((i, "wall-clock"))
-        if SEED.search(c) and any(FINDING.search(code(x)) for x in lines[i + 1:i + 11]):
+        if "--seed" in c and SEED.search(c) and any(FINDING.search(code(x)) for x in lines[i + 1:i + 11]):
             found.append((i, "seed"))
-        if path.endswith((".sh", ".inc")):
-            m = SHSLEEP.search(c)
-            before = c[:m.start("s")] if m else ""
-            depth = sum(len(re.findall(r"(?:^|[;\s])do(?:\s|$)", x)) - len(re.findall(r"(?:^|[;\s])done\b", x))
-                        for x in lines[:i] + [before])
-            if m and depth <= 0:
-                found.append((i, "sleep"))
-    if path.endswith(".py"):
-        tree = ast.parse("\n".join(lines))
-        loops = {id(n) for loop in ast.walk(tree) if isinstance(loop, (ast.For, ast.While)) for n in ast.walk(loop)}
-        found += [(n.lineno - 1, "sleep") for n in ast.walk(tree)
-                  if isinstance(n, ast.Call) and ast.unparse(n.func) == "time.sleep" and id(n) not in loops]
+        if is_sh:
+            if "sleep" in c:
+                m = SHSLEEP.search(c)
+                if m:
+                    before = c[:m.start("s")]
+                    depth = loop_depth + len(SH_DO.findall(before)) - len(SH_DONE.findall(before))
+                    if depth <= 0:
+                        found.append((i, "sleep"))
+            if "do" in line:
+                loop_depth += len(SH_DO.findall(line)) - len(SH_DONE.findall(line))
+    if path.endswith(".py") and "sleep" in text:
+        tree = ast.parse(text)
+        def visit(node, in_loop):
+            if isinstance(node, (ast.For, ast.While)):
+                in_loop = True
+            elif (not in_loop and isinstance(node, ast.Call)
+                  and isinstance(node.func, ast.Attribute) and node.func.attr == "sleep"
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == "time"):
+                found.append((node.lineno - 1, "sleep"))
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_loop)
+        visit(tree, False)
     return [(i, r) for i, r in found if not allowed(lines, i, r)], lines
 
 
@@ -103,10 +132,9 @@ def shape(text):
     """TEXT with quoted characters as "x" and comments and here-document bodies as spaces (lines
     and lengths kept), and the $(...) depth of every character."""
     out, depth, stack = [], [], []  # stack: "sub" (a $(...)), "par" (a paren inside one), '"'
-    i, n, sq, heredocs = 0, len(text), False, []
+    i, n, sq, heredocs, d = 0, len(text), False, [], 0
     while i < n:
         c, top = text[i], (stack[-1] if stack else None)
-        d = stack.count("sub")
         if c == "\n" and heredocs and not sq and top != '"':
             out.append(c); depth.append(d); i += 1
             while heredocs:  # skip the bodies, up to each terminator line
@@ -114,46 +142,64 @@ def shape(text):
                 while i < n:
                     j = text.find("\n", i); j = n if j < 0 else j
                     line = text[i:j]
-                    out.append(" " * (j - i) + ("\n" if j < n else "")); depth += [d] * (j - i + (j < n))
+                    ln = j - i
+                    out.append(" " * ln + ("\n" if j < n else "")); depth.extend([d] * (ln + (j < n)))
                     i = j + 1
                     if (line.lstrip("\t") if strip else line) == word:
                         break
             continue
         if sq:
-            sq = c != "'"
-            out.append(c if c in "'\n" else "x"); depth.append(d); i += 1
+            m = SHAPE_SQ.match(text, i)
+            if m:
+                ln = m.end() - i
+                out.append("x" * ln); depth.extend([d] * ln); i = m.end()
+            else:
+                sq = c != "'"
+                out.append(c); depth.append(d); i += 1
             continue
         if c == "\\" and i + 1 < n:
-            out.append("xx" if top == '"' else c + text[i + 1]); depth += [d, d]; i += 2
+            out.append("xx" if top == '"' else text[i:i + 2]); depth.extend([d, d]); i += 2
             continue
         if top == '"':
-            if c == '"':
-                stack.pop(); out.append(c)
+            m = SHAPE_DQ.match(text, i)
+            if m:
+                ln = m.end() - i
+                out.append("x" * ln); depth.extend([d] * ln); i = m.end()
+            elif c == '"':
+                stack.pop(); out.append(c); depth.append(d); i += 1
             elif text.startswith("$(", i):
-                stack.append("sub"); out.append("$("); depth.append(d); i += 1
+                stack.append("sub"); out.append("$("); depth.extend([d, d]); d += 1; i += 2
             else:
-                out.append(c if c == "\n" else "x")
-            depth.append(d); i += 1
+                out.append(c if c == "\n" else "x"); depth.append(d); i += 1
+            continue
+        m = SHAPE_PLAIN.match(text, i)
+        if m:
+            ln = m.end() - i
+            out.append(text[i:m.end()]); depth.extend([d] * ln); i = m.end()
             continue
         if c == "#" and (i == 0 or text[i - 1] in " \t\n;"):
             j = text.find("\n", i); j = n if j < 0 else j
-            out.append(" " * (j - i)); depth += [d] * (j - i); i = j
+            ln = j - i
+            out.append(" " * ln); depth.extend([d] * ln); i = j
             continue
         if c == "'":
             sq = True
         elif c == '"':
             stack.append('"')
         elif text.startswith("$(", i) and not text.startswith("$((", i):
-            stack.append("sub"); out.append("$("); depth += [d, d + 1]; i += 2
+            stack.append("sub"); out.append("$("); depth.extend([d, d + 1]); d += 1; i += 2
             continue
         elif c == "(" and top in ("sub", "par"):
             stack.append("par")
         elif c == ")" and top in ("sub", "par"):
-            stack.pop()
+            out.append(c); depth.append(d); i += 1
+            if stack.pop() == "sub":
+                d -= 1
+            continue
         elif c == "<" and top != '"':
-            m = re.match(r"<<(-?)\s*['\"]?(\w+)['\"]?", text[i:])
-            if m and not text.startswith("<<<", i):
-                heredocs.append((m.group(2), m.group(1) == "-"))
+            hm = HEREDOC_RE.match(text, i)
+            if hm and not text.startswith("<<<", i):
+                heredocs.append((hm.group(2), hm.group(1) == "-"))
         out.append(c); depth.append(d); i += 1
     return "".join(out), depth
 
@@ -200,7 +246,7 @@ def shell_lint(path, own):
     for m in NEGATED.finditer(masked):
         p = m.end() if m.group("neg") else m.start()
         if m.group("neg"):
-            end = re.compile(r";|&&|\|\||\n|\bthen\b").search(masked, p)
+            end = NEG_END.search(masked, p)
             seg, q = masked[p:end.start() if end else len(masked)], p
         else:
             seg, q = segment(masked, depth, p)
@@ -211,35 +257,34 @@ def shell_lint(path, own):
     # -le, -lt): [ ] does not see A's status.
     for m in TEST.finditer(masked):
         t, base = m.group(), m.start()
-        subs = [k.start() for k in re.finditer(r"\$\(", t)]
-        if not subs:
+        if "$(" not in t:
             continue
         counted = [k for k in PIPE.finditer(t) if depth[base + k.start()] > depth[base]
-                   and re.match(r"\s*(?:wc|grep -c|awk)\b", t[k.end():])]
+                   and COUNTED_PIPE.match(t, k.end())]
         if VACUOUS.search(t) or counted and VACUOUS_NUM.search(t):
             found.append((line_of(base), "test-subst"))
     mlines = masked.split("\n")
     for i, line in enumerate(mlines):
         if i and mlines[i - 1].rstrip().endswith("\\"):
             line = "\\" + line  # a continued line: its first word is no command
-        if SUBST_STATUS.search(line):
+        if "$(" in line and SUBST_STATUS.search(line):
             found.append((i, "subst-status"))
-        if SETOFF.search(line):
+        if ("set" in line or "shopt" in line) and SETOFF.search(line):
             found.append((i, "set-off"))
-        if ECHOGREP.search(line):
+        if "grep" in line and ECHOGREP.search(line):
             found.append((i, "echo-grep"))
-        if PLAINSH.search(line):
+        if "sh" in line and PLAINSH.search(line):
             found.append((i, "plain-sh"))
-        m = RM.search(lines[i])
-        if m:
-            for arg in m.group(1).split():
-                if re.match(r"\"?\$(?:\w|\{\w+(?!:\?)[^}]*\})", arg) and not arg.lstrip('"').startswith("${") or \
-                        re.match(r"\"?\$\{\w+(?!:\?)[}#%/:-]", arg):
-                    found.append((i, "rm-var"))
-                    break
+        if "rm" in lines[i]:
+            m = RM.search(lines[i])
+            if m:
+                for arg in m.group(1).split():
+                    if RM_ARG1.match(arg) and not arg.lstrip('"').startswith("${") or RM_ARG2.match(arg):
+                        found.append((i, "rm-var"))
+                        break
     # cd in a function body (brace depth counted on the masked text).
     fdepth = 0
-    for i, line in enumerate(masked.split("\n")):
+    for i, line in enumerate(mlines):
         start = FUNC.search(line)
         if fdepth or start:
             for m in CD.finditer(line):
@@ -249,7 +294,7 @@ def shell_lint(path, own):
             if start and not fdepth:
                 fdepth = line[start.end() - 1:].count("{") - line[start.end() - 1:].count("}")
             else:
-                fdepth += len(re.findall(r"(?:^|\s)\{(?:\s|$)", line)) - len(re.findall(r"(?:^|[\s;])\}", line))
+                fdepth += len(LBRACE.findall(line)) - len(RBRACE.findall(line))
             fdepth = max(fdepth, 0)
     if own:
         first = lines[0] if lines else ""
