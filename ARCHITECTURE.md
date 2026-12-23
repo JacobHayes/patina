@@ -289,9 +289,11 @@ scheduler (`sup/sched.rs`) picks the next runnable thread with a draw from the s
 queues, the virtual clock and its timers, virtual signals, processes, parked I/O, the network
 wire and crash points are all supervisor state (`sup/`).
 
-Virtual time advances only by what the program does: each trap charges a fixed amount, and
-when every thread sleeps the clock jumps to the next deadline (`sup/time.rs`). A run of a
-program that sleeps an hour takes milliseconds.
+Virtual time advances only by what the program does: each trap charges a fixed amount (emulated
+timestamp-counter reads — `rdtsc`/`rdtscp`/`cntvct_el0` — add 0..512 ns of deterministic
+seed-derived `Stream::Tsc` jitter so consecutive counter deltas are non-constant), and when every
+thread sleeps the clock jumps to the next deadline (`sup/time.rs`). A run of a program that sleeps
+an hour takes milliseconds.
 
 ## Machines
 
