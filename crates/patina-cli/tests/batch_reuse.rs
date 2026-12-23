@@ -261,3 +261,46 @@ fn batch_reuse_timeout_cancellation_and_recovery() {
         cold_log
     );
 }
+
+#[test]
+fn batch_reuse_proc_self_maps_identical_to_run() {
+    // Reading `/proc/self/maps` from a dynamically linked binary exercises VMA coalescing
+    // across zygote (`patina batch`) vs cold (`patina run`) execution — in particular on x86_64,
+    // where `ld-linux-x86-64.so.2`'s RELRO `mprotect(PROT_READ)` cannot merge back into the
+    // preceding `r--p` segment in the kernel after `fork()` chains `anon_vma`.
+    for (tag, extra) in [
+        ("points", &["--preempt", "points"][..]),
+        ("traps", &["--preempt", "traps"][..]),
+    ] {
+        let tmp = TempDir::new(&format!("maps-{tag}"));
+        let cold_dir = tmp.path().join("cold");
+        let cold = cold_run(&cold_dir, 1, extra, &["/bin/cat", "/proc/self/maps"]);
+        let cold_digest = cold["digest"].as_str().expect("cold digest");
+        let cold_log = fs::read(cold_dir.join("boot-1/boundary.log")).expect("cold boundary.log");
+        let cold_stdout = fs::read(cold_dir.join("boot-1/stdout")).expect("cold stdout");
+        assert!(!cold_stdout.is_empty(), "{tag}: empty /proc/self/maps");
+
+        let batch_dir = tmp.path().join("batch");
+        let reqs = vec![serde_json::json!({ "id": 1, "seed": 1, "out": batch_dir })];
+        let mut batch_args = vec!["-j", "1"];
+        batch_args.extend_from_slice(extra);
+        batch_args.extend_from_slice(&["--", "/bin/cat", "/proc/self/maps"]);
+        let resps = run_batch(&batch_args, &reqs);
+        assert_eq!(resps.len(), 1);
+        assert_eq!(resps[0]["outcome"], "ok", "{tag}: {}", resps[0]);
+        assert_eq!(
+            resps[0]["digest"], cold_digest,
+            "{tag}: digest mismatch between batch (zygote) and cold run"
+        );
+        assert_eq!(
+            fs::read(batch_dir.join("boot-1/stdout")).unwrap(),
+            cold_stdout,
+            "{tag}: /proc/self/maps differs between batch (zygote) and cold run"
+        );
+        assert_eq!(
+            fs::read(batch_dir.join("boot-1/boundary.log")).unwrap(),
+            cold_log,
+            "{tag}: boundary.log differs between batch (zygote) and cold run"
+        );
+    }
+}
