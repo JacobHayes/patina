@@ -391,7 +391,7 @@ pub const LISTNS: u64 = 470;
 pub const RSEQ_SLICE_YIELD: u64 = 471;
 
 /// Names by number; numbers no call has are `None`.
-pub static NAMES: [Option<&str>; NR_COUNT] = {
+pub(crate) const NAMES_CONST: [Option<&str>; NR_COUNT] = {
     let mut n: [Option<&str>; NR_COUNT] = [None; NR_COUNT];
     n[0] = Some("read");
     n[1] = Some("write");
@@ -780,6 +780,9 @@ pub static NAMES: [Option<&str>; NR_COUNT] = {
     n[471] = Some("rseq_slice_yield");
     n
 };
+
+/// Names by number; numbers no call has are `None`.
+pub static NAMES: [Option<&str>; NR_COUNT] = NAMES_CONST;
 
 /// Every constant above with its name, for the tests.
 #[cfg(test)]

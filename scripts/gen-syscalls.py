@@ -49,13 +49,22 @@ def write(path, arch, src, own, other):
     out += [
         "",
         "/// Names by number; numbers no call has are `None`.",
-        "pub static NAMES: [Option<&str>; NR_COUNT] = {",
+        "pub(crate) const NAMES_CONST: [Option<&str>; NR_COUNT] = {",
         "    let mut n: [Option<&str>; NR_COUNT] = [None; NR_COUNT];",
     ]
     for name, nr in sorted(own.items(), key=lambda kv: kv[1]):
         out.append(f'    n[{nr}] = Some("{name}");')
-    out += ["    n", "};", "", "/// Every constant above with its name, for the tests.", "#[cfg(test)]",
-            "pub(crate) const BY_NAME: &[(&str, u64)] = &["]
+    out += [
+        "    n",
+        "};",
+        "",
+        "/// Names by number; numbers no call has are `None`.",
+        "pub static NAMES: [Option<&str>; NR_COUNT] = NAMES_CONST;",
+        "",
+        "/// Every constant above with its name, for the tests.",
+        "#[cfg(test)]",
+        "pub(crate) const BY_NAME: &[(&str, u64)] = &[",
+    ]
     for n in names:
         out.append(f'    ("{n}", {n.upper()}),')
     out += ["];", ""]
