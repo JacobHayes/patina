@@ -6,7 +6,9 @@
 //! is a load and a branch. There are no dependencies and no build flags, and on any target but
 //! Linux x86_64 and aarch64 the crate compiles to the inert path, so code ships it
 //! unconditionally. It works in `no_std`. The feature `compute` (off by default) adds the
-//! hooks of compute points: see the module `compute`.
+//! hooks of compute points: see the module `compute`. The feature `enforce` (off by default)
+//! panics outside Patina when [`always!`], [`AlwaysFamily::check`], [`unreachable!`], or
+//! [`violation`] fails, while still recording violations into Patina's ledger under simulation.
 //!
 //! ```
 //! fn commit(ledger: &mut Vec<u64>, entry: u64) {
@@ -92,7 +94,9 @@ pub fn control(words: &str) -> Result<(), i32> {
 }
 
 /// Report a failed invariant under a label computed at run time. The label is not declared
-/// ahead, so prefer [`always!`] with a literal label.
+/// ahead, so prefer [`always!`] with a literal label. With feature `enforce`, panics outside
+/// Patina.
+#[track_caller]
 pub fn violation(label: &str, detail: &str) {
     sys::violation(label, detail);
 }
@@ -277,6 +281,7 @@ impl AlwaysFamily {
         }
     }
     /// Assert `cond` for one instance; `detail` names it and is formatted only on failure.
+    #[track_caller]
     pub fn check(&self, cond: bool, detail: impl core::fmt::Display) {
         self.site.always(cond, self.label, |w| {
             let _ = core::fmt::Write::write_fmt(w, format_args!("{detail}"));
@@ -346,5 +351,80 @@ mod tests {
         quiet_end();
         assert_eq!(quiet(|| 42), 42);
         assert!(!is_simulated());
+    }
+
+    #[cfg(not(feature = "enforce"))]
+    #[test]
+    fn invariants_are_inert_outside_patina_by_default() {
+        always_family!(FAMILY_INERT, "family-inert");
+        always!(false, "always-inert", "detail {}", 1);
+        FAMILY_INERT.check(false, "instance 1");
+        unreachable!("unreachable-inert", "detail");
+        violation("violation-inert", "detail");
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    fn enforce_allows_passing_invariants_and_non_invariants() {
+        always_family!(FAMILY_OK, "family-ok");
+        for i in 0..4 {
+            always!(i < 4, "always-ok", "i={i}");
+            FAMILY_OK.check(i < 4, i);
+        }
+        sometimes!(false, "sometimes-ok");
+        reachable!("reachable-ok");
+        assert!(!buggify!("buggify-ok"));
+        assert_eq!(knob!("knob-ok", 7, 1, 10), 7);
+        assert!(!delay!("delay-ok"));
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    #[should_panic(expected = "patina invariant violated: balance-non-negative: balance -1")]
+    fn enforce_always_panics_with_detail() {
+        let balance = -1;
+        always!(balance >= 0, "balance-non-negative", "balance {balance}");
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    #[should_panic(expected = "patina invariant violated: no-detail")]
+    fn enforce_always_panics_without_detail() {
+        always!(false, "no-detail");
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    #[should_panic(expected = "patina invariant violated: pass-then-fail: step 1")]
+    fn enforce_always_panics_after_prior_pass() {
+        fn check(ok: bool, step: u32) {
+            always!(ok, "pass-then-fail", "step {step}");
+        }
+        check(true, 0);
+        check(false, 1);
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    #[should_panic(expected = "patina invariant violated: family-fail: shard=3")]
+    fn enforce_always_family_panics() {
+        always_family!(FAMILY_FAIL, "family-fail");
+        FAMILY_FAIL.check(true, "shard=0");
+        FAMILY_FAIL.check(false, "shard=3");
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    #[should_panic(expected = "patina invariant violated: never-here: byte 200")]
+    fn enforce_unreachable_panics() {
+        let b = 200u8;
+        unreachable!("never-here", "byte {b}");
+    }
+
+    #[cfg(feature = "enforce")]
+    #[test]
+    #[should_panic(expected = "patina invariant violated: dyn-label: bad state")]
+    fn enforce_violation_panics() {
+        violation("dyn-label", "bad state");
     }
 }

@@ -16,3 +16,7 @@ repository.workspace = true
 # The hooks of code rebuilt with LLVM's coverage pass (compute points; src/compute.rs). Off by
 # default: a fuzzer's runtime defines the same symbols.
 compute = []
+# Enforce invariants outside Patina: a failed `always!`, `AlwaysFamily::check`, `unreachable!`,
+# or `violation` panics when not running under Patina. Under Patina, violations are still
+# recorded into Patina's ledger without panicking.
+enforce = []

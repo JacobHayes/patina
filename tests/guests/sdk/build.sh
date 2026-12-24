@@ -15,6 +15,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 rustc -O --edition 2024 --crate-type rlib --crate-name patina_dst -o "$tmp/libpatina_dst.rlib" "$root/crates/patina/src/lib.rs"
 rustc -O --edition 2024 --extern patina_dst="$tmp/libpatina_dst.rlib" -o "$out/sdk-rs" "$here/guest.rs"
+rustc -O --edition 2024 --crate-type rlib --crate-name patina_dst --cfg 'feature="enforce"' -o "$tmp/libpatina_dst_enforce.rlib" "$root/crates/patina/src/lib.rs"
+rustc -O --edition 2024 --extern patina_dst="$tmp/libpatina_dst_enforce.rlib" -o "$out/sdk-rs-enforce" "$here/guest.rs"
 (cd "$here/go" && GOCACHE=$PATINA_BUILD_DIR/gocache GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-mod=mod go build -o "$out/sdk-go" .)
 cp "$root/sdk/python/patina.py" "$out/patina.py"
 cp "$here/guest.py" "$out/sdk-py.py"

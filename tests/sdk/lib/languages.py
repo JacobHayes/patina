@@ -65,3 +65,33 @@ if len({repr(t) for t in tables.values()}) != 1:
 if len(set(lines.values())) != 1 or "1" not in lines["c"].split()[0]:
     die(f"decisions differ, or no point fired: {lines}")
 print("four languages: equal site tables and decisions")
+
+# Rust `enforce` feature: panics outside Patina on failed `always!` / `unreachable!`,
+# while still recording violations into Patina's ledger without panicking under simulation.
+enforce = ["/guest/sdk-rs-enforce"]
+st, out, err = native(enforce, "script")
+if st != 0 or err or out != INERT:
+    die(f"rust-enforce script natively: exit {st}, out {out!r}, err {err!r}")
+st, _, err = native(enforce, "fail")
+if st == 0 or "patina invariant violated: must-hold: balance -1" not in err:
+    die(f"rust-enforce fail natively: exit {st}, stderr {err!r}")
+st, _, err = native(enforce, "unreach")
+if st == 0 or "patina invariant violated: never-here: reached" not in err:
+    die(f"rust-enforce unreach natively: exit {st}, stderr {err!r}")
+
+r = run("01/rust-enforce-fail", 1, enforce, "fail")
+if r.cls != "violation" or r.outcome["message"] != "must-hold: balance -1" or r.status != r.outcome["exit"] or r.status == 0:
+    die(f"rust-enforce fail (record): {r.cls} exit {r.status} {r.outcome['message']!r}")
+if r.sdk["violation"] != {"label": "must-hold", "detail": "balance -1"}:
+    die(f"rust-enforce fail (record): sdk.violation {r.sdk['violation']}")
+if r.site("before-fail")["held"] != 1 or r.site("after-fail")["evaluated"] != 1:
+    die("rust-enforce fail (record): expected run to continue past the violation without panicking")
+
+r = run("01/rust-enforce-fail-stop", 1, enforce, "fail", flags=["--sdk-always=stop"])
+if r.cls != "violation" or r.outcome["message"] != "must-hold: balance -1" or r.site("after-fail")["evaluated"] != 0:
+    die(f"rust-enforce fail (stop): {r.cls} {r.outcome['message']!r}")
+
+r = run("01/rust-enforce-unreach", 1, enforce, "unreach")
+if r.cls != "violation" or r.outcome["message"] != "never-here: reached":
+    die(f"rust-enforce unreach: {r.cls} {r.outcome['message']!r}")
+print("rust enforce: panics natively on violation, records under Patina")
