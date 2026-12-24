@@ -34,8 +34,12 @@ replay: patina replay /tmp/app/patina-out/run-0
 
 It starts in an empty, writable `/work` (its working directory and `HOME`), sees the host's
 `/usr` and its own directory read-only, and no network beyond the run. Give it inputs with
-`--disk DIR` (copied in as the starting `/work`), `--mount SRC:DST`, `--env K=V`, `--stdin
-FILE`; a `not in the sandbox:` line names what to mount. The program after `--` is found on the
+`--disk DIR` (copied in as the starting `/work`), `--image PATH` (a local OCI image layout
+directory or rootfs tar archive, extracted into a content-addressed read-only cache under
+`$XDG_CACHE_HOME/patina/images/`; image config metadata such as `Env`/`Entrypoint`/`WorkingDir`/`User`
+is ignored, setuid bits are stripped, cached images are not auto-evicted, and re-extracting after
+clearing the cache assigns new host inode numbers), `--mount SRC:DST`, `--env K=V`, `--stdin FILE`;
+a `not in the sandbox:` line names what to mount. The program after `--` is found on the
 host; a script that exists only in `/work` runs as `sh ./script`. Make this run end `ok` before
 going on: anything else is a setup problem.
 

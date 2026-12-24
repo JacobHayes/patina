@@ -516,6 +516,7 @@ pub fn rerun_command(run: &Value, seed: u64, dir: &Path) -> String {
         "coverage",
         "cmplog",
         "sdk-always",
+        "image",
     ];
     // A case's checker gets its case, and a checker its timeout, only from run.json.
     let config_only = have
@@ -537,6 +538,9 @@ pub fn rerun_command(run: &Value, seed: u64, dir: &Path) -> String {
         };
         for e in &cfg.env {
             flag("--env", e.clone());
+        }
+        if let Some(img) = &cfg.image {
+            flag("--image", img.display().to_string());
         }
         for m in &cfg.mounts {
             let c = if m.copy { ":copy" } else { "" };

@@ -16,6 +16,7 @@ mod faults;
 mod guest_profile;
 mod guide;
 mod host;
+mod image;
 mod inputs;
 mod insn;
 mod launch;

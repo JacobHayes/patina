@@ -23,10 +23,18 @@ pub fn fingerprints(o: &Opts) -> Value {
             .as_ref()
             .map(|w| json!({"dst": format!("machine.{} work", n.name), "fp": of(w, CAP, false)}))
     });
+    let image = o
+        .image
+        .as_ref()
+        .map(|img| json!({"dst": "/", "fp": img.digest, "extract_id": img.extract_id}));
     Value::Array(
-        cfg.mounts
-            .iter()
-            .map(|m| json!({"dst": m.dst, "fp": of(&m.src, CAP, !m.copy)}))
+        image
+            .into_iter()
+            .chain(
+                cfg.mounts
+                    .iter()
+                    .map(|m| json!({"dst": m.dst, "fp": of(&m.src, CAP, !m.copy)})),
+            )
             .chain(machines)
             .collect(),
     )
@@ -114,8 +122,19 @@ pub fn changed(run: &Value, o: &Opts) -> Vec<String> {
     let now = now.as_array().map(Vec::as_slice).unwrap_or(&[]);
     was.iter()
         .zip(now)
-        .filter(|(a, b)| a["dst"] == b["dst"] && a["fp"].is_string() && a["fp"] != b["fp"])
-        .filter_map(|(a, _)| a["dst"].as_str().map(str::to_string))
+        .filter_map(|(a, b)| {
+            if a["dst"] != b["dst"] || !a["fp"].is_string() {
+                return None;
+            }
+            let dst = a["dst"].as_str()?;
+            if a["fp"] != b["fp"] {
+                return Some(dst.to_string());
+            }
+            if dst == "/" && a["extract_id"].is_string() && a["extract_id"] != b["extract_id"] {
+                return Some("/ (image was re-extracted)".to_string());
+            }
+            None
+        })
         .collect()
 }
 
@@ -136,9 +155,19 @@ fn recorded_programs(run: &Value) -> Vec<Program> {
 /// or replaced with a byte-identical copy via `cp && mv`).
 pub fn replaced_programs(run: &Value, cfg: &Config) -> Vec<String> {
     let under = |p: &str, d: &str| p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
+    let image_root = cfg
+        .image
+        .as_deref()
+        .and_then(|p| crate::image::resolve(p).ok())
+        .map(|i| i.rootfs);
     let mut out = Vec::new();
     for p in recorded_programs(run) {
         if p.copied {
+            continue;
+        }
+        // Image-backed programs are keyed by the image digest in `inputs::changed` and verified
+        // by SHA-256 in `replay::load`; re-extracting after a cache wipe gives new host inodes.
+        if image_root.as_ref().is_some_and(|r| p.host.starts_with(r)) {
             continue;
         }
         if p.dir.is_none()
@@ -216,6 +245,12 @@ fn guest_image_to_host(guest_path: &str, cfg: &Config, progs: &[Program]) -> Opt
     {
         return None;
     }
+    if let Some(img_src) = &cfg.image {
+        if let Ok(img) = crate::image::resolve(img_src) {
+            return crate::image::resolve_in_rootfs(&img.rootfs, guest_path);
+        }
+        return None;
+    }
     for sys_root in ["/usr", "/lib", "/lib64", "/bin", "/sbin"] {
         if under(guest_path, sys_root) {
             return Some(PathBuf::from(guest_path));
@@ -237,6 +272,11 @@ pub fn replaced_images(
     };
     let now_imgs = replayed.and_then(|r| r["rewrite"]["images"].as_array());
     let progs = recorded_programs(run);
+    let image_root = cfg
+        .image
+        .as_deref()
+        .and_then(|p| crate::image::resolve(p).ok())
+        .map(|i| i.rootfs);
     let mut out = Vec::new();
     for img in was_imgs {
         let Some(path) = img["path"].as_str() else {
@@ -247,6 +287,9 @@ pub fn replaced_images(
         let Some(host_path) = guest_image_to_host(path, cfg, &progs) else {
             continue;
         };
+        let in_image = image_root
+            .as_ref()
+            .is_some_and(|r| host_path.starts_with(r));
         if let Some(now_img) =
             now_imgs.and_then(|arr| arr.iter().find(|x| x["path"].as_str() == Some(path)))
         {
@@ -259,9 +302,11 @@ pub fn replaced_images(
                     continue;
                 }
             }
-            if let (Some(w), Some(n)) = (was_ino, now_img["ino"].as_u64()) {
-                if n != w {
-                    out.push(format!("{path} (host inode changed: {w} -> {n})"));
+            if !in_image {
+                if let (Some(w), Some(n)) = (was_ino, now_img["ino"].as_u64()) {
+                    if n != w {
+                        out.push(format!("{path} (host inode changed: {w} -> {n})"));
+                    }
                 }
             }
             continue;
@@ -271,11 +316,13 @@ pub fn replaced_images(
                 out.push(format!("{path} (host file removed or unreadable)"));
             }
             Ok(md) => {
-                if let Some(w) = was_ino {
-                    let now_ino = md.ino();
-                    if now_ino != w {
-                        out.push(format!("{path} (host inode changed: {w} -> {now_ino})"));
-                        continue;
+                if !in_image {
+                    if let Some(w) = was_ino {
+                        let now_ino = md.ino();
+                        if now_ino != w {
+                            out.push(format!("{path} (host inode changed: {w} -> {now_ino})"));
+                            continue;
+                        }
                     }
                 }
                 if let Some(w) = was_sha {

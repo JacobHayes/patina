@@ -93,6 +93,9 @@ pub struct Config {
     /// `K=V`, in order; a later key replaces an earlier one.
     pub env: Vec<String>,
     pub mounts: Vec<Mount>,
+    /// Local OCI image layout directory or rootfs tar archive (`--image`, `[run] image`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     /// Where the disk is in the guest (`--disk DIR:GUEST`); none is `/work`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,6 +468,7 @@ impl Default for Config {
             cmd: vec![],
             env: vec![],
             mounts: vec![],
+            image: None,
             disk: None,
             disk_at: None,
             stdin: None,
@@ -540,6 +544,8 @@ pub struct Opts {
     pub program: Program,
     pub plan: faults::Plan,
     pub fs_model: Model,
+    /// Resolved OCI / tar rootfs image (`--image`, `[run] image`), if any.
+    pub image: Option<crate::image::ResolvedImage>,
     /// Each machine's program (`cfg.machines` order).
     pub machine_programs: Vec<Program>,
 }
@@ -793,7 +799,9 @@ pub fn sha256_file(p: &Path) -> Res<String> {
 /// Resolve `CMD` as the guest will see it. A path inside a mount is the guest's; another
 /// path is the host's: under `/usr` it is run in place, elsewhere the one file is copied to
 /// `/guest/<name>`. A bare name is looked up on the guest's `PATH`.
-pub fn program(cmd0: &str, mounts: &[Mount]) -> Res<Program> {
+/// Resolve `cmd0` to a host file and guest path, searching explicit `--mount`s and, when
+/// `--image` is active, the extracted image rootfs before falling back to host paths.
+pub fn program_in(cmd0: &str, mounts: &[Mount], image_root: Option<&Path>) -> Res<Program> {
     let file = |host: PathBuf, guest: String, copied: bool| -> Res<Program> {
         let md = std::fs::metadata(&host).map_err(|e| format!("program {cmd0}: {e}"))?;
         if !md.is_file() {
@@ -821,13 +829,18 @@ pub fn program(cmd0: &str, mounts: &[Mount]) -> Res<Program> {
                     .filter(|m| m.dst == "/guest")
                     .map(|m| (m.src.join(cmd0), m.copy))
                     .collect()
+            } else if let Some(root) = image_root {
+                crate::image::resolve_in_rootfs(root, &format!("{dir}/{cmd0}"))
+                    .into_iter()
+                    .map(|p| (p, false))
+                    .collect()
             } else {
                 vec![(Path::new(dir).join(cmd0), false)]
             };
             for (h, copy_mount) in hosts {
                 if h.is_file() {
                     let mut p = file(h, format!("{dir}/{cmd0}"), false)?;
-                    if copy_mount {
+                    if copy_mount || image_root.is_some() {
                         p.host_ino = None;
                     }
                     return Ok(p);
@@ -860,10 +873,24 @@ pub fn program(cmd0: &str, mounts: &[Mount]) -> Res<Program> {
                 return Ok(p);
             }
         }
+        if let Some(root) = image_root {
+            if let Some(h) = crate::image::resolve_in_rootfs(root, cmd0) {
+                if h.is_file() {
+                    let mut p = file(h, cmd0.to_string(), false)?;
+                    p.host_ino = None;
+                    return Ok(p);
+                }
+            }
+            for sys_root in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+                if under(cmd0, sys_root) {
+                    return Err(format!("program {cmd0}: not found in image"));
+                }
+            }
+        }
     }
     let host = logical(cmd0);
     let canon = std::fs::canonicalize(&host).map_err(|e| format!("program {cmd0}: {e}"))?;
-    if canon.starts_with("/usr/") {
+    if image_root.is_none() && canon.starts_with("/usr/") {
         let guest = if cmd0.starts_with('/') {
             cmd0.to_string()
         } else {
@@ -1217,6 +1244,7 @@ const fn tk(
 
 pub const TOML_KEYS: &[TomlKey] = &[
     tk("run", "env", "{ K = \"V\" }", "none", "added to the guest environment, as `--env`"),
+    tk("run", "image", "\"PATH\"", "none", "as `--image`"),
     tk("run", "mounts", "[\"SRC:DST[:copy]\", ...]", "none", "as `--mount`"),
     tk("run", "stdin", "\"FILE\"", "empty", "as `--stdin`"),
     tk("run", "check", "\"CMD ARGS\"", "none", "as `--check`"),
@@ -1305,6 +1333,7 @@ fn apply_file(c: &mut Config, path: &Path) -> Res<Option<String>> {
                         c.env.push(format!("{ek}={}", string(ev, &at)?));
                     }
                 }
+                ("run", "image") => c.image = Some(existing(&base, &at, &string(v, &at)?)?),
                 ("run", "mounts") => {
                     for m in strings(v, &at)? {
                         c.mounts
@@ -1658,6 +1687,9 @@ pub fn resolve_any(a: &Args) -> Res<Config> {
             crate::sweep::words(cmd).map_err(|e| format!("--machine {name}: {e}"))?,
         ));
     }
+    if let Some(img) = a.last("--image") {
+        c.image = Some(existing(&cwd, "--image", img)?);
+    }
     for m in a.all("--mount") {
         c.mounts.push(mount(&cwd, m)?);
     }
@@ -1857,6 +1889,19 @@ impl Config {
 
     /// Check every setting and build the launcher's plan around an already resolved program.
     pub fn opts_with(&self, program: Program) -> Res<Opts> {
+        let image = self
+            .image
+            .as_deref()
+            .map(crate::image::resolve)
+            .transpose()?;
+        self.opts_with_image(program, image)
+    }
+
+    fn opts_with_image(
+        &self,
+        program: Program,
+        image: Option<crate::image::ResolvedImage>,
+    ) -> Res<Opts> {
         // `--coverage` / `--cmplog` require load-time rewrite points (`Preempt::Points`).
         if self.coverage && self.preempt == Preempt::Traps {
             return Err(
@@ -1907,12 +1952,13 @@ impl Config {
         if self.preempt_permille > 1000 {
             return Err("preempt-permille is at most 1000".into());
         }
-        let machine_programs = self.check_machines()?;
+        let machine_programs = self.check_machines(image.as_ref().map(|i| i.rootfs.as_path()))?;
         Ok(Opts {
             cfg: self.clone(),
             program,
             plan,
             fs_model,
+            image,
             machine_programs,
         })
     }
@@ -2176,7 +2222,7 @@ impl Config {
     }
 
     /// Check the machines of a run (`proto::machine`) and resolve their programs.
-    fn check_machines(&self) -> Res<Vec<Program>> {
+    fn check_machines(&self, image_root: Option<&Path>) -> Res<Vec<Program>> {
         if self.machines.is_empty() {
             return Ok(vec![]);
         }
@@ -2235,7 +2281,10 @@ impl Config {
                     self.disk_path()
                 ));
             }
-            programs.push(program(&n.run[0], &self.mounts).map_err(|e| format!("{at}: {e}"))?);
+            programs.push(
+                program_in(&n.run[0], &self.mounts, image_root)
+                    .map_err(|e| format!("{at}: {e}"))?,
+            );
         }
         Ok(programs)
     }
@@ -2287,8 +2336,17 @@ impl Config {
 
     /// Resolve the program from `cmd[0]` and build the plan.
     pub fn opts(&self) -> Res<Opts> {
-        let program = program(&self.cmd[0], &self.mounts)?;
-        self.opts_with(program)
+        let image = self
+            .image
+            .as_deref()
+            .map(crate::image::resolve)
+            .transpose()?;
+        let program = program_in(
+            &self.cmd[0],
+            &self.mounts,
+            image.as_ref().map(|i| i.rootfs.as_path()),
+        )?;
+        self.opts_with_image(program, image)
     }
 }
 
