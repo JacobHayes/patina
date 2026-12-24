@@ -141,11 +141,12 @@ const PATINA_OUTPUT: [&str; 5] = [
 ];
 
 /// Other names a run directory holds beside `PATINA_OUTPUT` and `boot-K`.
-const RUN_OUTPUT: [&str; 7] = [
+const RUN_OUTPUT: [&str; 8] = [
     "check.out",
     crate::branch::FILE,
     "replay",
     "replay.json",
+    report::NO_FAULTS_FILE,
     "minimized",
     "case",
     "sandbox.log",
@@ -1972,6 +1973,44 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
                 Then::Go
             });
         }
+        // Re-run the first seed of each faulted finding with `--faults none` to distinguish
+        // fault-triggered failures from scheduling-only failures.
+        let by_dir: std::collections::HashMap<&Path, &report::Run> =
+            runs.iter().map(|r| (r.dir.as_path(), r)).collect();
+        let mut no_faults_jobs = vec![];
+        for g in v["groups"].as_array().unwrap() {
+            let finding = Outcome::ALL
+                .iter()
+                .any(|o| g["run_outcome"] == o.name() && o.exit() == 1);
+            if !finding || !g["known"].is_null() {
+                continue;
+            }
+            let dir = PathBuf::from(g["first"]["dir"].as_str().unwrap());
+            if dir.join(report::NO_FAULTS_FILE).is_file() {
+                continue;
+            }
+            let Some(first_run) = by_dir.get(dir.as_path()) else {
+                continue;
+            };
+            if !report::has_active_faults(&first_run.run) {
+                continue;
+            }
+            let rel = dir.strip_prefix(&out).unwrap_or(&dir).to_path_buf();
+            no_faults_jobs.push((
+                dir,
+                out.join(".no-faults").join(rel),
+                first_run.seed,
+                g["signature"].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        if !no_faults_jobs.is_empty() && !INTERRUPTED.load(SeqCst) {
+            st.say(&format!(
+                "sweep: checking {} with --faults none",
+                report::count(no_faults_jobs.len(), "finding")
+            ));
+            run_no_faults_checks(no_faults_jobs, st.width, use_inproc, &shared_planners);
+            let _ = std::fs::remove_dir_all(out.join(".no-faults"));
+        }
     }
     if keep == Keep::None {
         for r in &runs {
@@ -2038,6 +2077,166 @@ fn replayed(d: Done) {
     let _ = write_json(&dir.join("replay.json"), &v);
     if v["result"] == "identical" {
         let _ = std::fs::remove_dir_all(out);
+    }
+}
+
+/// Re-run the first failing seed of each faulted finding group with `--faults none`, writing
+/// `no-faults.json` beside each run's `result.json`.
+fn run_no_faults_checks(
+    jobs: Vec<(PathBuf, PathBuf, u64, String)>,
+    width: usize,
+    use_inproc: bool,
+    shared_planners: &std::collections::BTreeMap<
+        (bool, bool, Option<String>),
+        crate::rewrite::cache::Planner,
+    >,
+) {
+    let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
+    let cpus = crate::launch::allowed_cpus();
+    let workers = width.min(queue.lock().unwrap().len()).max(1);
+    std::thread::scope(|sc| {
+        for w in 0..workers {
+            let queue = &queue;
+            let cpu = cpus[w * cpus.len() / workers];
+            sc.spawn(move || {
+                let mut bw = use_inproc.then(crate::launch::BatchWorker::new);
+                loop {
+                    if INTERRUPTED.load(SeqCst) {
+                        return;
+                    }
+                    let Some((dir, nf_out, seed, orig_sig)) = queue.lock().unwrap().pop_front()
+                    else {
+                        return;
+                    };
+                    let v = run_one_no_faults(
+                        &dir,
+                        &nf_out,
+                        seed,
+                        &orig_sig,
+                        cpu,
+                        bw.as_mut(),
+                        shared_planners,
+                    );
+                    let _ = std::fs::remove_dir_all(&nf_out);
+                    if !INTERRUPTED.load(SeqCst) {
+                        let _ = write_json(&dir.join(report::NO_FAULTS_FILE), &v);
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn run_one_no_faults(
+    dir: &Path,
+    nf_out: &Path,
+    seed: u64,
+    orig_sig: &str,
+    cpu: usize,
+    bw: Option<&mut crate::launch::BatchWorker>,
+    shared_planners: &std::collections::BTreeMap<
+        (bool, bool, Option<String>),
+        crate::rewrite::cache::Planner,
+    >,
+) -> serde_json::Value {
+    let (mut cfg, program) = match crate::replay::load(dir) {
+        Ok(x) => x,
+        Err(e) => {
+            return serde_json::json!({
+                "seed": seed,
+                "reproduces": false,
+                "same_signature": false,
+                "outcome": "error",
+                "signature": serde_json::Value::Null,
+                "message": e,
+            });
+        }
+    };
+    cfg.fault_classes.clear();
+    cfg.faults.clear();
+    let o = match cfg.opts_with(program) {
+        Ok(o) => o,
+        Err(e) => {
+            return serde_json::json!({
+                "seed": seed,
+                "reproduces": false,
+                "same_signature": false,
+                "outcome": "error",
+                "signature": serde_json::Value::Null,
+                "message": e,
+            });
+        }
+    };
+    let _ = std::fs::remove_dir_all(nf_out);
+    let res = if let Some(worker) = bw {
+        let policy = if o.cfg.observe
+            || o.cfg
+                .check
+                .as_ref()
+                .is_some_and(crate::check::reads_boundary_log)
+        {
+            crate::launch::LogPolicy::Disk
+        } else if o.cfg.machines.is_empty() {
+            crate::launch::LogPolicy::Discard
+        } else {
+            crate::launch::LogPolicy::MemfdLazy {
+                cut_over: CUT_OVER,
+                cut_keep: CUT_KEEP,
+            }
+        };
+        worker.reset_sandbox();
+        worker.set_log_policy(policy);
+        let shared_planner = o
+            .cfg
+            .preempt
+            .points()
+            .then(|| {
+                shared_planners.get(&(o.cfg.coverage, o.cfg.cmplog, o.cfg.coverage_filter.clone()))
+            })
+            .flatten();
+        crate::launch::run_one_with_batch_worker(
+            &o,
+            nf_out,
+            cpu,
+            false,
+            shared_planner,
+            worker,
+            None,
+            false,
+        )
+    } else {
+        crate::launch::run_one(&o, nf_out, cpu, false)
+    };
+    match res {
+        Ok((_, r)) => {
+            let outcome = r["outcome"].as_str().unwrap_or("internal");
+            let finding = report::is_finding(outcome);
+            let sig = if finding {
+                Some(report::signature_of(&r))
+            } else {
+                None
+            };
+            let same_signature = sig.as_deref() == Some(orig_sig);
+            let mut v = serde_json::json!({
+                "seed": seed,
+                "reproduces": finding && same_signature,
+                "same_signature": same_signature,
+                "outcome": outcome,
+                "signature": sig,
+            });
+            if let Some(stop) = r["stop"].as_str() {
+                v["stop"] = serde_json::json!(stop);
+            }
+            v
+        }
+        Err(e) => serde_json::json!({
+            "seed": seed,
+            "reproduces": false,
+            "same_signature": false,
+            "outcome": "error",
+            "signature": serde_json::Value::Null,
+            "message": e,
+        }),
     }
 }
 

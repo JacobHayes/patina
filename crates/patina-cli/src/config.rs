@@ -1706,7 +1706,14 @@ pub fn resolve_any(a: &Args) -> Res<Config> {
     if let Some(n) = a.num("--timeout")? {
         c.timeout = n;
     }
-    c.fault_classes.extend(a.all("--faults").iter().cloned());
+    for f in a.all("--faults") {
+        if f.trim() == "none" {
+            c.fault_classes.clear();
+            c.faults.clear();
+        } else {
+            c.fault_classes.push(f.clone());
+        }
+    }
     // `--fault KEY=VALUE` is any `[faults]` key, the crash model's too.
     for f in a.all("--fault") {
         match f.strip_prefix("fs-model=") {

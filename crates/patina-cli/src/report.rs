@@ -24,6 +24,9 @@ const REASONS_SHOWN: usize = 3;
 /// Seeds the text lists with their crash points tried, when a branch sweep stopped early.
 const SEEDS_SHOWN: usize = 8;
 
+/// `no-faults.json`, written by a sweep that re-ran a faulted finding with `--faults none`.
+pub const NO_FAULTS_FILE: &str = "no-faults.json";
+
 /// One finished run found under the report's directories.
 pub struct Run {
     pub dir: PathBuf,
@@ -38,6 +41,8 @@ pub struct Run {
     pub run: Value,
     /// `replay.json`, written by a sweep that replayed this run.
     pub replay: Option<Value>,
+    /// `no-faults.json`, written by a sweep that re-ran this finding with `--faults none`.
+    pub no_faults: Option<Value>,
     /// In a `--crash-points` sweep: where it crashes (`Point`).
     pub point: Option<Point>,
 }
@@ -295,6 +300,7 @@ pub fn collect(dirs: &[PathBuf]) -> Res<Vec<Run>> {
                     .then(Point::default),
             );
         let replay = read_json(&dir.join("replay.json")).ok();
+        let no_faults = read_json(&dir.join(NO_FAULTS_FILE)).ok();
         let case_pos = case
             .as_ref()
             .and_then(|_| name(&dir)?.split_once('-')?.0.parse::<usize>().ok());
@@ -310,6 +316,7 @@ pub fn collect(dirs: &[PathBuf]) -> Res<Vec<Run>> {
             result,
             run,
             replay,
+            no_faults,
             point,
         });
     }
@@ -669,6 +676,89 @@ fn matched_text(pattern: &str, case: Option<&str>, signature: &str, fired: &[Str
         t.push_str(&format!(" {{faults: {f}}}"));
     }
     t
+}
+
+/// Whether a run had any fault injection active (`run.json`'s resolved `faults` plan).
+pub fn has_active_faults(run: &Value) -> bool {
+    run["faults"]
+        .as_object()
+        .is_some_and(|m| m.values().any(|v| v != "off" && v.as_u64() != Some(0)))
+}
+
+/// The `buggify!` sites that fired in a run (`sdk.sites` with `kind == "buggify"` and `held > 0`),
+/// as `(checkout-free label, count)`, sorted by label.
+fn buggify_fired_sites(result: &Value) -> Vec<(String, u64)> {
+    let mut by: BTreeMap<String, u64> = BTreeMap::new();
+    for s in result["sdk"]["sites"].as_array().into_iter().flatten() {
+        if s["kind"] == "buggify" {
+            let held = s["held"].as_u64().unwrap_or(0);
+            if held > 0 {
+                let lbl = crate::signature::checkout_free(s["label"].as_str().unwrap_or(""));
+                *by.entry(lbl).or_default() += held;
+            }
+        }
+    }
+    by.into_iter().collect()
+}
+
+/// Structured attribution for a finding group: which `buggify!` sites fired on the first failing
+/// seed (all sites with counts, recent firings shortly before failure, and sites that fired in
+/// every failing run of the group) and whether re-running the first failing seed with
+/// `--faults none` still reproduces the failure.
+fn group_attribution(g: &Group, first: &Run) -> Value {
+    let fired = buggify_fired_sites(&first.result);
+    let recent: Vec<Value> = first.result["faults"]["buggify_recent"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let per_run: Vec<BTreeSet<String>> = g
+        .runs
+        .iter()
+        .map(|r| {
+            buggify_fired_sites(&r.result)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect()
+        })
+        .collect();
+    let every: Vec<String> = per_run
+        .iter()
+        .skip(1)
+        .fold(per_run[0].clone(), |a, b| &a & b)
+        .into_iter()
+        .collect();
+    let no_faults = g.runs.iter().find_map(|r| r.no_faults.clone());
+    let active_faults = has_active_faults(&first.run);
+    let non_buggify_fired = !fault_classes(&first.result).1.is_empty();
+    let cause = if !active_faults {
+        "scheduling"
+    } else if let Some(nf) = &no_faults {
+        if nf["reproduces"] == true {
+            "scheduling"
+        } else if matches!(
+            nf["outcome"].as_str(),
+            Some("ok" | "violation" | "failure" | "crash" | "liveness")
+        ) {
+            if !fired.is_empty() && !non_buggify_fired {
+                "buggify"
+            } else {
+                "fault"
+            }
+        } else {
+            "unknown"
+        }
+    } else {
+        "unknown"
+    };
+    json!({
+        "cause": cause,
+        "buggify": {
+            "fired": fired.iter().map(|(l, c)| json!({"label": l, "count": c})).collect::<Vec<_>>(),
+            "recent": recent,
+            "every": every,
+        },
+        "no_faults": no_faults,
+    })
 }
 
 /// The faults that fired in a run, sorted: each fault class that injected (`faults.counts`),
@@ -1420,6 +1510,7 @@ pub fn build(
                 "example": example(&g.signature, &first.result, &first.dir),
                 "replay": replay,
                 "faults": {"every": every, "none": none},
+                "attribution": group_attribution(g, first),
                 "machines": machine_causes(&g.runs),
                 "rerun": rerun_command(&first.run, first.seed, &first.dir),
                 "replay_command": format!("patina replay {}", quote(&first.dir.display().to_string())),
@@ -1848,6 +1939,82 @@ fn group_text(g: &Value, runs: u64, faulted: bool) -> String {
             list("every"),
             list("none")
         ));
+    }
+    if let Some(attr) = g.get("attribution") {
+        if let Some(nf) = attr["no_faults"].as_object() {
+            let seed = nf
+                .get("seed")
+                .and_then(|s| s.as_u64())
+                .unwrap_or_else(|| g["first"]["seed"].as_u64().unwrap_or(0));
+            let cause = attr["cause"].as_str().unwrap_or("unknown");
+            let line = if nf.get("reproduces").and_then(|v| v.as_bool()) == Some(true) {
+                format!(
+                    "  attribution: scheduling-only (seed {seed} still fails with --faults none)\n"
+                )
+            } else if nf.get("outcome").and_then(|v| v.as_str()) == Some("ok") {
+                let label = match cause {
+                    "buggify" => "buggify-triggered",
+                    _ => "fault-triggered",
+                };
+                format!("  attribution: {label} (seed {seed} passes with --faults none)\n")
+            } else {
+                let out = nf.get("outcome").and_then(|v| v.as_str()).unwrap_or("?");
+                format!("  attribution: fault-affected (seed {seed} with --faults none: {out})\n")
+            };
+            s.push_str(&line);
+        }
+        let fired = attr["buggify"]["fired"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !fired.is_empty() {
+            let seed = g["first"]["seed"].as_u64().unwrap_or(0);
+            let sites: Vec<String> = fired
+                .iter()
+                .take(LABELS_SHOWN)
+                .map(|x| {
+                    format!(
+                        "{} ({}x)",
+                        x["label"].as_str().unwrap_or(""),
+                        x["count"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect();
+            let more = fired.len().saturating_sub(LABELS_SHOWN);
+            let mut line = format!("  buggify fired (seed {seed}): {}", sites.join(", "));
+            if more > 0 {
+                line.push_str(&format!(", and {more} more"));
+            }
+            let recent = attr["buggify"]["recent"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(last) = recent.last() {
+                let lbl = last["label"].as_str().unwrap_or("");
+                let seq = last["seq"].as_u64().unwrap_or(0);
+                line.push_str(&format!("; last before failure: {lbl} (seq {seq})"));
+            }
+            line.push('\n');
+            s.push_str(&line);
+        }
+        let every = attr["buggify"]["every"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if g["count"].as_u64().unwrap_or(0) > 1 && !every.is_empty() {
+            let labels: Vec<&str> = every
+                .iter()
+                .take(LABELS_SHOWN)
+                .filter_map(|x| x.as_str())
+                .collect();
+            let more = every.len().saturating_sub(LABELS_SHOWN);
+            let mut line = format!("  buggify in every failing run: {}", labels.join(", "));
+            if more > 0 {
+                line.push_str(&format!(", and {more} more"));
+            }
+            line.push('\n');
+            s.push_str(&line);
+        }
     }
     if let Some(l) = machine_causes_line(g) {
         s.push_str(&l);
@@ -2651,6 +2818,7 @@ mod tests {
             result: r,
             run: json!({"config": config, "faults": {}}),
             replay: None,
+            no_faults: None,
             point: None,
         }
     }
@@ -2949,5 +3117,122 @@ mod tests {
         assert_eq!(v3["sdk"]["sometimes_never_held"], json!([]));
         assert_eq!(v3["sdk"]["reachable_never_hit"], json!(["sandbox-seccomp"]));
         assert_eq!(v3["out_of_scope_unmet"], json!(["service-leader"]));
+    }
+
+    #[test]
+    fn group_attribution_distinguishes_buggify_from_scheduling() {
+        let mut r1 = run(
+            2,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: corrupt",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "drop-msg", "evaluated": 5, "held": 2},
+                        {"kind": "buggify", "label": "noise", "evaluated": 3, "held": 1},
+                    ]
+                },
+                "faults": {
+                    "counts": {},
+                    "buggify_recent": [
+                        {"label": "noise", "boot": 1, "seq": 10, "vtime_ms": 1},
+                        {"label": "drop-msg", "boot": 1, "seq": 42, "vtime_ms": 5},
+                    ]
+                }
+            }),
+        );
+        r1.run["faults"] = json!({"buggify": "all"});
+        r1.no_faults = Some(json!({
+            "seed": 2,
+            "reproduces": false,
+            "same_signature": false,
+            "outcome": "ok",
+            "signature": null,
+        }));
+
+        let mut r2 = run(
+            5,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: corrupt",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "drop-msg", "evaluated": 4, "held": 1},
+                    ]
+                },
+                "faults": {"counts": {}}
+            }),
+        );
+        r2.run["faults"] = json!({"buggify": "all"});
+
+        let mut r_sched = run(
+            3,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: race",
+                "sdk": {"sites": []},
+                "faults": {"counts": {}}
+            }),
+        );
+        r_sched.run["faults"] = json!({"buggify": "all"});
+        r_sched.no_faults = Some(json!({
+            "seed": 3,
+            "reproduces": true,
+            "same_signature": true,
+            "outcome": "violation",
+            "signature": "violation always: race",
+        }));
+
+        let (v, text) = build(&[r1, r2, r_sched], &[], None, None, "");
+        let groups = v["groups"].as_array().unwrap();
+        let bg = groups
+            .iter()
+            .find(|g| g["signature"] == "violation always: corrupt")
+            .unwrap();
+        assert_eq!(bg["attribution"]["cause"], json!("buggify"));
+        assert_eq!(bg["attribution"]["no_faults"]["reproduces"], json!(false));
+        assert_eq!(bg["attribution"]["buggify"]["every"], json!(["drop-msg"]));
+        assert_eq!(
+            bg["attribution"]["buggify"]["fired"],
+            json!([
+                {"label": "drop-msg", "count": 2},
+                {"label": "noise", "count": 1},
+            ])
+        );
+        assert_eq!(
+            bg["attribution"]["buggify"]["recent"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["label"],
+            json!("drop-msg")
+        );
+
+        let sg = groups
+            .iter()
+            .find(|g| g["signature"] == "violation always: race")
+            .unwrap();
+        assert_eq!(sg["attribution"]["cause"], json!("scheduling"));
+        assert_eq!(sg["attribution"]["no_faults"]["reproduces"], json!(true));
+
+        assert!(
+            text.contains("attribution: buggify-triggered (seed 2 passes with --faults none)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("buggify fired (seed 2): drop-msg (2x), noise (1x); last before failure: drop-msg (seq 42)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("buggify in every failing run: drop-msg"),
+            "{text}"
+        );
+        assert!(
+            text.contains("attribution: scheduling-only (seed 3 still fails with --faults none)"),
+            "{text}"
+        );
     }
 }

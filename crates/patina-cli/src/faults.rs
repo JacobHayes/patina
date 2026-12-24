@@ -432,12 +432,15 @@ pub fn machine_class(class: &str) -> bool {
 
 /// The keys of class `c`.
 pub fn class_keys(c: &str) -> Res<&'static [(&'static str, &'static str)]> {
+    if c == "none" {
+        return Ok(&[]);
+    }
     CLASSES
         .iter()
         .find(|x| x.0 == c)
         .map(|x| x.1)
         .ok_or_else(|| {
-            let names: Vec<&str> = CLASSES.iter().map(|x| x.0).chain(["all"]).collect();
+            let names: Vec<&str> = CLASSES.iter().map(|x| x.0).chain(["all", "none"]).collect();
             format!("--faults: unknown class {c} ({})", names.join(", "))
         })
 }
@@ -448,7 +451,9 @@ pub fn class_keys(c: &str) -> Res<&'static [(&'static str, &'static str)]> {
 pub fn classes(list: &str, machines: usize, faultable: usize) -> Res<Vec<&'static str>> {
     let mut out: Vec<&'static str> = vec![];
     for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        let names: Vec<&'static str> = if name == "all" {
+        let names: Vec<&'static str> = if name == "none" {
+            continue;
+        } else if name == "all" {
             ALL.iter()
                 .copied()
                 .filter(|c| !needs_machines(c) || machines > 0)
@@ -1509,5 +1514,13 @@ mod tests {
         assert!(machine_scoped("ipc-delay-ms"));
         assert!(machine_scoped("process-pause-ms"));
         assert!(machine_scoped("process-pause-gap-ms"));
+    }
+
+    #[test]
+    fn faults_none_class_resolves_empty() {
+        assert_eq!(classes("none", 0, 0).unwrap(), Vec::<&str>::new());
+        let p = resolve(1, &["none"], &[], 0, 0, Points).unwrap();
+        assert!(p.resolved.is_empty());
+        assert_eq!(p.sdk.buggify, proto::sdk::BUGGIFY_OFF);
     }
 }
