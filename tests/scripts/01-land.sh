@@ -30,7 +30,7 @@ case "$1 $2" in
 esac
 EOF
 chmod 755 "$s/bin/mise" "$s/bin/gh"
-export PATH="$s/bin:$PATH" FIRST="check success,check-arm64 success" LAST="check success,check-arm64 success"
+export PATH="$s/bin:$PATH" FIRST="check-x86_64 success,check-arm64 success" LAST="check-x86_64 success,check-arm64 success"
 git init -q --bare --initial-branch=main "$s/origin.git"
 jj git init --quiet "$s/seed"
 (cd "$s/seed" && echo 0 >f && jj commit --quiet -m base && jj bookmark set --quiet main -r @- &&
@@ -60,9 +60,9 @@ jj abandon --quiet @-
 echo 3 >h; jj commit --quiet -m two
 refused -r @-- topic
 jj abandon --quiet @-
-FIRST="check failure,check-arm64 success" refused topic
+FIRST="check-x86_64 failure,check-arm64 success" refused topic
 WHILE_CI="cd $s/seed && jj git fetch --quiet && echo m >g && jj commit --quiet -m moved && jj bookmark set --quiet main -r @- && jj git push --quiet --bookmark main" refused topic
-FIRST="check failure,check-arm64 success" land --accept-rerun "the stub's planted re-run" topic
+FIRST="check-x86_64 failure,check-arm64 success" land --accept-rerun "the stub's planted re-run" topic
 [ "$st" = 0 ] || die "--accept-rerun: exit $st: $(cat "$s/out")"
 lhs=$(main); rhs=$(jj log --no-graph -r @- -T commit_id)
 [ "$lhs" = "$rhs" ] || die "main@origin is not the landed commit"

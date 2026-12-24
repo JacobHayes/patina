@@ -1,6 +1,6 @@
 //! `proto::abi` against the C library's definitions for this target (the libc crate, written
 //! from each architecture's kernel and glibc headers): the values and layouts that differ by
-//! architecture. Runs natively on each architecture CI checks (`check`, `check-arm64`).
+//! architecture. Runs natively on each architecture CI checks (`check-x86_64`, `check-arm64`).
 
 use proto::abi;
 use std::mem::{offset_of, size_of};
