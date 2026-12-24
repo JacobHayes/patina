@@ -225,6 +225,33 @@ impl Text {
     fn as_bytes(&self) -> &[u8] {
         &self.b[..self.n]
     }
+    #[cfg(feature = "enforce")]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes())
+            .expect("Text::write_str only writes UTF-8 sliced at char boundaries")
+    }
+}
+
+#[cfg(feature = "enforce")]
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn enforce_panic(label: &str, detail: impl FnOnce(&mut Text)) -> ! {
+    let mut t = Text::new();
+    detail(&mut t);
+    enforce_panic_str(label, t.as_str());
+}
+
+#[cfg(feature = "enforce")]
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn enforce_panic_str(label: &str, detail: &str) -> ! {
+    if detail.is_empty() {
+        panic!("patina invariant violated: {label}");
+    } else {
+        panic!("patina invariant violated: {label}: {detail}");
+    }
 }
 
 impl fmt::Write for Text {
@@ -351,6 +378,7 @@ impl Site {
     }
 
     #[inline]
+    #[track_caller]
     pub fn always(&self, cond: bool, label: &str, detail: impl FnOnce(&mut Text)) {
         if cond && self.0.load(Relaxed) & EVAL != 0 {
             return;
@@ -360,6 +388,7 @@ impl Site {
 
     /// A point that must not be reached was reached.
     #[inline]
+    #[track_caller]
     pub fn unreachable(&self, label: &str, detail: impl FnOnce(&mut Text)) {
         self.report(KIND_UNREACHABLE, false, label, detail);
     }
@@ -382,9 +411,14 @@ impl Site {
 
     #[cold]
     #[inline(never)]
+    #[track_caller]
     fn report(&self, kind: u8, cond: bool, label: &str, detail: impl FnOnce(&mut Text)) {
         if state() & ON == 0 {
             self.0.store(ALL, Relaxed);
+            #[cfg(feature = "enforce")]
+            if !cond && matches!(kind, KIND_ALWAYS | KIND_UNREACHABLE) {
+                enforce_panic(label, detail);
+            }
             return;
         }
         self.0.fetch_or(EVAL | if cond { HELD } else { 0 }, Relaxed);
@@ -455,6 +489,7 @@ pub fn knob(label: &str, default: i64, lo: i64, hi: i64) -> i64 {
 
 /// A failed assertion with a label computed at run time (not declared ahead).
 #[inline(never)]
+#[track_caller]
 #[cfg_attr(
     all(
         target_os = "linux",
@@ -474,6 +509,9 @@ pub fn violation(label: &str, detail: &str) {
             0,
             0,
         );
+    } else {
+        #[cfg(feature = "enforce")]
+        enforce_panic_str(label, detail);
     }
 }
 

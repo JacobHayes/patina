@@ -3,7 +3,9 @@
 State invariants, mark rare paths and expose fault points to a Patina run. One reserved system
 call carries every call; outside Patina the kernel answers `ENOSYS`, the first call learns it,
 and from then on each macro is a load and a branch. No dependencies, `no_std`. The feature
-`compute` (off by default) adds the hooks for compute points (`src/compute.rs`).
+`compute` (off by default) adds the hooks for compute points (`src/compute.rs`); the feature
+`enforce` (off by default) panics outside Patina when `always!`, `AlwaysFamily::check`,
+`unreachable!`, or `violation` fails while still recording into Patina's ledger under simulation.
 
 ```rust
 if patina_dst::buggify!("batch-commit") { /* a rare path the real system can take */ }
