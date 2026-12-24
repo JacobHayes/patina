@@ -1477,6 +1477,12 @@ pub const DEC_MACHINE_CLOCK: u32 = 0x158;
 /// until every other machine is ready.
 pub const DEC_READY: u32 = 0x15a;
 pub const READY_HOLD: u64 = u64::MAX;
+/// Process [pid] on machine [machine] is paused by `process-pause-ms`: none of its threads runs
+/// until `DEC_PROC_RESUME`: [machine, pid, ordinal, length ns, 0, 0].
+pub const DEC_PROC_PAUSE: u32 = 0x15b;
+/// Process [pid]'s pause ends: [machine, pid, how (`proto::machine::PEND_*`), ordinal, ns it
+/// lasted, 0].
+pub const DEC_PROC_RESUME: u32 = 0x15c;
 
 /// Signals whose default action is "ignore" (SIGCHLD, SIGCONT, SIGURG, SIGWINCH).
 pub const fn sig_default_ignored(sig: u64) -> bool {

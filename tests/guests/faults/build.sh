@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?output directory}
 mkdir -p "$out"
 cc=${CC:-gcc}
-for g in io-errors short delay randops closedir; do
+for g in io-errors short delay randops closedir ipc-deadline; do
     $cc -O1 -Wall -o "$out/$g" "$here/$g.c"
 done
 $cc -O1 -Wall -o "$out/ack-log" "$here/acklog.c"

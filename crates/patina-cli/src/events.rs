@@ -628,6 +628,25 @@ impl<W: Write> Export<'_, W> {
                     .num("paused_ms", a[4] / 1_000_000);
                 "machine"
             }
+            // [machine, pid, ordinal, length ns, 0, 0].
+            proto::ctl::DEC_PROC_PAUSE => {
+                l = Line::at("process", k, r);
+                l.str("event", "pause")
+                    .num("pid", a[1])
+                    .num("n", a[2])
+                    .num("length_ms", a[3] / 1_000_000);
+                "process"
+            }
+            // [machine, pid, how (`PEND_*`), ordinal, ns paused, 0].
+            proto::ctl::DEC_PROC_RESUME => {
+                l = Line::at("process", k, r);
+                l.str("event", "resume")
+                    .num("pid", a[1])
+                    .str("by", proto::machine::pause_end_name(a[2]))
+                    .num("n", a[3])
+                    .num("paused_ms", a[4] / 1_000_000);
+                "process"
+            }
             // A machine's `ready` probe passed (`sup::ready`): [machine, the faults begin].
             proto::ctl::DEC_READY if a[0] != proto::ctl::READY_HOLD => {
                 l = Line::at("machine", k, r);

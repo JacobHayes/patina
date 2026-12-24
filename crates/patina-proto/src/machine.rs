@@ -284,10 +284,18 @@ pub const NSUB_PAUSE_GAP: u64 = 3;
 pub const NSUB_PAUSE_LEN: u64 = 4;
 /// A boot's clock skew: keyed `machine << 24 | boot << 8 | MSUB_SKEW`.
 pub const MSUB_SKEW: u64 = 7;
+/// Sub-keys of `draw(Stream::Machine, machine << 24 | n << 8 | sub)` for the `n`-th per-process
+/// starvation pause on a machine: the gap before it, the victim pick, and its length.
+pub const NSUB_PROC_PAUSE_GAP: u64 = 8;
+pub const NSUB_PROC_PAUSE_PICK: u64 = 9;
+pub const NSUB_PROC_PAUSE_LEN: u64 = 10;
 
 /// The `Injected` record of a seed-drawn pause: [`INJ_MACHINE_PAUSE`, machine, boot, ordinal, length
 /// ns, 0] (class `pause`).
 pub const INJ_MACHINE_PAUSE: u64 = 41;
+/// The `Injected` record of a seed-drawn per-process pause: [`INJ_PROC_PAUSE`, machine, pid,
+/// ordinal, length ns, 0] (class `process-pause`).
+pub const INJ_PROC_PAUSE: u64 = 42;
 
 /// `MachineTab::elig`: connections, deliveries, FINs, reads of sent data, datagrams.
 pub const ELIG_CONNECTIONS: usize = 0;

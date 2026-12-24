@@ -33,7 +33,10 @@
 //! (`only_frozen`): if every other thread waits with no deadline, the run is deadlocked, the
 //! paused machine named.
 
-use super::link::{ev_key, EVK_PAUSE_END, EVK_PAUSE_START};
+use super::link::{
+    ev_key, EVK_PAUSE_END, EVK_PAUSE_START, EVK_PROC_PAUSE_END, EVK_PROC_PAUSE_START,
+};
+use super::proc::PState;
 use super::sched::{Event, EventId, Live};
 use super::{Next, Sup};
 use proto::ctl::*;
@@ -44,12 +47,20 @@ use std::sync::atomic::Ordering::Relaxed;
 pub struct Pauses {
     /// Machines paused (bit `k`).
     pub on: u64,
+    /// Machines with an active per-process starvation pause (bit `k`).
+    pub proc_on: u64,
     /// Each machine's pause in force: who made it, and when it began.
     by: [u64; MAX_MACHINES],
     since: [u64; MAX_MACHINES],
     /// The seed's chain: its next start or end event, and the ordinal of its last draw.
     ev: [Option<EventId>; MAX_MACHINES],
     n: [u64; MAX_MACHINES],
+    /// Per-process starvation pause state per machine `k` (0 in a single-machine run).
+    proc_pid: [Option<i32>; MAX_MACHINES],
+    proc_since: [u64; MAX_MACHINES],
+    proc_ev: [Option<EventId>; MAX_MACHINES],
+    proc_n: [u64; MAX_MACHINES],
+    proc_total: [u64; MAX_MACHINES],
 }
 
 impl Sup {
@@ -58,11 +69,175 @@ impl Sup {
         k < MAX_MACHINES && self.pauses.on >> k & 1 != 0
     }
 
+    /// Is process `pid` currently paused by a per-process starvation pause?
+    pub(super) fn proc_paused(&self, pid: i32) -> bool {
+        self.pauses.proc_on != 0 && self.pauses.proc_pid.contains(&Some(pid))
+    }
+
+    fn proc_pause_cfg(&self, k: usize) -> (u64, u64, u64, u64) {
+        let cfg = if k == 0 {
+            &self.ctl.faults.cfg
+        } else {
+            &self.machine_tab().faults[k].cfg
+        };
+        (
+            cfg.proc_pause_gap_min_ns,
+            cfg.proc_pause_gap_max_ns,
+            cfg.proc_pause_min_ns,
+            cfg.proc_pause_max_ns,
+        )
+    }
+
     /// The seed's first pause of every machine that has pauses, once every machine has started.
     pub(super) fn pauses_begin(&mut self) {
         for k in 0..self.machine_count() {
             if self.machine_tab().conf[k].pause_gap_max_ns > 0 {
                 self.pause_next(k);
+            }
+        }
+        self.proc_pauses_begin();
+    }
+
+    /// Start the seed's per-process starvation pause chain on each machine that configured it
+    /// (machine 0 in a single-machine run).
+    pub(super) fn proc_pauses_begin(&mut self) {
+        let count = self.machine_count().max(1);
+        for k in 0..count {
+            let (_, gap_max, _, len_max) = self.proc_pause_cfg(k);
+            if gap_max > 0 && len_max > 0 {
+                self.proc_pause_next(k);
+            }
+        }
+    }
+
+    fn proc_pause_next(&mut self, k: usize) {
+        let (gap_min, gap_max, _, len_max) = self.proc_pause_cfg(k);
+        if gap_max == 0 || len_max == 0 {
+            return;
+        }
+        self.pauses.proc_n[k] += 1;
+        let n = self.pauses.proc_n[k];
+        let gap = self
+            .pause_draw(k, n, NSUB_PROC_PAUSE_GAP, gap_min, gap_max)
+            .max(1);
+        self.pauses.proc_ev[k] = Some(self.sched.schedule(
+            self.now().saturating_add(gap),
+            Event::Machine {
+                key: ev_key(EVK_PROC_PAUSE_START, k),
+                live: Live::No,
+            },
+        ));
+    }
+
+    /// A per-process starvation pause event on machine `k` fired (`machine_event`).
+    pub(super) fn proc_pause_event(&mut self, kind: u64, k: usize) {
+        self.pauses.proc_ev[k] = None;
+        if kind == EVK_PROC_PAUSE_END {
+            self.proc_resume(k, PEND_SEED);
+            self.proc_pause_next(k);
+            return;
+        }
+        if !self.faults_on()
+            || (self.machine_count() > 0 && !self.machine_is_up(k))
+            || self.paused(k)
+            || self.pauses.proc_pid[k].is_some()
+        {
+            self.proc_pause_next(k);
+            return;
+        }
+        let candidates: Vec<i32> = self
+            .procs
+            .map
+            .iter()
+            .filter(|(_, p)| p.state == PState::Live && p.machine == k && p.vfork_parent.is_none())
+            .map(|(&pid, _)| pid)
+            .collect();
+        if candidates.len() < 2 {
+            self.proc_pause_next(k);
+            return;
+        }
+        let (_, _, len_min, len_max) = self.proc_pause_cfg(k);
+        let n = self.pauses.proc_n[k];
+        let pick =
+            self.pause_draw(k, n, NSUB_PROC_PAUSE_PICK, 0, candidates.len() as u64 - 1) as usize;
+        let pid = candidates[pick];
+        let len = self
+            .pause_draw(k, n, NSUB_PROC_PAUSE_LEN, len_min, len_max)
+            .max(1);
+        self.proc_pause(k, pid, len);
+        self.proc_pause_inject(k, pid, len);
+        self.pauses.proc_ev[k] = Some(self.sched.schedule(
+            self.now().saturating_add(len),
+            Event::Machine {
+                key: ev_key(EVK_PROC_PAUSE_END, k),
+                live: Live::Yes,
+            },
+        ));
+    }
+
+    fn proc_pause(&mut self, k: usize, pid: i32, len: u64) {
+        let now = self.now();
+        self.pauses.proc_pid[k] = Some(pid);
+        self.pauses.proc_on |= 1 << k;
+        self.pauses.proc_since[k] = now;
+        self.pauses.proc_total[k] += 1;
+        let ord = self.pauses.proc_total[k];
+        self.refreeze();
+        self.decide(DEC_PROC_PAUSE, 0, [k as u64, pid as u64, ord, len, 0, 0], 0);
+    }
+
+    fn proc_resume(&mut self, k: usize, end: u64) {
+        let Some(pid) = self.pauses.proc_pid[k].take() else {
+            return;
+        };
+        let now = self.now();
+        self.pauses.proc_on &= !(1 << k);
+        self.refreeze();
+        let lasted = now.saturating_sub(self.pauses.proc_since[k]);
+        let ord = self.pauses.proc_total[k];
+        self.decide(
+            DEC_PROC_RESUME,
+            0,
+            [k as u64, pid as u64, end, ord, lasted, 0],
+            0,
+        );
+    }
+
+    fn proc_pause_inject(&mut self, k: usize, pid: i32, len: u64) {
+        let seq = self.next_seq();
+        let ord = self.pauses.proc_total[k];
+        let rec = proto::Rec {
+            seq,
+            vclock_ns: self.now(),
+            slot: 0,
+            kind: proto::RecKind::Injected as u8,
+            class: 0,
+            nr: 0,
+            args: [INJ_PROC_PAUSE, k as u64, pid as u64, ord, len, 0],
+            ret: 0,
+            out_hash: 0,
+            in_hash: 0,
+        };
+        self.append(&rec);
+        let f = &self.ctl.faults;
+        f.injected.store(f.injected.load(Relaxed) + 1, Relaxed);
+        let s = &self.ctl.stats.faults_injected;
+        s.store(s.load(Relaxed) + 1, Relaxed);
+    }
+
+    /// Process `pid` exited or was killed: end its pause if it was paused.
+    pub(super) fn proc_pause_gone(&mut self, pid: i32) {
+        if self.pauses.proc_on == 0 {
+            return;
+        }
+        for k in 0..MAX_MACHINES {
+            if self.pauses.proc_pid[k] == Some(pid) {
+                if let Some(e) = self.pauses.proc_ev[k].take() {
+                    self.sched.cancel(e);
+                }
+                self.proc_resume(k, PEND_DOWN);
+                self.proc_pause_next(k);
+                break;
             }
         }
     }
@@ -196,12 +371,25 @@ impl Sup {
             if self.paused(k) && self.pauses.by[k] == BY_SEED {
                 self.resume(k, PEND_DONE);
             }
+            if let Some(e) = self.pauses.proc_ev[k].take() {
+                self.sched.cancel(e);
+            }
+            if self.pauses.proc_pid[k].is_some() {
+                self.proc_resume(k, PEND_DONE);
+            }
         }
     }
 
     /// Machine `k` goes down (a kill or a machine crash): a pause of it ends there, before its
     /// processes are killed; the seed's chain goes on from now.
     pub(super) fn pause_down(&mut self, k: usize) {
+        if self.pauses.proc_pid[k].is_some() {
+            if let Some(e) = self.pauses.proc_ev[k].take() {
+                self.sched.cancel(e);
+            }
+            self.proc_resume(k, PEND_DOWN);
+            self.proc_pause_next(k);
+        }
         if !self.paused(k) {
             return;
         }
@@ -215,13 +403,16 @@ impl Sup {
         }
     }
 
-    /// The frozen slots: every slot of a paused machine that holds a thread.
+    /// The frozen slots: every slot of a paused machine or paused process that holds a thread.
     fn refreeze(&mut self) {
         for i in 0..self.sched.entries.len() {
             let machine = self.slot(i).machine.load(Relaxed) as usize;
+            let pid = self.sched.entries[i].pid;
             let live = self.sched.entries[i].state != super::sched::State::Free;
             // Main's first thread waiting for the machines' `ready` probes stays frozen.
-            if live && (self.paused(machine) || (i == 0 && self.ready.hold)) {
+            if live
+                && (self.paused(machine) || self.proc_paused(pid) || (i == 0 && self.ready.hold))
+            {
                 self.sched.freeze(i);
             } else {
                 self.sched.thaw(i);

@@ -26,6 +26,10 @@ pub const DOWN_DEFAULT: (u64, u64) = (1_000_000_000, 5_000_000_000);
 pub const CRASH_GAP_DEFAULT: (u64, u64) = (5_000_000_000, 60_000_000_000);
 /// `pause-ms` when pauses are on and it is not given.
 const PAUSE_MS_DEFAULT: &str = "100..15000";
+/// `process-pause-gap-ms` when `process-pause-ms` is given alone.
+const PROC_PAUSE_GAP_MS_DEFAULT: &str = "10..200";
+/// `process-pause-ms` when `process-pause-gap-ms` is given alone.
+const PROC_PAUSE_MS_DEFAULT: &str = "10..200";
 
 /// The fault plan of a run.
 #[derive(Clone, Debug)]
@@ -171,6 +175,12 @@ pub const KEYS: &[Key] = &[
         "between a process's check of a /work path and its use, make it a symlink, rename another entry into its place, or rename it away (opt-in: models a concurrent process)",
     ),
     key(
+        "ipc-delay-ms",
+        "A..B",
+        Val::Own,
+        "each AF_UNIX socket or pipe send/write is delayed in virtual time by a draw in A..B ms",
+    ),
+    key(
         "net-delay-ms",
         "A..B",
         Val::Own,
@@ -229,6 +239,18 @@ pub const KEYS: &[Key] = &[
         "A..B",
         Val::Spread,
         "how long each pause lasts: a draw in A..B ms [default: 100..15000]",
+    ),
+    key(
+        "process-pause-gap-ms",
+        "A..B",
+        Val::Own,
+        "seed-drawn starvation pauses of individual processes inside a machine's process tree: virtual time from the run's start, then from each pause's end, to the next pause, a draw in A..B ms each time [default when process-pause-ms is set: 10..200]",
+    ),
+    key(
+        "process-pause-ms",
+        "A..B",
+        Val::Own,
+        "how long each per-process pause lasts: a draw in A..B ms [default when process-pause-gap-ms is set: 10..200]",
     ),
     key(
         "clock-skew-ms",
@@ -653,6 +675,26 @@ pub fn set_machine_keys(dst: &mut proto::faults::FaultCfg, src: &proto::faults::
     (dst.mem_error_permille, dst.mem_error_at) = (src.mem_error_permille, src.mem_error_at);
     dst.mem_limit_bytes = src.mem_limit_bytes;
     dst.path_swap_permille = src.path_swap_permille;
+    (
+        dst.ipc_delay_min_ns,
+        dst.ipc_delay_max_ns,
+        dst.ipc_delay_set,
+    ) = (
+        src.ipc_delay_min_ns,
+        src.ipc_delay_max_ns,
+        src.ipc_delay_set,
+    );
+    (
+        dst.proc_pause_gap_min_ns,
+        dst.proc_pause_gap_max_ns,
+        dst.proc_pause_min_ns,
+        dst.proc_pause_max_ns,
+    ) = (
+        src.proc_pause_gap_min_ns,
+        src.proc_pause_gap_max_ns,
+        src.proc_pause_min_ns,
+        src.proc_pause_max_ns,
+    );
     (dst.crash_kind, dst.crash_permille, dst.crash_at) =
         (src.crash_kind, src.crash_permille, src.crash_at);
     dst.any |= src.any;
@@ -742,6 +784,20 @@ pub fn resolve(
     }
     if given.iter().any(|e| e.0 == "pause-gap-ms") && !given.iter().any(|e| e.0 == "pause-ms") {
         set(&mut given, "pause-ms", PAUSE_MS_DEFAULT);
+    }
+    if given.iter().any(|e| e.0 == "process-pause-gap-ms")
+        && !given.iter().any(|e| e.0 == "process-pause-ms")
+    {
+        set(&mut given, "process-pause-ms", PROC_PAUSE_MS_DEFAULT);
+    }
+    if given.iter().any(|e| e.0 == "process-pause-ms")
+        && !given.iter().any(|e| e.0 == "process-pause-gap-ms")
+    {
+        set(
+            &mut given,
+            "process-pause-gap-ms",
+            PROC_PAUSE_GAP_MS_DEFAULT,
+        );
     }
     // A crash: of the kind its class names (a crash key alone: the machine's), where a crash
     // key says, or by default.
@@ -943,6 +999,24 @@ fn apply(o: &mut Plan, k: &str, v: &str) -> Res<()> {
             o.skew_ns = ms_range(k, v)?;
             if o.skew_ns.1 > proto::machine::CLOCK_STEP_MAX_NS {
                 return Err(format!("--fault {k}={v}: at most a year"));
+            }
+            return Ok(());
+        }
+        "ipc-delay-ms" => {
+            (f.ipc_delay_min_ns, f.ipc_delay_max_ns) = ms_range(k, v)?;
+            f.ipc_delay_set = 1;
+        }
+        "process-pause-gap-ms" => {
+            (f.proc_pause_gap_min_ns, f.proc_pause_gap_max_ns) = ms_range(k, v)?;
+            if f.proc_pause_gap_max_ns == 0 {
+                return Err(format!("--fault {k}={v}: B is at least 1"));
+            }
+            return Ok(());
+        }
+        "process-pause-ms" => {
+            (f.proc_pause_min_ns, f.proc_pause_max_ns) = ms_range(k, v)?;
+            if f.proc_pause_min_ns == 0 {
+                return Err(format!("--fault {k}={v}: A is at least 1"));
             }
             return Ok(());
         }
@@ -1399,5 +1473,36 @@ mod tests {
         assert_eq!(val(&custom, "buggify-max-fires-per-run"), json!(25));
         assert!(machine_scoped("buggify-max-fires-per-site"));
         assert!(machine_scoped("buggify-max-fires-per-run"));
+    }
+
+    #[test]
+    fn ipc_delay_and_process_pause_resolve() {
+        let p = resolve(0, &[], &v(&["ipc-delay-ms=5..25"]), 0, 0, Points).unwrap();
+        assert_eq!(p.faults.ipc_delay_set, 1);
+        assert_eq!(p.faults.ipc_delay_min_ns, 5_000_000);
+        assert_eq!(p.faults.ipc_delay_max_ns, 25_000_000);
+        assert_eq!(p.faults.any, 1);
+        assert_eq!(val(&p, "ipc-delay-ms"), json!("5..25"));
+
+        // process-pause-ms alone defaults process-pause-gap-ms and does not set faults.any.
+        let pp = resolve(0, &[], &v(&["process-pause-ms=20..80"]), 0, 0, Points).unwrap();
+        assert_eq!(pp.faults.proc_pause_min_ns, 20_000_000);
+        assert_eq!(pp.faults.proc_pause_max_ns, 80_000_000);
+        assert_eq!(pp.faults.proc_pause_gap_min_ns, 10_000_000);
+        assert_eq!(pp.faults.proc_pause_gap_max_ns, 200_000_000);
+        assert_eq!(pp.faults.any, 0);
+        assert_eq!(val(&pp, "process-pause-gap-ms"), json!("10..200"));
+
+        // process-pause-gap-ms alone defaults process-pause-ms and allows A=0 when B>=1.
+        let pg = resolve(0, &[], &v(&["process-pause-gap-ms=0..50"]), 0, 0, Points).unwrap();
+        assert_eq!(pg.faults.proc_pause_gap_min_ns, 0);
+        assert_eq!(pg.faults.proc_pause_gap_max_ns, 50_000_000);
+        assert_eq!(pg.faults.proc_pause_min_ns, 10_000_000);
+        assert_eq!(pg.faults.proc_pause_max_ns, 200_000_000);
+
+        // Validation: invalid ranges rejected.
+        assert!(resolve(0, &[], &v(&["process-pause-ms=0..50"]), 0, 0, Points).is_err());
+        assert!(resolve(0, &[], &v(&["process-pause-gap-ms=0..0"]), 0, 0, Points).is_err());
+        assert!(resolve(0, &[], &v(&["ipc-delay-ms=50..10"]), 0, 0, Points).is_err());
     }
 }

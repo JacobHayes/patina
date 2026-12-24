@@ -39,6 +39,7 @@ fn class_of(kind: u64, class: u64, by: u64) -> Option<&'static str> {
         INJ_ERROR => "fs-error",
         INJ_SHORT => "fs-short",
         INJ_DELAY => "fs-delay",
+        INJ_IPC_DELAY => "ipc-delay",
         INJ_FSYNC_EIO => "fsync-error",
         INJ_MEM_LIMIT => "mem-limit",
         INJ_PATH_SWAP => "path-swap",
@@ -54,6 +55,7 @@ fn class_of(kind: u64, class: u64, by: u64) -> Option<&'static str> {
         INJ_NET_CUT => "partition",
         proto::machine::INJ_MACHINE_KILL => "crash",
         proto::machine::INJ_MACHINE_PAUSE => "pause",
+        proto::machine::INJ_PROC_PAUSE => "process-pause",
         _ => return None,
     })
 }
@@ -80,6 +82,7 @@ pub const CLASSES: &[&str] = &[
     "fs-error",
     "fs-short",
     "fsync-error",
+    "ipc-delay",
     "mem-error",
     "mem-limit",
     "net-blackout",
@@ -94,6 +97,7 @@ pub const CLASSES: &[&str] = &[
     "partition",
     "path-swap",
     "pause",
+    "process-pause",
 ];
 
 /// The plan class each setting belongs to.
@@ -106,6 +110,7 @@ pub fn class_of_key(k: &str) -> Option<&'static str> {
         "mem-error-permille" | "mem-error-at" => "mem-error",
         "mem-limit-mb" => "mem-limit",
         "path-swap-permille" => "path-swap",
+        "ipc-delay-ms" => "ipc-delay",
         "net-delay-ms" => "net-delay",
         "net-chunk-max" => "net-chunk",
         "net-reset-permille" => "net-reset",
@@ -118,6 +123,7 @@ pub fn class_of_key(k: &str) -> Option<&'static str> {
         "net-reorder-permille" => "net-reorder",
         "crash" | "crash-permille" | "crash-at" => "crash",
         "pause-gap-ms" => "pause",
+        "process-pause-gap-ms" | "process-pause-ms" => "process-pause",
         "clock-skew-ms" => "clock",
         _ => return None,
     })
@@ -354,7 +360,7 @@ impl Faults {
                 // Partitions drawn, and those that held, lost or kept back something.
                 "partition" => (self.parts_acted, got(c)),
                 // Every pause the seed made.
-                "pause" => (got(c), got(c)),
+                "pause" | "process-pause" => (got(c), got(c)),
                 // Realtime clock reads on the machines with a skew, and those it moved.
                 "clock" => self.clock_reads,
                 // Drawn once for every datagram sent.
@@ -446,6 +452,12 @@ pub fn injected(r: &Rec, n1: Option<Rec>, n2: Option<Rec>) -> (Option<&'static s
             e["pause"] = json!(by);
             e["length_ms"] = json!(port / 1_000_000);
         }
+        None if kind == proto::machine::INJ_PROC_PAUSE => {
+            e["object"] = json!(format!("pid:{value}"));
+            e["pid"] = json!(value);
+            e["pause"] = json!(by);
+            e["length_ms"] = json!(port / 1_000_000);
+        }
         None => e["object"] = json!(format!("tcp:{port}")),
     }
     if kind == INJ_PATH_SWAP {
@@ -471,7 +483,7 @@ pub fn injected(r: &Rec, n1: Option<Rec>, n2: Option<Rec>) -> (Option<&'static s
         INJ_ERROR | INJ_FSYNC_REPORT => e["errno"] = json!(errno_name(value)),
         INJ_FSYNC_EIO => e["errno"] = json!("EIO"),
         INJ_SHORT => e["count"] = json!(value),
-        INJ_DELAY => e["delay_ns"] = json!(value),
+        INJ_DELAY | INJ_IPC_DELAY => e["delay_ns"] = json!(value),
         INJ_MEM_LIMIT => {
             e["errno"] = json!("ENOMEM");
             e["bytes"] = json!(value);

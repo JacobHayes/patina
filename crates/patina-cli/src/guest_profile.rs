@@ -1026,6 +1026,11 @@ pub fn profile_run(dir: &Path) -> Res<RunProfile> {
                             slot_fault_delay.insert(r.slot, true);
                             "fs-delay".to_string()
                         }
+                        proto::faults::INJ_IPC_DELAY => {
+                            slot_fault_delay.insert(r.slot, true);
+                            "ipc-delay".to_string()
+                        }
+                        proto::machine::INJ_PROC_PAUSE => "process-pause".to_string(),
                         proto::faults::INJ_FSYNC_EIO | proto::faults::INJ_FSYNC_REPORT => {
                             "fsync-error".to_string()
                         }

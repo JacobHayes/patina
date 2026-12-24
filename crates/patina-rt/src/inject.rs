@@ -129,6 +129,8 @@ fn target(call: &dyn Call) -> Option<(Obj, Who)> {
         | nr::CLOSE => by_fd(0),
         nr::COPY_FILE_RANGE => by_fd(2).filter(|t| t.0 == Obj::File),
         nr::SENDFILE => by_fd(0).filter(|t| t.0 == Obj::File),
+        nr::SENDTO | nr::SENDMSG | nr::SENDMMSG => by_fd(0).filter(|t| t.0 == Obj::Unix),
+        nr::SPLICE | nr::TEE => by_fd(2).filter(|t| t.0 == Obj::Pipe),
         // names
         nr::RENAME | nr::UNLINK | nr::RMDIR | nr::MKDIR | nr::MKNOD | nr::TRUNCATE => {
             on(AT_FDCWD, a(0))
@@ -216,6 +218,26 @@ pub fn active() -> bool {
 
 fn after_start() -> bool {
     ctl().faults.cfg.in_window(thread().seq)
+}
+
+/// `ipc-delay-ms=A..B`: virtual-time delivery delay on `AF_UNIX` socket and pipe writes/sends.
+fn ipc_delay(c: FClass, obj: Obj) -> Option<u64> {
+    if c != FClass::Write || !matches!(obj, Obj::Pipe | Obj::Unix) {
+        return None;
+    }
+    let f = crate::state::faults();
+    let cfg = &f.cfg;
+    if cfg.ipc_delay_set == 0 {
+        return None;
+    }
+    f.eligible(Kind::IpcDelay);
+    let span = cfg.ipc_delay_max_ns.saturating_sub(cfg.ipc_delay_min_ns);
+    let ns = if span == u64::MAX {
+        d(SUB_IPC_DELAY_LEN)
+    } else {
+        cfg.ipc_delay_min_ns + d(SUB_IPC_DELAY_LEN) % (span + 1)
+    };
+    (ns > 0).then_some(ns)
 }
 
 /// Phase 1: the delay, if one is drawn. Phase 2 (`decide`): error or short transfer.
@@ -307,6 +329,24 @@ pub fn before(call: &mut dyn Call, c: FClass) -> Gate {
     let nr = call.nr();
     // The record names the guest's own first argument, not a path the runtime resolved.
     let a0 = call.guest_args()[0];
+    if let Some(ns) = ipc_delay(c, obj) {
+        note(nr, INJ_IPC_DELAY, c as u64, ns, a0, who);
+        let deadline = ctl().vclock_ns.load(Relaxed).saturating_add(ns);
+        crate::sup::call_sup(Op::Sleep, [deadline, 0, 0, 0, 0, 0]);
+        // Other threads ran: an iovec or msghdr the call names may now point elsewhere.
+        if !crate::guest::still_clear() {
+            return Gate {
+                ret: Some(-e::EFAULT),
+                post: None,
+            };
+        }
+    }
+    if matches!(
+        nr,
+        nr::SENDTO | nr::SENDMSG | nr::SENDMMSG | nr::SPLICE | nr::TEE
+    ) {
+        return none;
+    }
     if let Some(ns) = delay(obj) {
         note(nr, INJ_DELAY, c as u64, ns, a0, who);
         let deadline = ctl().vclock_ns.load(Relaxed) + ns;

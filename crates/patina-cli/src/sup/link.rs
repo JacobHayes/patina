@@ -39,6 +39,9 @@ pub const EVK_PAUSE_START: u64 = 4;
 pub const EVK_PAUSE_END: u64 = 5;
 /// The deadline of the `ready` probes (`ready`).
 pub const EVK_READY: u64 = 6;
+/// The seed's per-process starvation pause on a machine, and its end.
+pub const EVK_PROC_PAUSE_START: u64 = 7;
+pub const EVK_PROC_PAUSE_END: u64 = 8;
 const EVK_BITS: u64 = 4;
 
 pub fn ev_key(kind: u64, machine: usize) -> u64 {
@@ -160,6 +163,9 @@ impl Sup {
             EVK_PART_END => self.part_end(),
             k @ (EVK_PAUSE_START | EVK_PAUSE_END) => {
                 self.pause_event(k, (key >> EVK_BITS) as usize)
+            }
+            k @ (EVK_PROC_PAUSE_START | EVK_PROC_PAUSE_END) => {
+                self.proc_pause_event(k, (key >> EVK_BITS) as usize)
             }
             EVK_READY => self.ready_deadline(),
             k => self.machine_event_more(k, (key >> EVK_BITS) as usize),
