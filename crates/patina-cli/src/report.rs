@@ -1453,6 +1453,8 @@ pub fn build(
     let mut max_dark_pct: f64 = 0.0;
     let mut runs_with_cpuid_unpatched: usize = 0;
     let mut max_cpuid_unpatched: u64 = 0;
+    let mut runs_with_cpuid_unpatched_notable: usize = 0;
+    let mut max_cpuid_unpatched_notable: u64 = 0;
     let mut runs_with_unscanned_exec: usize = 0;
     let mut max_unscanned_exec: u64 = 0;
     let mut runs_with_rwx_exec: usize = 0;
@@ -1474,6 +1476,7 @@ pub fn build(
             let mut run_unplanned = false;
             let mut run_dark = false;
             let mut run_cu: u64 = 0;
+            let mut run_cu_notable: u64 = 0;
             // A file of data alone holds no code to rewrite: not counted among the files.
             for i in l.iter().filter(|i| i["status"] != "data") {
                 let path = i["path"].as_str().unwrap_or("").to_string();
@@ -1488,6 +1491,9 @@ pub fn build(
                     e.max_dark_pct = e.max_dark_pct.max(dp);
                     e.max_cpuid_unpatched = e.max_cpuid_unpatched.max(cu);
                     run_cu += cu;
+                    if crate::result::image_cpuid_notable(i) {
+                        run_cu_notable += cu;
+                    }
                     if crate::result::image_dark_notable(i) {
                         run_dark = true;
                     }
@@ -1505,6 +1511,10 @@ pub fn build(
             if run_cu > 0 {
                 runs_with_cpuid_unpatched += 1;
                 max_cpuid_unpatched = max_cpuid_unpatched.max(run_cu);
+            }
+            if run_cu_notable > 0 {
+                runs_with_cpuid_unpatched_notable += 1;
+                max_cpuid_unpatched_notable = max_cpuid_unpatched_notable.max(run_cu_notable);
             }
             let unp = w["unplanned"].as_u64().unwrap_or(0);
             if unp > 0 {
@@ -1955,6 +1965,8 @@ pub fn build(
         let mut hd = json!({
             "runs_with_cpuid_unpatched": runs_with_cpuid_unpatched,
             "max_cpuid_unpatched": max_cpuid_unpatched,
+            "runs_with_cpuid_unpatched_notable": runs_with_cpuid_unpatched_notable,
+            "max_cpuid_unpatched_notable": max_cpuid_unpatched_notable,
             "runs_with_unscanned_exec": runs_with_unscanned_exec,
             "max_unscanned_exec": max_unscanned_exec,
             "runs_with_rwx_exec": runs_with_rwx_exec,
@@ -2697,11 +2709,13 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
         .and_then(|i| i.get("host_dependence"))
     {
         let mut hparts: Vec<String> = vec![];
-        let cu_runs = hd["runs_with_cpuid_unpatched"].as_u64().unwrap_or(0);
+        let cu_runs = hd["runs_with_cpuid_unpatched_notable"]
+            .as_u64()
+            .unwrap_or(0);
         if cu_runs > 0 {
             hparts.push(format!(
                 "up to {} unpatched cpuid candidates (upper bound) in {cu_runs} of {} runs",
-                hd["max_cpuid_unpatched"].as_u64().unwrap_or(0),
+                hd["max_cpuid_unpatched_notable"].as_u64().unwrap_or(0),
                 n("runs")
             ));
         }
@@ -2716,13 +2730,6 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
         if rwx_runs > 0 {
             hparts.push(format!(
                 "RWX executable mappings in {rwx_runs} of {} runs",
-                n("runs")
-            ));
-        }
-        let rej_runs = hd["runs_with_rejected_insn"].as_u64().unwrap_or(0);
-        if rej_runs > 0 {
-            hparts.push(format!(
-                "rejected instruction-scanner sites in {rej_runs} of {} runs",
                 n("runs")
             ));
         }

@@ -720,6 +720,19 @@ pub fn result_json(e: &RunEnd, c: &Classified) -> Value {
 pub const DARK_WARN_PCT: f64 = 25.0;
 pub const DARK_WARN_BYTES: u64 = 4096;
 
+/// Whether an image's `cpuid_unpatched` count is actionable to surface on CLI stdout:
+/// either the image is outside system library trees (`/usr/`, `/lib/`) or it has substantial
+/// dark `.text` (`image_dark_notable`). System libraries like glibc routinely contain `0f a2`
+/// byte patterns inside small dark/data spans; those remain recorded in `result.json`.
+pub fn image_cpuid_notable(i: &Value) -> bool {
+    if i["status"] != "planned" || i["cpuid_unpatched"].as_u64().unwrap_or(0) == 0 {
+        return false;
+    }
+    let path = i["path"].as_str().unwrap_or("");
+    let system_lib = path.starts_with("/usr/") || path.starts_with("/lib/");
+    !system_lib || image_dark_notable(i)
+}
+
 /// Machine-readable instrumentation coverage and remaining host-dependence summary for
 /// `result.json` (`"instrumentation"`). Answers separately: where Patina could switch threads,
 /// what could still depend on the host (potential gaps, distinct from refused operations and
@@ -741,6 +754,7 @@ pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
     let mut tainted_bytes: u64 = 0;
     let mut cpuid_patched: u64 = 0;
     let mut cpuid_unpatched: u64 = 0;
+    let mut cpuid_unpatched_notable: u64 = 0;
     let mut cpuid_unpatched_images: Vec<Value> = vec![];
 
     for img in images {
@@ -758,11 +772,16 @@ pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
             cpuid_patched += cp;
             cpuid_unpatched += cu;
             if cu > 0 {
+                let notable = image_cpuid_notable(img);
+                if notable {
+                    cpuid_unpatched_notable += cu;
+                }
                 cpuid_unpatched_images.push(json!({
                     "path": img["path"],
                     "cpuid_unpatched": cu,
                     "dark_bytes": db + tnb,
                     "dark_pct": img["dark_pct"],
+                    "notable": notable,
                 }));
             }
         } else if status != "data" {
@@ -787,7 +806,7 @@ pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
     };
 
     let mut suggested_checks: Vec<&'static str> = vec![];
-    if cpuid_unpatched > 0 || (cfg!(target_arch = "x86_64") && e.insn.counted_sites > 0) {
+    if cpuid_unpatched_notable > 0 || (cfg!(target_arch = "x86_64") && e.insn.counted_sites > 0) {
         suggested_checks.push("patina verify --vary cpu");
     }
     if e.insn.unscanned_exec_mappings > 0 || e.insn.rwx_exec_mappings > 0 {
@@ -1604,12 +1623,19 @@ pub fn host_dependence_line(r: &Value) -> Option<String> {
     let n = |k: &str| hd[k].as_u64().unwrap_or(0);
     let mut parts: Vec<String> = vec![];
 
-    let cu = n("cpuid_unpatched");
+    let notable_cpuid_imgs: Vec<&Value> = hd["cpuid_unpatched_images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["notable"].as_bool().unwrap_or(true))
+        .collect();
+    let cu: u64 = notable_cpuid_imgs
+        .iter()
+        .map(|i| i["cpuid_unpatched"].as_u64().unwrap_or(0))
+        .sum();
     if cu > 0 {
-        let imgs: Vec<String> = hd["cpuid_unpatched_images"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let imgs: Vec<String> = notable_cpuid_imgs
+            .iter()
             .take(IMAGES_SHOWN)
             .map(|i| {
                 let p = i["path"].as_str().unwrap_or("");
@@ -1645,10 +1671,6 @@ pub fn host_dependence_line(r: &Value) -> Option<String> {
         parts.push(plural(rwx, "RWX executable mapping"));
     }
 
-    let rej = n("rejected_insn_sites");
-    if rej > 0 {
-        parts.push(plural(rej, "rejected instruction-scanner site"));
-    }
     let full = n("insn_table_full");
     if full > 0 {
         parts.push(format!(
