@@ -868,6 +868,52 @@ int main(int argc, char **argv) {
         "deletion-only diff must report 0/0 (n/a), got:\n{del_txt}"
     );
 
+    // 2b. `--diff -` must read unified diff from stdin
+    let mut diff_stdin = Command::new(patina_bin())
+        .args([
+            "inspect",
+            "coverage",
+            run_a.to_str().unwrap(),
+            "--diff",
+            "-",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn inspect coverage --diff -");
+    {
+        let mut stdin = diff_stdin.stdin.take().unwrap();
+        stdin
+            .write_all(b"diff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-x\n+y\n")
+            .unwrap();
+    }
+    let diff_out = diff_stdin.wait_with_output().expect("diff stdin output");
+    assert!(
+        diff_out.status.success(),
+        "inspect coverage --diff - failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_val: Value = serde_json::from_slice(&diff_out.stdout).expect("diff stdin json");
+    assert!(
+        diff_val["targeted_sites"].as_u64().unwrap() > 0,
+        "--diff - must target sites in a.c: {diff_val}"
+    );
+    assert!(
+        diff_val["targeted_sites_hit"].as_u64().unwrap() > 0,
+        "--diff - must report hit sites in a.c: {diff_val}"
+    );
+    assert!(
+        diff_val["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["file"].as_str().unwrap().ends_with("a.c")),
+        "--diff - must only include files from stdin diff: {diff_val}"
+    );
+
     // 3. `--keep fail` sweep must prune per-seed coverage.bin and write one unioned SWEEP_DIR/coverage.bin,
     //    and `sweep --cases` must be inspectable directly.
     let sweep_dir = root.join("sweep_keep_fail");
@@ -1150,6 +1196,116 @@ int main(int argc, char **argv) {
             "zygote run {i} image count must match cold run (main binary must not disappear)"
         );
     }
+
+    // 6. SIGKILL mid-sweep + resume must never lose or double-count coverage under `--keep fail`
+    let sigkill_sweep = root.join("sweep_sigkill");
+    let mut sw_kill = Command::new(patina_bin())
+        .args([
+            "sweep",
+            "--seeds",
+            "1..50",
+            "--keep",
+            "fail",
+            "-j",
+            "1",
+            "--out",
+            sigkill_sweep.to_str().unwrap(),
+            "--",
+            multi_bin.to_str().unwrap(),
+            "a",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sweep for SIGKILL test");
+    let count_done = |dir: &Path| -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name().to_string_lossy().starts_with("seed-")
+                    && e.path().join("result.json").is_file()
+            })
+            .count()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if count_done(&sigkill_sweep) >= 34 || sw_kill.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = sw_kill.kill();
+    let _ = sw_kill.wait();
+    let done_before_resume = count_done(&sigkill_sweep);
+    assert!(
+        done_before_resume >= 1,
+        "expected at least 1 completed run before SIGKILL"
+    );
+
+    // Inspecting right after SIGKILL (before resume) must see every completed run.
+    let ic_mid = run_patina(&[
+        "inspect",
+        "coverage",
+        sigkill_sweep.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_mid.status.success(),
+        "inspect coverage after SIGKILL failed: {}",
+        String::from_utf8_lossy(&ic_mid.stderr)
+    );
+    let mid_val: Value = serde_json::from_slice(&ic_mid.stdout).expect("mid cov json");
+    assert_eq!(
+        mid_val["runs"].as_u64(),
+        Some(done_before_resume as u64),
+        "post-SIGKILL inspect must not lose any completed runs (done={done_before_resume}, got={mid_val})"
+    );
+
+    // Resume the sweep to completion and verify exact total run count with no double-counting.
+    let sw_resume = run_patina(&[
+        "sweep",
+        "--seeds",
+        "1..50",
+        "--keep",
+        "fail",
+        "-j",
+        "2",
+        "--out",
+        sigkill_sweep.to_str().unwrap(),
+        "--",
+        multi_bin.to_str().unwrap(),
+        "a",
+    ]);
+    assert!(
+        sw_resume.status.success(),
+        "resumed sweep failed: {}",
+        String::from_utf8_lossy(&sw_resume.stderr)
+    );
+    let ic_resumed = run_patina(&[
+        "inspect",
+        "coverage",
+        sigkill_sweep.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_resumed.status.success(),
+        "inspect coverage after resume failed: {}",
+        String::from_utf8_lossy(&ic_resumed.stderr)
+    );
+    let resumed_val: Value = serde_json::from_slice(&ic_resumed.stdout).expect("resumed cov json");
+    assert_eq!(
+        resumed_val["runs"].as_u64(),
+        Some(50),
+        "resumed sweep must report all 50 runs with zero loss or double-counting: {resumed_val}"
+    );
+    assert!(
+        !sigkill_sweep.join("seed-1/coverage.bin").exists(),
+        "resumed --keep fail sweep must prune per-seed coverage.bin after final checkpoint"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

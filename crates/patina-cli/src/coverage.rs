@@ -12,13 +12,16 @@ use gimli::{EndianSlice, LittleEndian};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Sidecar filename written to a run or sweep directory when `--coverage` is active.
 pub const COVERAGE_BIN_NAME: &str = "coverage.bin";
+/// Temporary filename used for atomic sweep `coverage.bin` checkpoints.
+pub const COVERAGE_BIN_TMP_NAME: &str = "coverage.bin.tmp";
 const COVERAGE_BIN_MAGIC: &[u8; 8] = b"PATCOV\0\x02";
 
 /// Precomputed compact slot-kind table for O(non-zero words) bitmap scanning on a single image.
@@ -311,6 +314,10 @@ pub struct ImageSiteHits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverageBin {
     pub runs: u32,
+    /// Relative run directory IDs (e.g. `"seed-1"`, `"seed-1/2-a"`) already merged into this
+    /// sweep union, used to prevent double-counting on resume or post-SIGKILL inspection.
+    /// Empty for single-run `coverage.bin` files.
+    pub included_runs: BTreeSet<String>,
     pub images: Vec<ImageSiteHits>,
 }
 
@@ -347,11 +354,22 @@ fn read_uleb128(data: &[u8], pos: &mut usize) -> Res<u64> {
     }
 }
 
-fn encode_coverage_bin(runs: u32, images: &[ImageSiteHits]) -> Vec<u8> {
+fn encode_coverage_bin(
+    runs: u32,
+    included_runs: &BTreeSet<String>,
+    images: &[ImageSiteHits],
+) -> Vec<u8> {
     let total_sites: usize = images.iter().map(|i| i.sites.len()).sum();
-    let mut out = Vec::with_capacity(16 + images.len() * 88 + total_sites * 3);
+    let inc_bytes: usize = included_runs.iter().map(|s| 4 + s.len()).sum();
+    let mut out = Vec::with_capacity(20 + inc_bytes + images.len() * 88 + total_sites * 3);
     out.extend_from_slice(COVERAGE_BIN_MAGIC);
     out.extend_from_slice(&runs.to_le_bytes());
+    out.extend_from_slice(&(included_runs.len() as u32).to_le_bytes());
+    for id in included_runs {
+        let b = id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
     out.extend_from_slice(&(images.len() as u32).to_le_bytes());
     for img in images {
         let pb = img.path.as_bytes();
@@ -403,7 +421,8 @@ pub fn write_coverage_bin(dir: &Path, buf: &[u8], images: &[CoverageImage]) -> R
             }
         })
         .collect();
-    let bytes = encode_coverage_bin(1, &records);
+    let empty_runs = BTreeSet::new();
+    let bytes = encode_coverage_bin(1, &empty_runs, &records);
     fs::write(dir.join(COVERAGE_BIN_NAME), bytes)
         .map_err(|e| format!("write {}: {e}", dir.join(COVERAGE_BIN_NAME).display()))
 }
@@ -411,79 +430,119 @@ pub fn write_coverage_bin(dir: &Path, buf: &[u8], images: &[CoverageImage]) -> R
 /// Read `coverage.bin` back into a `CoverageBin`.
 pub fn read_coverage_bin(path: &Path) -> Res<CoverageBin> {
     let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_coverage_bin(&data, path)
+}
+
+fn parse_coverage_bin(data: &[u8], path: &Path) -> Res<CoverageBin> {
     let mut pos = 0usize;
     let take = |pos: &mut usize, n: usize| -> Res<&[u8]> {
         let end = pos
             .checked_add(n)
-            .ok_or_else(|| "coverage.bin: length overflow".to_string())?;
+            .ok_or_else(|| format!("{}: length overflow", path.display()))?;
         let s = data
             .get(*pos..end)
-            .ok_or_else(|| "coverage.bin: truncated".to_string())?;
+            .ok_or_else(|| format!("{}: truncated", path.display()))?;
         *pos = end;
         Ok(s)
     };
     if take(&mut pos, 8)? != COVERAGE_BIN_MAGIC {
-        return Err("coverage.bin: bad magic or version".into());
+        return Err(format!("{}: bad magic or version", path.display()));
     }
     let runs = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
+    let n_inc = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+    let mut included_runs = BTreeSet::new();
+    for _ in 0..n_inc {
+        let ilen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let id = String::from_utf8(take(&mut pos, ilen)?.to_vec())
+            .map_err(|e| format!("{}: bad run id utf8: {e}", path.display()))?;
+        included_runs.insert(id);
+    }
     let n_img = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
     let mut images = Vec::with_capacity(n_img.min(256));
     for _ in 0..n_img {
         let plen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-        let path = String::from_utf8(take(&mut pos, plen)?.to_vec())
-            .map_err(|e| format!("coverage.bin: bad image path utf8: {e}"))?;
+        let img_path = String::from_utf8(take(&mut pos, plen)?.to_vec())
+            .map_err(|e| format!("{}: bad image path utf8: {e}", path.display()))?;
         let slen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
         let sha256 = String::from_utf8(take(&mut pos, slen)?.to_vec())
-            .map_err(|e| format!("coverage.bin: bad sha256 utf8: {e}"))?;
+            .map_err(|e| format!("{}: bad sha256 utf8: {e}", path.display()))?;
         let ns = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
         let mut sites = Vec::with_capacity(ns.min(1 << 20));
         if ns > 0 {
             let mut addr = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
             for _ in 0..ns {
-                let delta = read_uleb128(&data, &mut pos)?;
+                let delta = read_uleb128(data, &mut pos)?;
                 addr = addr.saturating_add(delta);
                 let hits = take(&mut pos, 1)?[0];
                 sites.push((addr, hits));
             }
         }
         images.push(ImageSiteHits {
-            path,
+            path: img_path,
             sha256,
             sites,
         });
     }
-    Ok(CoverageBin { runs, images })
+    Ok(CoverageBin {
+        runs,
+        included_runs,
+        images,
+    })
 }
 
 type ImageKey = (String, String);
 type MergedImageMap = HashMap<ImageKey, (String, String, BTreeMap<u64, u8>)>;
 type SymAggEntry = (String, String, Option<String>, u64, u64);
 
-/// Incremental union of per-run `coverage.bin` files accumulated during a `patina sweep`, written
-/// once to `SWEEP_DIR/coverage.bin` so `--keep fail` / `--keep none` can prune per-run sidecars
-/// without losing sweep-wide coverage.
+/// Incremental union of per-run `coverage.bin` files accumulated during a `patina sweep`,
+/// periodically checkpointed atomically to `SWEEP_DIR/coverage.bin` before pruning per-run
+/// sidecars so `--keep fail` / `--keep none` stay compact and SIGKILL-safe.
 #[derive(Default)]
 pub struct SweepCoverageUnion {
     runs: u32,
+    included_runs: BTreeSet<String>,
     images: MergedImageMap,
     order: Vec<ImageKey>,
 }
 
 impl SweepCoverageUnion {
     /// Load any existing `SWEEP_DIR/coverage.bin` when resuming a sweep.
-    pub fn load_existing(dir: &Path) -> Self {
+    ///
+    /// Returns an empty union only when `coverage.bin` does not exist; unreadable or corrupt
+    /// files return an error rather than being silently dropped.
+    pub fn load_existing(dir: &Path) -> Res<Self> {
         let mut u = Self::default();
-        u.merge_dir(dir);
-        u
+        u.merge_dir(dir, None)?;
+        Ok(u)
+    }
+
+    /// Whether `run_id` (relative path under the sweep directory) is already merged into this union.
+    pub fn contains_run(&self, run_id: &str) -> bool {
+        self.included_runs.contains(run_id)
     }
 
     /// Merge `dir/coverage.bin` (if present) into the sweep union.
-    pub fn merge_dir(&mut self, dir: &Path) {
+    ///
+    /// Returns `Ok(false)` if `run_id` is already included or if `dir/coverage.bin` does not
+    /// exist (`NotFound`). Returns `Err` on any other I/O or decode failure.
+    pub fn merge_dir(&mut self, dir: &Path, run_id: Option<&str>) -> Res<bool> {
+        if let Some(id) = run_id {
+            if self.included_runs.contains(id) {
+                return Ok(false);
+            }
+        }
         let p = dir.join(COVERAGE_BIN_NAME);
-        let Ok(bin) = read_coverage_bin(&p) else {
-            return;
+        let data = match fs::read(&p) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("read {}: {e}", p.display())),
         };
+        let bin = parse_coverage_bin(&data, &p)?;
         self.runs = self.runs.saturating_add(bin.runs);
+        self.included_runs.extend(bin.included_runs);
+        if let Some(id) = run_id {
+            self.included_runs.insert(id.to_string());
+        }
         for img in bin.images {
             let key = (img.sha256.clone(), img.path.clone());
             if !self.images.contains_key(&key) {
@@ -498,9 +557,10 @@ impl SweepCoverageUnion {
                 *slot = slot.saturating_add(hits);
             }
         }
+        Ok(true)
     }
 
-    /// Persist the unioned sweep coverage to `dir/coverage.bin` (no-op if empty).
+    /// Atomically persist the unioned sweep coverage to `dir/coverage.bin` (no-op if empty).
     pub fn write_to(&self, dir: &Path) -> Res<()> {
         if self.runs == 0 || self.order.is_empty() {
             return Ok(());
@@ -515,9 +575,12 @@ impl SweepCoverageUnion {
                 sites: map.iter().map(|(&a, &h)| (a, h)).collect(),
             })
             .collect();
-        let bytes = encode_coverage_bin(self.runs, &images);
-        fs::write(dir.join(COVERAGE_BIN_NAME), bytes)
-            .map_err(|e| format!("write {}: {e}", dir.join(COVERAGE_BIN_NAME).display()))
+        let bytes = encode_coverage_bin(self.runs, &self.included_runs, &images);
+        let tmp = dir.join(COVERAGE_BIN_TMP_NAME);
+        let dst = dir.join(COVERAGE_BIN_NAME);
+        fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &dst)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), dst.display()))
     }
 }
 
@@ -950,19 +1013,46 @@ fn lookup_sym(syms: &[(u64, u64, String)], addr: u64) -> Option<(u64, &str)> {
     None
 }
 
-/// Discover `coverage.bin` files under `roots`.
+/// Discover and load `coverage.bin` files under `roots`.
 ///
-/// - If a root itself holds `coverage.bin` (single run dir or sweep dir with unioned
-///   `SWEEP_DIR/coverage.bin`), use it directly.
+/// - If a root itself holds `coverage.bin` (single run dir or sweep dir with checkpointed
+///   `SWEEP_DIR/coverage.bin`), load it. For a sweep dir (`sweep.json` present), also scan
+///   child run directories via `crate::report::collect` and merge any completed runs whose
+///   relative path is not yet in `included_runs` (e.g. runs finished after the last checkpoint
+///   before a `SIGKILL`), avoiding double-counting.
 /// - Otherwise use `crate::report::collect` to find nested run directories (`seed-N`,
 ///   `seed-N/CASE`, etc.) and report any run directories that lacked `coverage.bin`.
-fn collect_coverage_bins(roots: &[PathBuf]) -> Res<(Vec<PathBuf>, usize)> {
+fn collect_coverage_bins(roots: &[PathBuf]) -> Res<(Vec<CoverageBin>, usize)> {
     let mut bins = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut missing = 0usize;
     for root in roots {
         let direct = root.join(COVERAGE_BIN_NAME);
         if direct.is_file() {
-            bins.push(direct);
+            if seen_paths.insert(direct.clone()) {
+                let bin = read_coverage_bin(&direct)?;
+                let included = bin.included_runs.clone();
+                bins.push(bin);
+                // A sweep directory may have completed child runs that were not yet merged into
+                // the last checkpoint (e.g. after SIGKILL). Merge only those not in `included`.
+                if root.join(crate::sweep::SWEEP_FILE).is_file() {
+                    let runs = crate::report::collect(std::slice::from_ref(root))?;
+                    for r in runs {
+                        let rel = r.dir.strip_prefix(root).unwrap_or(&r.dir).to_string_lossy();
+                        if included.contains(rel.as_ref()) {
+                            continue;
+                        }
+                        let p = r.dir.join(COVERAGE_BIN_NAME);
+                        if p.is_file() {
+                            if seen_paths.insert(p.clone()) {
+                                bins.push(read_coverage_bin(&p)?);
+                            }
+                        } else {
+                            missing += 1;
+                        }
+                    }
+                }
+            }
             continue;
         }
         if root.join("result.json").is_file() {
@@ -973,14 +1063,14 @@ fn collect_coverage_bins(roots: &[PathBuf]) -> Res<(Vec<PathBuf>, usize)> {
         for r in runs {
             let p = r.dir.join(COVERAGE_BIN_NAME);
             if p.is_file() {
-                bins.push(p);
+                if seen_paths.insert(p.clone()) {
+                    bins.push(read_coverage_bin(&p)?);
+                }
             } else {
                 missing += 1;
             }
         }
     }
-    bins.sort();
-    bins.dedup();
     Ok((bins, missing))
 }
 
@@ -1000,8 +1090,8 @@ pub struct InspectOptions {
 }
 
 pub fn build_coverage_report(opts: &InspectOptions) -> Res<CoverageInspectReport> {
-    let (bin_paths, missing_bins) = collect_coverage_bins(&opts.dirs)?;
-    if bin_paths.is_empty() {
+    let (bins, missing_bins) = collect_coverage_bins(&opts.dirs)?;
+    if bins.is_empty() {
         return Err(
             "no coverage.bin found in the given path(s); run with --coverage enabled".into(),
         );
@@ -1021,8 +1111,7 @@ pub fn build_coverage_report(opts: &InspectOptions) -> Res<CoverageInspectReport
     let mut merged: MergedImageMap = HashMap::new();
     let mut order: Vec<ImageKey> = Vec::new();
 
-    for p in &bin_paths {
-        let bin = read_coverage_bin(p)?;
+    for bin in bins {
         total_runs += bin.runs as usize;
         for img in bin.images {
             let key = (img.sha256.clone(), img.path.clone());
@@ -1312,6 +1401,13 @@ pub fn inspect_coverage(args: &Args) -> Res<ExitCode> {
         ));
     }
     let diff_files = match args.last("--diff") {
+        Some("-") => {
+            let mut text = String::new();
+            io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("read --diff -: {e}"))?;
+            Some(parse_diff_files(&text))
+        }
         Some(path) => {
             let text = fs::read_to_string(path).map_err(|e| format!("read --diff {path}: {e}"))?;
             Some(parse_diff_files(&text))
@@ -1496,14 +1592,32 @@ mod tests {
         write_coverage_bin(&r2, &buf2, &[img]).unwrap();
 
         let mut union = SweepCoverageUnion::default();
-        union.merge_dir(&r1);
-        union.merge_dir(&r2);
+        assert!(union.merge_dir(&r1, Some("r1")).unwrap());
+        assert!(!union.merge_dir(&r1, Some("r1")).unwrap()); // idempotent: no double-count
+        assert!(union.merge_dir(&r2, Some("r2")).unwrap());
         union.write_to(&tmp).unwrap();
 
         let got = read_coverage_bin(&tmp.join(COVERAGE_BIN_NAME)).unwrap();
         assert_eq!(got.runs, 2);
+        assert_eq!(
+            got.included_runs,
+            BTreeSet::from(["r1".to_string(), "r2".to_string()])
+        );
         assert_eq!(got.images.len(), 1);
         assert_eq!(got.images[0].sites, vec![(0x401000, 4), (0x401020, 2)]);
+
+        // Reloading and re-merging an already-included run must be a no-op.
+        let mut resumed = SweepCoverageUnion::load_existing(&tmp).unwrap();
+        assert!(!resumed.merge_dir(&r1, Some("r1")).unwrap());
+        assert_eq!(resumed.runs, 2);
+
+        // Corrupt coverage.bin must return Err (never silently swallowed).
+        let bad = tmp.join("bad");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join(COVERAGE_BIN_NAME), b"corrupt").unwrap();
+        assert!(SweepCoverageUnion::load_existing(&bad).is_err());
+        assert!(resumed.merge_dir(&bad, Some("bad")).is_err());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
