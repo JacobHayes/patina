@@ -928,14 +928,15 @@ which decodes no instruction.
   followed and data is not scanned for code pointers: both found code that was not. Callbacks
   passed through a struct (`sigaction`) or through glibc's statically linked `atexit` wrapper
   (which leaves no `atexit` symbol or relocation in a stripped binary) are still missed.
-- **Go function starts** (`elf/go.rs`): for binaries with a Go 1.20+ `.gopclntab`, `elf.rs`
-  adds validated function starts to the same anchors (not extents). For Go 1.20–1.25,
-  `pcHeader.textStart` is used directly; for Go 1.26+ (where `pcHeader.textStart == 0`),
-  `textStart` is resolved via bounded Go slice-header matching `(ftab_va, n+1, n+1)` with a
-  nearby `pcHeader` pointer and exact `(minpc, maxpc)` span, falling back to anchor
-  cross-checking against already-proven `FUNC` starts. If `.gopclntab` carries a recognized
-  Go magic but cannot be resolved, an explicit `go_pclntab_warning` diagnostic is emitted in
-  `result.json` instead of failing silently.
+- **Go function starts** (`elf/go.rs`): for binaries with a Go 1.20+ `.gopclntab` (including
+  `.data.rel.ro.gopclntab` for internal PIE and `.gopclntab` merged into `.data.rel.ro` for
+  external PIE), `elf.rs` adds validated function starts to the same anchors (not extents).
+  For Go 1.20–1.25, `pcHeader.textStart` (or its `R_*_RELATIVE` relocation in PIE) is used
+  directly; for Go 1.26+ (where `pcHeader.textStart == 0`), `textStart` is resolved via
+  bounded Go slice-header matching `(ftab_va, n+1, n+1)` with a nearby `pcHeader` pointer and
+  exact `(minpc, maxpc)` span (applying `R_*_RELATIVE` addends for PIE). If `.gopclntab`
+  carries a recognized Go magic but cannot be resolved, an explicit `go_pclntab_warning`
+  diagnostic is emitted in `result.json` instead of failing silently.
 - **Sites and counts** (`points.rs`, `flags.rs`): backward branches, backward calls, indirect
   jumps and atomic instructions. Each patch replaces one whole instruction of 5 bytes or more,
   so no address but its first byte changes meaning: `call f` becomes `call T` (the return

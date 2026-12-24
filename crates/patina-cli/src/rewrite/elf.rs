@@ -319,7 +319,7 @@ impl<'a> Elf<'a> {
         anchors.dedup();
         e.callback_anchors = anchors.len() - before_cb;
         let find = |key: &[u8]| secs.iter().find(|s| name(s) == key);
-        match go::starts(&e, &anchors, find) {
+        match go::starts(&e, &secs, find) {
             go::GoPclntab::Absent => {}
             go::GoPclntab::Ok(pcs) => {
                 let before = anchors.len();

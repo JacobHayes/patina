@@ -1,19 +1,19 @@
 //! Function starts from Go's `.gopclntab` (`runtime/symtab.go`, `cmd/link/internal/ld/pcln.go`).
 //!
-//! Supports Go 1.20–1.25 directly via `pcHeader.textStart` and Go 1.26+ (where
-//! `pcHeader.textStart == 0`) without hardcoding `runtime.moduledata` word indices:
-//!
-//! 1. Direct `pcHeader.textStart` (Go 1.20–1.25).
-//! 2. Bounded Go slice-header matching `(ftab_va, nfunc + 1, nfunc + 1)` with a nearby
-//!    `pcHeader` pointer and exact `(minpc, maxpc)` span `(base + first_off, base + end_off)`.
-//! 3. Anchor cross-checking fallback against already-proven ELF `FUNC` starts
-//!    (`base = anchor - entryoff`, requiring at least two matching anchors and zero
-//!    mismatches inside `[base, base + end_off)`).
+//! Supports:
+//! - Go 1.20–1.25 directly via `pcHeader.textStart` (or its `R_*_RELATIVE` relocation in PIE,
+//!   including `.data.rel.ro.gopclntab` for internal PIE and `.gopclntab` merged into
+//!   `.data.rel.ro` for external PIE).
+//! - Go 1.26+ (where `pcHeader.textStart == 0`) without hardcoding `runtime.moduledata` word
+//!   indices: bounded Go slice-header matching `(ftab_va, nfunc + 1, nfunc + 1)` with a nearby
+//!   `pcHeader` pointer and exact `(minpc, maxpc)` span `(base + first_off, base + end_off)`,
+//!   applying `R_*_RELATIVE` addends when resolving PIE module pointers.
 //!
 //! Never fails silently: if `.gopclntab` carries a recognized Go magic but function starts
 //! cannot be recovered, returns a [`GoWarning`] surfaced in `result.json`.
 
 use super::{u32_at, u64_at, Elf, Section, EM_AARCH64};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Go 1.20+ `.gopclntab` magic (`runtime/symtab.go`).
@@ -31,6 +31,9 @@ const MODULE_FWD_WORDS: usize = 16;
 
 /// Candidate ELF sections that may hold `runtime.firstmoduledata`.
 const MODULE_SECTIONS: [&[u8]; 3] = [b".go.module", b".noptrdata", b".data.rel.ro"];
+
+const R_X86_64_RELATIVE: u64 = 8;
+const R_AARCH64_RELATIVE: u64 = 1027;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoWarning {
@@ -76,7 +79,7 @@ impl GoWarning {
                     .into()
             }
             "go-pclntab-warn.text-start-unresolved" => {
-                "go .gopclntab: failed to resolve textStart (pcHeader.textStart == 0 and no matching moduledata or anchor consensus)"
+                "go .gopclntab: failed to resolve textStart (pcHeader.textStart == 0 and no matching moduledata)"
                     .into()
             }
             "go-pclntab-warn.text-start-ambiguous" => {
@@ -112,30 +115,106 @@ fn is_file_backed(elf: &Elf, s: &Section) -> bool {
     elf.file_offset(s.addr) == Some(s.off) && elf.file_offset(end_va) == Some(s.off + s.size - 1)
 }
 
+/// Collect `R_*_RELATIVE` relocations (`r_offset -> r_addend`) from allocated `SHT_RELA`
+/// sections. Empty for `ET_EXEC` images without dynamic relative relocations.
+fn collect_relative_relocs(elf: &Elf, secs: &[Section]) -> HashMap<u64, u64> {
+    let mut map = HashMap::new();
+    let rel_type = if elf.machine == EM_AARCH64 {
+        R_AARCH64_RELATIVE
+    } else {
+        R_X86_64_RELATIVE
+    };
+    for s in secs {
+        if s.typ != 4 || s.flags & 2 == 0 || s.size < 24 {
+            continue;
+        }
+        for k in 0..s.size / 24 {
+            let o = s.off + k * 24;
+            let (Ok(r_off), Ok(r_info), Ok(r_add)) = (
+                u64_at(elf.data, o),
+                u64_at(elf.data, o + 8),
+                u64_at(elf.data, o + 16),
+            ) else {
+                break;
+            };
+            if (r_info & 0xffff_ffff) == rel_type && (r_add as i64) >= 0 {
+                map.insert(r_off, r_add);
+            }
+        }
+    }
+    map
+}
+
+/// Find an embedded Go 1.20+ `pcHeader` inside `.data.rel.ro` (used by externally linked PIE
+/// binaries built with Go 1.20–1.25 where the linker merges `.gopclntab` into `.data.rel.ro`).
+fn find_embedded_in_relro(
+    sec_bytes: &[u8],
+    sec_addr: u64,
+    quantum: u8,
+) -> Result<Option<(u64, ParsedTable)>, GoWarning> {
+    let needle = [0xf1, 0xff, 0xff, 0xff, 0, 0, quantum, 8];
+    let mut found: Option<(u64, ParsedTable)> = None;
+    let mut off = 0usize;
+    while off + 72 <= sec_bytes.len() {
+        if sec_bytes[off..off + 8] == needle {
+            if let Ok(table) = parse_table(&sec_bytes[off..], quantum) {
+                let Some(va) = sec_addr.checked_add(off as u64) else {
+                    return Err(GoWarning::SectionLayout);
+                };
+                if found.is_some() {
+                    return Err(GoWarning::TextStartAmbiguous);
+                }
+                found = Some((va, table));
+            }
+        }
+        off += 8;
+    }
+    Ok(found)
+}
+
 pub(super) fn starts<'s>(
     elf: &Elf,
-    known_anchors: &[u64],
+    secs: &'s [Section],
     find: impl Fn(&[u8]) -> Option<&'s Section>,
 ) -> GoPclntab {
-    let Some(pcln) = find(b".gopclntab") else {
-        return GoPclntab::Absent;
-    };
-    let Some(pcln_bytes) = elf.data.get(pcln.off..pcln.off.saturating_add(pcln.size)) else {
-        return GoPclntab::Absent;
-    };
-    let Ok(magic) = u32_at(pcln_bytes, 0) else {
-        return GoPclntab::Absent;
-    };
-    if GO_LEGACY_MAGICS.contains(&magic) {
-        return GoPclntab::Warning(GoWarning::UnsupportedMagic(magic));
-    }
-    if magic != GO_MAGIC_120 {
-        return GoPclntab::Absent;
-    }
+    let quantum: u8 = if elf.machine == EM_AARCH64 { 4 } else { 1 };
 
-    if !is_file_backed(elf, pcln) || pcln.flags & 4 != 0 {
-        return GoPclntab::Warning(GoWarning::SectionLayout);
-    }
+    let (pcln_addr, table) = if let Some(pcln) =
+        find(b".gopclntab").or_else(|| find(b".data.rel.ro.gopclntab"))
+    {
+        let Some(pcln_bytes) = elf.data.get(pcln.off..pcln.off.saturating_add(pcln.size)) else {
+            return GoPclntab::Absent;
+        };
+        let Ok(magic) = u32_at(pcln_bytes, 0) else {
+            return GoPclntab::Absent;
+        };
+        if GO_LEGACY_MAGICS.contains(&magic) {
+            return GoPclntab::Warning(GoWarning::UnsupportedMagic(magic));
+        }
+        if magic != GO_MAGIC_120 {
+            return GoPclntab::Absent;
+        }
+        if !is_file_backed(elf, pcln) || pcln.flags & 4 != 0 {
+            return GoPclntab::Warning(GoWarning::SectionLayout);
+        }
+        match parse_table(pcln_bytes, quantum) {
+            Ok(t) => (pcln.addr, t),
+            Err(w) => return GoPclntab::Warning(w),
+        }
+    } else if let Some(relro) = find(b".data.rel.ro") {
+        if !is_file_backed(elf, relro) || relro.flags & 4 != 0 {
+            return GoPclntab::Absent;
+        }
+        let relro_bytes = &elf.data[relro.off..relro.off + relro.size];
+        match find_embedded_in_relro(relro_bytes, relro.addr, quantum) {
+            Ok(Some(found)) => found,
+            Ok(None) => return GoPclntab::Absent,
+            Err(w) => return GoPclntab::Warning(w),
+        }
+    } else {
+        return GoPclntab::Absent;
+    };
+
     let Some(text) = find(b".text") else {
         return GoPclntab::Warning(GoWarning::SectionLayout);
     };
@@ -146,52 +225,44 @@ pub(super) fn starts<'s>(
         return GoPclntab::Warning(GoWarning::SectionLayout);
     };
     let text_range = text.addr..text_end;
-    let quantum: u8 = if elf.machine == EM_AARCH64 { 4 } else { 1 };
 
-    let mut module_slices: Vec<&[u8]> = Vec::new();
+    let relocs = if elf.exec {
+        HashMap::new()
+    } else {
+        collect_relative_relocs(elf, secs)
+    };
+
+    let mut module_slices: Vec<(u64, &[u8])> = Vec::new();
     for &sec_name in &MODULE_SECTIONS {
         if let Some(s) = find(sec_name) {
             if is_file_backed(elf, s) && s.flags & 4 == 0 {
-                module_slices.push(&elf.data[s.off..s.off + s.size]);
+                module_slices.push((s.addr, &elf.data[s.off..s.off + s.size]));
             }
         }
     }
 
-    parse(
-        pcln_bytes,
-        pcln.addr,
+    finish(
+        &table,
+        pcln_addr,
         &module_slices,
-        known_anchors,
-        quantum,
-        text_range,
+        &relocs,
+        quantum as u64,
+        &text_range,
     )
 }
 
-fn parse(
-    data: &[u8],
+fn finish(
+    table: &ParsedTable,
     pcln_addr: u64,
-    module_slices: &[&[u8]],
-    known_anchors: &[u64],
-    quantum: u8,
-    text: Range<u64>,
+    module_slices: &[(u64, &[u8])],
+    relocs: &HashMap<u64, u64>,
+    quantum: u64,
+    text: &Range<u64>,
 ) -> GoPclntab {
-    let table = match parse_table(data, quantum) {
-        Ok(t) => t,
-        Err(w) => return GoPclntab::Warning(w),
-    };
-
-    let base = match resolve_text_start(
-        &table,
-        pcln_addr,
-        module_slices,
-        known_anchors,
-        quantum as u64,
-        &text,
-    ) {
+    let base = match resolve_text_start(table, pcln_addr, module_slices, relocs, quantum, text) {
         Ok(b) => b,
         Err(w) => return GoPclntab::Warning(w),
     };
-
     let pcs = table
         .entryoffs
         .iter()
@@ -259,15 +330,21 @@ fn valid_base(base: u64, end_off: u64, quantum: u64, text: &Range<u64>) -> bool 
 fn resolve_text_start(
     table: &ParsedTable,
     pcln_addr: u64,
-    module_slices: &[&[u8]],
-    known_anchors: &[u64],
+    module_slices: &[(u64, &[u8])],
+    relocs: &HashMap<u64, u64>,
     quantum: u64,
     text: &Range<u64>,
 ) -> Result<u64, GoWarning> {
-    // 1. Go 1.20–1.25: pcHeader.textStart is populated directly.
-    if table.header_text != 0 {
-        return valid_base(table.header_text, table.end_off, quantum, text)
-            .then_some(table.header_text)
+    // 1. Go 1.20–1.25: prefer an R_*_RELATIVE relocation on pcHeader.textStart (for PIE),
+    //    else use the file word directly.
+    let header_text = pcln_addr
+        .checked_add(24)
+        .and_then(|va| relocs.get(&va).copied())
+        .filter(|&v| v != 0)
+        .unwrap_or(table.header_text);
+    if header_text != 0 {
+        return valid_base(header_text, table.end_off, quantum, text)
+            .then_some(header_text)
             .ok_or(GoWarning::MalformedTable);
     }
 
@@ -277,9 +354,11 @@ fn resolve_text_start(
     let first_off = table.entryoffs[0] as u64;
     if let Some(ftab_va) = pcln_addr.checked_add(table.pcln_off) {
         let mut bases = Vec::new();
-        for &sec in module_slices {
+        for &(sec_addr, sec) in module_slices {
             find_bases_in_module_section(
+                sec_addr,
                 sec,
+                relocs,
                 pcln_addr,
                 ftab_va,
                 table.entryoffs.len() as u64 + 1,
@@ -299,19 +378,14 @@ fn resolve_text_start(
         }
     }
 
-    // 3. Fallback: anchor cross-checking against already-proven ELF FUNC starts.
-    resolve_by_anchors(
-        known_anchors,
-        &table.entryoffs,
-        table.end_off,
-        quantum,
-        text,
-    )
+    Err(GoWarning::TextStartUnresolved)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn find_bases_in_module_section(
+    sec_addr: u64,
     sec: &[u8],
+    relocs: &HashMap<u64, u64>,
     pcln_addr: u64,
     ftab_va: u64,
     ftab_len: u64,
@@ -325,7 +399,16 @@ fn find_bases_in_module_section(
     if words.len() < 5 {
         return;
     }
-    let word = |idx: usize| u64::from_le_bytes(words[idx]);
+    let word = |idx: usize| -> u64 {
+        if !relocs.is_empty() {
+            if let Some(va) = sec_addr.checked_add((idx as u64) * 8) {
+                if let Some(&addend) = relocs.get(&va) {
+                    return addend;
+                }
+            }
+        }
+        u64::from_le_bytes(words[idx])
+    };
     for i in 0..=words.len() - 3 {
         if word(i) != ftab_va || word(i + 1) != ftab_len || word(i + 2) != ftab_len {
             continue;
@@ -349,67 +432,6 @@ fn find_bases_in_module_section(
                 out.push(base);
             }
         }
-    }
-}
-
-fn resolve_by_anchors(
-    known_anchors: &[u64],
-    entryoffs: &[u32],
-    end_off: u64,
-    quantum: u64,
-    text: &Range<u64>,
-) -> Result<u64, GoWarning> {
-    let Some(max_base) = text.end.checked_sub(end_off) else {
-        return Err(GoWarning::TextStartUnresolved);
-    };
-    if max_base < text.start {
-        return Err(GoWarning::TextStartUnresolved);
-    }
-
-    let mut candidates = Vec::new();
-    for &anchor in known_anchors {
-        if anchor < text.start || anchor >= text.end {
-            continue;
-        }
-        let min_off = anchor.saturating_sub(max_base);
-        let max_off = anchor - text.start;
-        let Ok(min_off_u32) = u32::try_from(min_off) else {
-            continue;
-        };
-        let max_off_u32 = u32::try_from(max_off).unwrap_or(u32::MAX);
-        let lo = entryoffs.partition_point(|&o| o < min_off_u32);
-        let hi = entryoffs.partition_point(|&o| o <= max_off_u32);
-        for &off in &entryoffs[lo..hi] {
-            let base = anchor - off as u64;
-            if valid_base(base, end_off, quantum, text) {
-                candidates.push(base);
-            }
-        }
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-
-    let mut matched = Vec::new();
-    for base in candidates {
-        let range_end = base + end_off;
-        let lo = known_anchors.partition_point(|&a| a < base);
-        let hi = known_anchors.partition_point(|&a| a < range_end);
-        let in_range = &known_anchors[lo..hi];
-        if in_range.len() < 2 {
-            continue;
-        }
-        if in_range
-            .iter()
-            .all(|&a| entryoffs.binary_search(&((a - base) as u32)).is_ok())
-        {
-            matched.push(base);
-        }
-    }
-
-    match matched.as_slice() {
-        [base] => Ok(*base),
-        [_, _, ..] => Err(GoWarning::TextStartAmbiguous),
-        [] => Err(GoWarning::TextStartUnresolved),
     }
 }
 
@@ -462,24 +484,71 @@ mod tests {
         words.into_iter().flat_map(u64::to_le_bytes).collect()
     }
 
+    fn parse_direct(
+        data: &[u8],
+        pcln_addr: u64,
+        module_slices: &[(u64, &[u8])],
+        relocs: &HashMap<u64, u64>,
+        quantum: u8,
+        text: Range<u64>,
+    ) -> GoPclntab {
+        let table = match parse_table(data, quantum) {
+            Ok(t) => t,
+            Err(w) => return GoPclntab::Warning(w),
+        };
+        finish(
+            &table,
+            pcln_addr,
+            module_slices,
+            relocs,
+            quantum as u64,
+            &text,
+        )
+    }
+
     #[test]
     fn go_120_to_125_uses_header_text_directly_without_moduledata() {
         let data = make_pclntab(1, 0x1100);
-        // No moduledata and no known anchors needed when pcHeader.textStart != 0.
+        let relocs = HashMap::new();
         assert_eq!(
-            parse(&data, 0x4000, &[], &[], 1, 0x1000..0x1300),
+            parse_direct(&data, 0x4000, &[], &relocs, 1, 0x1000..0x1300),
             GoPclntab::Ok(vec![0x1100, 0x1110])
         );
     }
 
     #[test]
+    fn go_120_to_125_pie_prefers_relative_relocation_for_text_start() {
+        // File word is 0 (as on x86_64 RELA PIE); R_*_RELATIVE addend at pcln_addr + 24 holds textStart.
+        let data = make_pclntab(1, 0);
+        let mut relocs = HashMap::new();
+        relocs.insert(0x4000 + 24, 0x1100);
+        assert_eq!(
+            parse_direct(&data, 0x4000, &[], &relocs, 1, 0x1000..0x1300),
+            GoPclntab::Ok(vec![0x1100, 0x1110])
+        );
+    }
+
+    #[test]
+    fn external_pie_finds_embedded_pcheader_in_data_rel_ro() {
+        let mut relro = vec![0xaa; 64];
+        relro.extend_from_slice(&make_pclntab(4, 0x1100));
+        relro.extend_from_slice(&[0xbb; 32]);
+        let (va, table) = find_embedded_in_relro(&relro, 0x8000, 4)
+            .expect("scan ok")
+            .expect("found embedded pcHeader");
+        assert_eq!(va, 0x8040);
+        assert_eq!(table.header_text, 0x1100);
+        assert_eq!(table.entryoffs, vec![0, 16]);
+    }
+
+    #[test]
     fn go_126_slice_header_survives_shifted_moduledata_fields() {
         let data = make_pclntab(1, 0);
-        // Test different field shifts before and after ftab (not tied to word indices 13..23).
+        let relocs = HashMap::new();
         for (before, after) in [(3, 0), (15, 1), (25, 5), (30, 10)] {
             let md = make_moduledata(0x4000, 0x4000 + 72, 2, 0x1100, 32, before, after);
             assert_eq!(
-                parse(&data, 0x4000, &[&md], &[], 1, 0x1000..0x1300),
+                parse_direct(&data, 0x4000, &[(0x9000, &md)], &relocs, 1, 0x1000..0x1300),
                 GoPclntab::Ok(vec![0x1100, 0x1110]),
                 "failed for field shift before={before}, after={after}"
             );
@@ -487,22 +556,34 @@ mod tests {
     }
 
     #[test]
-    fn go_126_anchor_crosscheck_fallback_resolves_without_moduledata() {
+    fn go_126_pie_resolves_zeroed_moduledata_pointers_via_relative_relocs() {
         let data = make_pclntab(1, 0);
-        // C anchors before runtime.text (0x1000, 0x1040) plus two Go anchors (0x1100, 0x1110).
-        let anchors = [0x1000, 0x1040, 0x1100, 0x1110];
+        // Simulate x86_64 external PIE where pointer words in moduledata are 0 in the file
+        // and carried by R_*_RELATIVE relocations.
+        let mut md = make_moduledata(0, 0, 2, 0, 0, 15, 1);
+        // Zero out minpc/maxpc/text/etext in file bytes too.
+        let md_addr = 0x9000u64;
+        let mut relocs = HashMap::new();
+        relocs.insert(md_addr, 0x4000); // pcHeader
+        relocs.insert(md_addr + 16 * 8, 0x4000 + 72); // ftab.ptr
+        relocs.insert(md_addr + 20 * 8, 0x1100); // minpc
+        relocs.insert(md_addr + 21 * 8, 0x1120); // maxpc
+                                                 // Ensure file bytes for those pointers are indeed zero.
+        for &idx in &[0usize, 16, 20, 21] {
+            md[idx * 8..(idx + 1) * 8].copy_from_slice(&0u64.to_le_bytes());
+        }
         assert_eq!(
-            parse(&data, 0x4000, &[], &anchors, 1, 0x1000..0x1300),
+            parse_direct(&data, 0x4000, &[(md_addr, &md)], &relocs, 1, 0x1000..0x1300),
             GoPclntab::Ok(vec![0x1100, 0x1110])
         );
     }
 
     #[test]
-    fn go_126_anchor_fallback_rejects_spurious_single_c_anchor_and_warns() {
+    fn go_126_missing_moduledata_emits_unresolved_warning() {
         let data = make_pclntab(1, 0);
-        // Only a single C _start anchor at text.start — must NOT guess base == text.start!
+        let relocs = HashMap::new();
         assert_eq!(
-            parse(&data, 0x4000, &[], &[0x1000], 1, 0x1000..0x1300),
+            parse_direct(&data, 0x4000, &[], &relocs, 1, 0x1000..0x1300),
             GoPclntab::Warning(GoWarning::TextStartUnresolved)
         );
     }
@@ -510,15 +591,16 @@ mod tests {
     #[test]
     fn arm64_requires_aligned_starts() {
         let mut data = make_pclntab(4, 0x1100);
+        let relocs = HashMap::new();
         assert_eq!(
-            parse(&data, 0x4000, &[], &[], 4, 0x1000..0x1300),
+            parse_direct(&data, 0x4000, &[], &relocs, 4, 0x1000..0x1300),
             GoPclntab::Ok(vec![0x1100, 0x1110])
         );
         // Unaligned entryoff 17 on arm64 must be rejected with a warning.
         data[72 + 8..72 + 12].copy_from_slice(&17u32.to_le_bytes());
         data[72 + 68..72 + 72].copy_from_slice(&17u32.to_le_bytes());
         assert_eq!(
-            parse(&data, 0x4000, &[], &[], 4, 0x1000..0x1300),
+            parse_direct(&data, 0x4000, &[], &relocs, 4, 0x1000..0x1300),
             GoPclntab::Warning(GoWarning::MalformedTable)
         );
     }
@@ -526,24 +608,36 @@ mod tests {
     #[test]
     fn emits_warning_on_ambiguous_or_corrupt_metadata() {
         let data = make_pclntab(1, 0);
-        // Two conflicting moduledata records -> Ambiguous warning.
+        let relocs = HashMap::new();
         let md1 = make_moduledata(0x4000, 0x4000 + 72, 2, 0x1100, 32, 15, 1);
         let md2 = make_moduledata(0x4000, 0x4000 + 72, 2, 0x1200, 32, 15, 1);
         assert_eq!(
-            parse(&data, 0x4000, &[&md1, &md2], &[], 1, 0x1000..0x1300),
+            parse_direct(
+                &data,
+                0x4000,
+                &[(0x9000, &md1), (0xa000, &md2)],
+                &relocs,
+                1,
+                0x1000..0x1300,
+            ),
             GoPclntab::Warning(GoWarning::TextStartAmbiguous)
         );
-        // Truncated table -> MalformedTable warning.
         for cut in 8..data.len() {
             assert_eq!(
-                parse(&data[..cut], 0x4000, &[&md1], &[], 1, 0x1000..0x1300),
+                parse_direct(
+                    &data[..cut],
+                    0x4000,
+                    &[(0x9000, &md1)],
+                    &relocs,
+                    1,
+                    0x1000..0x1300
+                ),
                 GoPclntab::Warning(GoWarning::MalformedTable)
             );
         }
-        // Out-of-bounds header_text -> MalformedTable warning.
         let bad_hdr = make_pclntab(1, 0x1100);
         assert_eq!(
-            parse(&bad_hdr, 0x4000, &[], &[], 1, 0x1000..0x1110),
+            parse_direct(&bad_hdr, 0x4000, &[], &relocs, 1, 0x1000..0x1110),
             GoPclntab::Warning(GoWarning::MalformedTable)
         );
     }

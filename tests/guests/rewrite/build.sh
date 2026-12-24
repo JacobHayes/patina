@@ -8,8 +8,12 @@
 #   rw-rs             diff.rs, static-PIE (crt-static): threads, channels, Mutex, RwLock, atomics
 #   rw-go             go/, static (no cgo): goroutines, channels, maps, sort, sync/atomic
 #   rw-go-stripped    rw-go after strip --strip-all (CGO_ENABLED=0)
+#   rw-go-pie-stripped
+#                     stripped internal-linked PIE (CGO_ENABLED=0 -buildmode=pie)
 #   rw-go-cgo, rw-go-cgo-stripped
 #                     the same Go guest externally linked with cgo, before and after strip
+#   rw-go-cgo-pie-stripped
+#                     stripped externally linked PIE (CGO_ENABLED=1 -buildmode=pie)
 #   rw-fid            fidelity.c, dynamic (PIE): what a program sees of its patched code
 #                     (tests/rewrite/03-fidelity)
 #   rw-races          races.c, dynamic: races whose window is straight-line code
@@ -42,8 +46,16 @@ $cc -nostdlib -static-pie -o "$out/rw-interior-pie" "$interior"
 $cc -shared -nostdlib -fPIC -o "$out/librw-data.so" "$here/data.c"
 (cd "$here/go" && GOCACHE=${PATINA_BUILD_DIR:?}/gocache GOTOOLCHAIN=local CGO_ENABLED=0 go build -o "$out/rw-go" .)
 strip --strip-all -o "$out/rw-go-stripped" "$out/rw-go"
+(cd "$here/go" && GOCACHE=${PATINA_BUILD_DIR:?}/gocache GOTOOLCHAIN=local CGO_ENABLED=0 \
+    go build -buildmode=pie -o "$out/rw-go-pie" .)
+strip --strip-all -o "$out/rw-go-pie-stripped" "$out/rw-go-pie"
+rm -f "$out/rw-go-pie"
 # Force external linking so startup goes through libc. Keep the symbolized twin
 # as an independent address oracle, and test the stripped executable.
 (cd "$here/go" && GOCACHE=${PATINA_BUILD_DIR:?}/gocache GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 \
     go build -ldflags=-linkmode=external -o "$out/rw-go-cgo" .)
 strip --strip-all -o "$out/rw-go-cgo-stripped" "$out/rw-go-cgo"
+(cd "$here/go" && GOCACHE=${PATINA_BUILD_DIR:?}/gocache GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 \
+    go build -buildmode=pie -ldflags=-linkmode=external -o "$out/rw-go-cgo-pie" .)
+strip --strip-all -o "$out/rw-go-cgo-pie-stripped" "$out/rw-go-cgo-pie"
+rm -f "$out/rw-go-cgo-pie"

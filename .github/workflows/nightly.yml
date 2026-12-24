@@ -108,17 +108,27 @@ jobs:
           cache: false
       - name: Build patina
         run: mise exec -- cargo build --release --quiet -p patina-cli
-      - name: Verify stripped Go CGO_ENABLED=0 and CGO_ENABLED=1
+      - name: Verify stripped Go (nocgo, cgo, internal PIE, external PIE)
         run: |
           set -euo pipefail
+          unset GOROOT
           go version
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
-          (cd tests/guests/rewrite/go && CGO_ENABLED=0 go build -o "$work/nocgo" .)
+          cp -r tests/guests/rewrite/go "$work/src"
+          # Lower the go.mod directive to the matrix version and pin GOTOOLCHAIN=local so
+          # Go never silently downloads a newer toolchain.
+          sed -i "s/^go .*/go ${{ matrix.go-version }}/" "$work/src/go.mod"
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=0 go build -buildvcs=false -o "$work/nocgo" .)
           strip --strip-all -o "$work/nocgo-stripped" "$work/nocgo"
-          (cd tests/guests/rewrite/go && CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -ldflags=-linkmode=external -o "$work/cgo" .)
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=0 go build -buildvcs=false -buildmode=pie -o "$work/pie-nocgo" .)
+          strip --strip-all -o "$work/pie-nocgo-stripped" "$work/pie-nocgo"
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -buildvcs=false -ldflags=-linkmode=external -o "$work/cgo" .)
           strip --strip-all -o "$work/cgo-stripped" "$work/cgo"
-          for bin in nocgo-stripped cgo-stripped; do
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -buildvcs=false -buildmode=pie -ldflags=-linkmode=external -o "$work/pie-cgo" .)
+          strip --strip-all -o "$work/pie-cgo-stripped" "$work/pie-cgo"
+          for bin in nocgo-stripped pie-nocgo-stripped cgo-stripped pie-cgo-stripped; do
+            go version "$work/$bin" | grep -q "go${{ matrix.go-version }}"
             target/release/patina run --config /dev/null --seed 1 --out "$work/out-$bin" -- "$work/$bin"
             jq -e --arg b "/$bin" '
               .outcome == "ok" and
