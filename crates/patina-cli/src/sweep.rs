@@ -144,6 +144,7 @@ const PATINA_OUTPUT: [&str; 5] = [
 const RUN_OUTPUT: [&str; 8] = [
     "check.out",
     crate::branch::FILE,
+    crate::coverage::COVERAGE_BIN_NAME,
     "replay",
     "replay.json",
     report::NO_FAULTS_FILE,
