@@ -325,7 +325,8 @@ fn maps(w: &mut W, smaps: bool) {
             w.s(b"THPeligible:    0\nVmFlags: rd wr mr mw me\n");
         }
     };
-    // With load-time plans: the original file's lines (`plans::Maps`).
+    // Normalise `/proc/self/maps` (`plans::Maps`): restore original file lines for load-time
+    // plans and coalesce contiguous same-file VMAs so cold and zygote runs agree.
     let mut fix = crate::plans::Maps::new();
     fix.scan_devs(&real[..n]);
     for line in real[..n].split(|&c| c == b'\n') {

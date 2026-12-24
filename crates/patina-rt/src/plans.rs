@@ -1221,9 +1221,11 @@ pub fn unplanned() {
     }
 }
 
-/// `/proc/self/maps` as the program would see it without plans, one line at a time
-/// (`procfs`): a trampoline's line is left out, a patched page's names the original file (its
-/// device, inode, offset and path), and it joins the original file's lines around it.
+/// Normalised `/proc/self/maps`, one line at a time (`procfs`): with load-time plans, a
+/// trampoline's line is left out and a patched page's line names the original file (its device,
+/// inode, offset and path); regardless of whether plans are loaded, contiguous same-file VMAs
+/// with matching permissions are coalesced so cold and zygote runs agree (e.g. across RELRO
+/// `mprotect` splits where `anon_vma_fork` blocks kernel VMA merging).
 pub struct Maps {
     /// The line held back to join the next: start, end, offset, device, inode, whether it was
     /// rewritten, its permissions, its path.
