@@ -3,6 +3,8 @@
 //! function symbols, unwind entries, relocated pointers). Facts only: what is code is decided in
 //! `code.rs` (the rewriter) and again, separately, in `verify.rs`.
 
+mod callbacks;
+
 use super::plan::PAGE;
 use crate::cli::Res;
 use sha2::{Digest, Sha256};
@@ -60,6 +62,9 @@ pub struct Elf<'a> {
     /// arm64: the file's GNU property note asks for branch target identification (its
     /// executable pages are mapped guarded).
     pub bti: bool,
+    /// Additional distinct function-start anchors recovered from callback ABI sites / constant
+    /// indirect calls (Option A).
+    pub callback_anchors: usize,
 }
 
 /// `GNU_PROPERTY_AARCH64_FEATURE_1_AND` with its BTI bit, in the `NT_GNU_PROPERTY_TYPE_0`
@@ -107,14 +112,14 @@ pub fn u64_at(d: &[u8], o: usize) -> Res<u64> {
     get::<8>(d, o).map(u64::from_le_bytes)
 }
 
-struct Section {
-    name: u32,
-    typ: u32,
-    link: u32,
-    flags: u64,
-    addr: u64,
-    off: usize,
-    size: usize,
+pub(super) struct Section {
+    pub(super) name: u32,
+    pub(super) typ: u32,
+    pub(super) link: u32,
+    pub(super) flags: u64,
+    pub(super) addr: u64,
+    pub(super) off: usize,
+    pub(super) size: usize,
 }
 
 impl<'a> Elf<'a> {
@@ -187,6 +192,7 @@ impl<'a> Elf<'a> {
             extents: vec![],
             asm_data: vec![],
             bti,
+            callback_anchors: 0,
         };
         let secs = e.sections()?;
         let strtab = secs.get(u16_at(data, 0x3e)? as usize).map(|s| s.off);
@@ -296,6 +302,13 @@ impl<'a> Elf<'a> {
         anchors.retain(|&a| e.in_text(a));
         anchors.sort_unstable();
         anchors.dedup();
+        // Option A: generic callback ABI & constant indirect-call anchor recovery.
+        let cb_anchors = callbacks::discover(&e, &secs, &anchors);
+        let before_cb = anchors.len();
+        anchors.extend(cb_anchors.into_iter().filter(|&a| e.in_text(a)));
+        anchors.sort_unstable();
+        anchors.dedup();
+        e.callback_anchors = anchors.len() - before_cb;
         extents.retain(|&(lo, hi)| lo < hi && e.in_text(lo));
         extents.sort_unstable();
         extents.dedup();

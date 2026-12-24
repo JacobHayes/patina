@@ -208,6 +208,7 @@ pub fn plan_placed_full(
         ("tainted-bytes", c.tainted),
         ("instructions", c.instructions),
         ("anchors", elf.anchors.len() as u64),
+        ("callback-anchors", elf.callback_anchors as u64),
         ("extents", elf.extents.len() as u64),
         ("data-ranges", elf.asm_data.len() as u64),
         ("refused-invalid", f.invalid),

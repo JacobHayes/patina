@@ -1517,6 +1517,10 @@ impl ImageReport {
             .into();
             v["cpuid_patched"] = self.get("cpuid-patched").into();
             v["cpuid_unpatched"] = self.get("cpuid-unpatched").into();
+            let cb_anchors = self.get("callback-anchors");
+            if cb_anchors > 0 {
+                v["callback_anchors"] = cb_anchors.into();
+            }
             v["cache"] = self.cache.into();
             v["rewrite_ms"] = self.ms.into();
         }
