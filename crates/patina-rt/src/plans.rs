@@ -1221,9 +1221,11 @@ pub fn unplanned() {
     }
 }
 
-/// `/proc/self/maps` as the program would see it without plans, one line at a time
-/// (`procfs`): a trampoline's line is left out, a patched page's names the original file (its
-/// device, inode, offset and path), and it joins the original file's lines around it.
+/// Normalised `/proc/self/maps`, one line at a time (`procfs`): with load-time plans, a
+/// trampoline's line is left out and a patched page's line names the original file (its device,
+/// inode, offset and path); regardless of whether plans are loaded, contiguous same-file VMAs
+/// with matching permissions are coalesced so cold and zygote runs agree (e.g. across RELRO
+/// `mprotect` splits where `anon_vma_fork` blocks kernel VMA merging).
 pub struct Maps {
     /// The line held back to join the next: start, end, offset, device, inode, whether it was
     /// rewritten, its permissions, its path.
@@ -1315,9 +1317,6 @@ impl Maps {
 
     /// Take one line of the kernel's map; `emit` gets each finished line.
     pub fn feed(&mut self, line: &[u8], emit: &mut dyn FnMut(&[u8])) {
-        if proc().plans.n == 0 {
-            return emit(line);
-        }
         let mut f = line.splitn(6, |&c| c == b' ');
         let (range, perms, off, dev, ino) = (
             f.next().unwrap_or(b""),
@@ -1338,42 +1337,44 @@ impl Maps {
         );
         let mut name = [0u8; 4096];
         let mut subst = false;
-        let mm = crate::path::makedev(d.0, d.1);
-        // On btrfs, `fstat(plan_fd).st_dev` reports the subvolume anon dev (`0:N`), while
-        // `/proc/self/maps` prints the superblock `s_dev` (`0:M`) with the same inode.
-        let ours = |m: &&Img| {
-            m.plan_ino == i
-                && i != 0
-                && (m.plan_dev == mm
-                    || (crate::path::dev_major(m.plan_dev) == 0 && d.0 == 0 && mm != 0))
-        };
-        let tramp = |m: &&Img| start >= m.tramp && start < m.tramp + m.tramp_len;
-        let at = imgs()
-            .iter()
-            .filter(ours)
-            .find_map(|m| patched_at(m, start).map(|p| (m, p)));
-        // (arm64 trampolines before and after an image: its span holds the image)
-        if at.is_none() && imgs().iter().filter(ours).any(|m| tramp(&m)) {
-            return;
-        }
-        if let Some((img, (s0, _, off0))) = at {
-            let st = crate::sys::fs::fstat_raw(img.orig_fd);
-            let n = fd_name(img.orig_fd as u64, &mut name);
-            if let (Some(st), true) = (st, n > 0) {
-                let ma = crate::path::dev_major(st.dev());
-                let mi = crate::path::dev_minor(st.dev());
-                i = st.ino();
-                d = if ma == 0 {
-                    self.find_btrfs_dev(i).unwrap_or((ma, mi))
-                } else {
-                    (ma, mi)
-                };
-                o = off0 + (start - s0);
-                path = &name[..n];
-                subst = true;
+        if proc().plans.n != 0 {
+            let mm = crate::path::makedev(d.0, d.1);
+            // On btrfs, `fstat(plan_fd).st_dev` reports the subvolume anon dev (`0:N`), while
+            // `/proc/self/maps` prints the superblock `s_dev` (`0:M`) with the same inode.
+            let ours = |m: &&Img| {
+                m.plan_ino == i
+                    && i != 0
+                    && (m.plan_dev == mm
+                        || (crate::path::dev_major(m.plan_dev) == 0 && d.0 == 0 && mm != 0))
+            };
+            let tramp = |m: &&Img| start >= m.tramp && start < m.tramp + m.tramp_len;
+            let at = imgs()
+                .iter()
+                .filter(ours)
+                .find_map(|m| patched_at(m, start).map(|p| (m, p)));
+            // (arm64 trampolines before and after an image: its span holds the image)
+            if at.is_none() && imgs().iter().filter(ours).any(|m| tramp(&m)) {
+                return;
             }
-        } else {
-            self.note_btrfs_dev(i, d);
+            if let Some((img, (s0, _, off0))) = at {
+                let st = crate::sys::fs::fstat_raw(img.orig_fd);
+                let n = fd_name(img.orig_fd as u64, &mut name);
+                if let (Some(st), true) = (st, n > 0) {
+                    let ma = crate::path::dev_major(st.dev());
+                    let mi = crate::path::dev_minor(st.dev());
+                    i = st.ino();
+                    d = if ma == 0 {
+                        self.find_btrfs_dev(i).unwrap_or((ma, mi))
+                    } else {
+                        (ma, mi)
+                    };
+                    o = off0 + (start - s0);
+                    path = &name[..n];
+                    subst = true;
+                }
+            } else {
+                self.note_btrfs_dev(i, d);
+            }
         }
         if proc().from_zygote && start < proto::layout::BRK_BASE {
             path = path
@@ -1383,12 +1384,17 @@ impl Maps {
         }
         let dev_same =
             self.dev == d || (self.dev.0 == 0 && d.0 == 0 && self.dev.1 != 0 && d.1 != 0);
+        // Coalesce contiguous same-file VMAs unconditionally, not only around plan-substituted
+        // ranges: in zygote mode, `fork()` chains the parent's `anon_vma` onto COW-faulted loader
+        // segments (e.g. `ld.so` `.bss`), which prevents Linux's `is_mergeable_anon_vma()` from
+        // merging a subsequent RELRO `mprotect(PROT_READ)` back into the preceding `r--p` segment
+        // the way a cold process does.
         let joins = self.held
-            && (self.subst || subst)
             && self.end == start
             && self.perms[..] == perms[..perms.len().min(4)]
             && dev_same
             && self.ino == i
+            && i != 0
             && &self.path[..self.plen] == path
             && self.off + (self.end - self.start) == o;
         if joins {
@@ -1396,7 +1402,7 @@ impl Maps {
                 self.dev = d;
             }
             self.end = end;
-            self.subst = true;
+            self.subst &= subst;
             return;
         }
         self.flush(emit);
