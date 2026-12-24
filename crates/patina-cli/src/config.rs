@@ -840,7 +840,7 @@ pub fn program_in(cmd0: &str, mounts: &[Mount], image_root: Option<&Path>) -> Re
             for (h, copy_mount) in hosts {
                 if h.is_file() {
                     let mut p = file(h, format!("{dir}/{cmd0}"), false)?;
-                    if copy_mount {
+                    if copy_mount || image_root.is_some() {
                         p.host_ino = None;
                     }
                     return Ok(p);
@@ -876,7 +876,14 @@ pub fn program_in(cmd0: &str, mounts: &[Mount], image_root: Option<&Path>) -> Re
         if let Some(root) = image_root {
             if let Some(h) = crate::image::resolve_in_rootfs(root, cmd0) {
                 if h.is_file() {
-                    return file(h, cmd0.to_string(), false);
+                    let mut p = file(h, cmd0.to_string(), false)?;
+                    p.host_ino = None;
+                    return Ok(p);
+                }
+            }
+            for sys_root in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+                if under(cmd0, sys_root) {
+                    return Err(format!("program {cmd0}: not found in image"));
                 }
             }
         }

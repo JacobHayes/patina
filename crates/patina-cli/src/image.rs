@@ -2,10 +2,20 @@
 //! content-addressed read-only cache under `$XDG_CACHE_HOME/patina/images/<digest>/rootfs`.
 //!
 //! Pure userspace extraction (no remote registry pull, no container daemon):
-//! - OCI Image Layout directories (`index.json` -> manifest -> layers, gzip / zstd / plain tar)
+//! - OCI Image Layout directories (`index.json` -> manifest -> layers, multi-member gzip /
+//!   multi-frame zstd / plain tar)
 //! - Rootfs `.tar` archives (plain tar, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`)
 //! - Safe symlink-confined `openat`/`O_NOFOLLOW` traversal (zero path traversal or symlink escape)
-//! - OCI whiteouts (`.wh.<name>` and `.wh..wh..opq`)
+//! - OCI whiteouts (`.wh.<name>` and `.wh..wh..opq`, independent of tar entry order)
+//!
+//! Notes:
+//! - OCI image config metadata (`Env`, `Entrypoint`, `WorkingDir`, `User`) is ignored; Patina's
+//!   CLI flags and `patina.toml` remain the source of truth.
+//! - Setuid/setgid bits are stripped; device nodes and FIFOs are skipped with a warning (Patina
+//!   mounts its own `/dev`).
+//! - Cached rootfs trees under `$XDG_CACHE_HOME/patina/images/` are not automatically evicted;
+//!   delete that directory to reclaim disk space. Because the cached tree is bind-mounted
+//!   read-only, re-extracting after clearing the cache allocates new host inode numbers.
 
 use crate::cli::Res;
 use serde::Deserialize;
@@ -13,7 +23,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -641,14 +651,58 @@ fn remove_tree_safe(path: &Path) -> Res<()> {
     remove_entry_nofollow(pfd.as_raw_fd(), &cs)
 }
 
+/// Recursively remove entries under `(dirfd, resolved_dir)` that were NOT created in the current
+/// layer. For directories that WERE created/touched in the current layer, recurse so lower-layer
+/// files inside them are still removed when `.wh..wh..opq` appears after nested entries.
+fn prune_opaque_dir(
+    dirfd: RawFd,
+    resolved_dir: &[OsString],
+    created_in_layer: &HashSet<Vec<OsString>>,
+) -> Res<()> {
+    for existing in list_dir_names(dirfd)? {
+        let mut full = resolved_dir.to_vec();
+        full.push(existing.clone());
+        let cs = cstr(&existing)?;
+        if !created_in_layer.contains(&full) {
+            remove_entry_nofollow(dirfd, &cs)?;
+        } else if let Some(st) =
+            fstatat_nofollow(dirfd, &cs).map_err(|e| format!("fstatat {:?}: {e}", existing))?
+        {
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                let child_fd = unsafe {
+                    libc::openat(
+                        dirfd,
+                        cs.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if child_fd < 0 {
+                    return Err(format!(
+                        "openat dir {:?}: {}",
+                        existing,
+                        io::Error::last_os_error()
+                    ));
+                }
+                let child = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                prune_opaque_dir(child.as_raw_fd(), &full, created_in_layer)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a directory path `comps` strictly inside `root_fd`, following symlinks clamped to
 /// `root_fd`. When `create` is true, missing directories are created (0o755) and non-dir
-/// components are replaced with directories. Returns `Ok(None)` when `create` is false and
-/// a component does not exist.
+/// components are replaced with directories, recording implicit directories in `dir_meta` with
+/// a deterministic mtime (epoch 0) unless an explicit tar entry overrides them. Returns
+/// `Ok(None)` when `create` is false and a component does not exist.
+type DirMeta = BTreeMap<Vec<OsString>, (u32, Option<i64>)>;
+
 fn resolve_dir_in_root(
     root_fd: RawFd,
     comps: &[OsString],
     create: bool,
+    mut dir_meta: Option<&mut DirMeta>,
 ) -> Res<Option<(OwnedFd, Vec<OsString>)>> {
     let mut queue: Vec<OsString> = comps.iter().rev().cloned().collect();
     let mut cur_fd = dup_fd(root_fd)?;
@@ -737,6 +791,9 @@ fn resolve_dir_in_root(
                 }
                 cur_fd = unsafe { OwnedFd::from_raw_fd(next) };
                 resolved.push(comp);
+                if let Some(dm) = dir_meta.as_deref_mut() {
+                    dm.entry(resolved.clone()).or_insert((0o755, Some(0)));
+                }
             }
             None => {
                 if !create {
@@ -764,6 +821,9 @@ fn resolve_dir_in_root(
                 }
                 cur_fd = unsafe { OwnedFd::from_raw_fd(next) };
                 resolved.push(comp);
+                if let Some(dm) = dir_meta.as_deref_mut() {
+                    dm.entry(resolved.clone()).or_insert((0o755, Some(0)));
+                }
             }
         }
     }
@@ -825,6 +885,57 @@ fn timespecs(mtime: Option<i64>) -> [libc::timespec; 2] {
     [ts, ts]
 }
 
+/// Multi-frame zstd reader: `ruzstd::decoding::StreamingDecoder` decodes one frame per instance,
+/// whereas `zstd:chunked` OCI layers concatenate multiple zstd frames.
+struct MultiZstdReader<R: Read> {
+    dec: Option<
+        ruzstd::decoding::StreamingDecoder<io::BufReader<R>, ruzstd::decoding::FrameDecoder>,
+    >,
+}
+
+impl<R: Read> MultiZstdReader<R> {
+    fn new(inner: io::BufReader<R>) -> io::Result<Self> {
+        let dec = ruzstd::decoding::StreamingDecoder::new(inner)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd decode: {e}")))?;
+        Ok(Self { dec: Some(dec) })
+    }
+}
+
+impl<R: Read> Read for MultiZstdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(dec) = self.dec.as_mut() else {
+                return Ok(0);
+            };
+            let n = dec.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            // Frame ended: check if another zstd frame follows in the underlying stream.
+            let mut inner = self.dec.take().unwrap().into_inner();
+            if inner.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            let next = ruzstd::decoding::StreamingDecoder::new(inner).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("zstd next frame: {e}"))
+            })?;
+            self.dec = Some(next);
+        }
+    }
+}
+
+fn drain_to_eof<R: Read>(mut reader: R, path: &Path) -> Res<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("{}: trailing stream error: {e}", path.display()))?;
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
 fn extract_tar_file(
     root_fd: RawFd,
     path: &Path,
@@ -845,12 +956,26 @@ fn extract_tar_file(
         || (n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd]);
 
     if is_gzip {
-        let dec = flate2::read::GzDecoder::new(io::BufReader::new(f));
-        extract_tar_stream(root_fd, dec, path, dir_meta)
+        let mut dec = flate2::read::MultiGzDecoder::new(io::BufReader::new(f));
+        extract_tar_stream(root_fd, &mut dec, path, dir_meta)?;
+        drain_to_eof(&mut dec, path)?;
+        let mut inner = dec.into_inner();
+        if !inner
+            .fill_buf()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .is_empty()
+        {
+            return Err(format!(
+                "{}: trailing undecoded bytes after gzip stream",
+                path.display()
+            ));
+        }
+        Ok(())
     } else if is_zstd {
-        let dec = ruzstd::decoding::StreamingDecoder::new(io::BufReader::new(f))
-            .map_err(|e| format!("{}: zstd decode: {e}", path.display()))?;
-        extract_tar_stream(root_fd, dec, path, dir_meta)
+        let mut dec = MultiZstdReader::new(io::BufReader::new(f))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        extract_tar_stream(root_fd, &mut dec, path, dir_meta)?;
+        drain_to_eof(&mut dec, path)
     } else {
         extract_tar_stream(root_fd, io::BufReader::new(f), path, dir_meta)
     }
@@ -870,6 +995,7 @@ fn extract_tar_stream<R: Read>(
     // Track entries created in this layer so `.wh..wh..opq` (which can appear before or after
     // sibling entries in the same tar) only removes entries from lower layers.
     let mut created_in_layer: HashSet<Vec<OsString>> = HashSet::new();
+    let mut skipped_specials = 0usize;
 
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("{}: tar entry: {e}", source_path.display()))?;
@@ -894,20 +1020,15 @@ fn extract_tar_stream<R: Read>(
         let (parent_comps, leaf) = (&comps[..comps.len() - 1], &comps[comps.len() - 1]);
         let leaf_bytes = leaf.as_bytes();
 
-        // OCI opaque whiteout: `.wh..wh..opq` removes all lower-layer entries in `parent_comps`.
+        // OCI opaque whiteout: `.wh..wh..opq` removes all lower-layer entries in `parent_comps`
+        // (recursing into directories touched earlier in the same layer).
         if leaf_bytes == b".wh..wh..opq" {
-            let Some((pfd, resolved_parent)) = resolve_dir_in_root(root_fd, parent_comps, true)?
+            let Some((pfd, resolved_parent)) =
+                resolve_dir_in_root(root_fd, parent_comps, true, Some(dir_meta))?
             else {
                 continue;
             };
-            for existing in list_dir_names(pfd.as_raw_fd())? {
-                let mut full = resolved_parent.clone();
-                full.push(existing.clone());
-                if !created_in_layer.contains(&full) {
-                    let cs = cstr(&existing)?;
-                    remove_entry_nofollow(pfd.as_raw_fd(), &cs)?;
-                }
-            }
+            prune_opaque_dir(pfd.as_raw_fd(), &resolved_parent, &created_in_layer)?;
             continue;
         }
 
@@ -925,7 +1046,8 @@ fn extract_tar_stream<R: Read>(
                     raw_path
                 ));
             }
-            if let Some((pfd, resolved_parent)) = resolve_dir_in_root(root_fd, parent_comps, false)?
+            if let Some((pfd, resolved_parent)) =
+                resolve_dir_in_root(root_fd, parent_comps, false, None)?
             {
                 let target_os = OsStr::from_bytes(target_bytes).to_os_string();
                 let mut full = resolved_parent;
@@ -938,17 +1060,19 @@ fn extract_tar_stream<R: Read>(
             continue;
         }
 
-        // Skip special device nodes and FIFOs cleanly (unprivileged userspace; /dev is mounted
-        // by Patina's `Op::Dev`).
+        // Skip special device nodes and FIFOs with a warning (unprivileged userspace; /dev is
+        // mounted by Patina's `Op::Dev`).
         if entry_type.is_block_special()
             || entry_type.is_character_special()
             || entry_type.is_fifo()
         {
+            skipped_specials += 1;
             continue;
         }
 
-        let (pfd, resolved_parent) = resolve_dir_in_root(root_fd, parent_comps, true)?
-            .ok_or_else(|| format!("failed to resolve parent for {:?}", raw_path))?;
+        let (pfd, resolved_parent) =
+            resolve_dir_in_root(root_fd, parent_comps, true, Some(dir_meta))?
+                .ok_or_else(|| format!("failed to resolve parent for {:?}", raw_path))?;
 
         // Record all ancestors + leaf as created/touched in this layer.
         let mut anc = Vec::with_capacity(resolved_parent.len() + 1);
@@ -992,7 +1116,7 @@ fn extract_tar_stream<R: Read>(
                 ));
             }
             dir_meta.insert(anc, (mode, mtime));
-        } else if entry_type.is_file() {
+        } else if entry_type.is_file() || entry_type.is_gnu_sparse() || entry_type.is_contiguous() {
             remove_entry_nofollow(pfd.as_raw_fd(), &leaf_cs)?;
             let fd = unsafe {
                 libc::openat(
@@ -1068,7 +1192,7 @@ fn extract_tar_stream<R: Read>(
                 &target_comps[..target_comps.len() - 1],
                 &target_comps[target_comps.len() - 1],
             );
-            let Some((tpfd, _)) = resolve_dir_in_root(root_fd, tp_comps, false)? else {
+            let Some((tpfd, _)) = resolve_dir_in_root(root_fd, tp_comps, false, None)? else {
                 return Err(format!(
                     "hardlink {:?} target {:?} does not exist in rootfs",
                     raw_path, link_target
@@ -1093,7 +1217,21 @@ fn extract_tar_stream<R: Read>(
                     io::Error::last_os_error()
                 ));
             }
+        } else {
+            return Err(format!(
+                "{}: unsupported tar entry type {:?} for {:?}",
+                source_path.display(),
+                entry_type,
+                raw_path
+            ));
         }
+    }
+
+    if skipped_specials > 0 {
+        eprintln!(
+            "patina: warning: skipped {skipped_specials} device/FIFO entry(s) in image {} (/dev is provided by the sandbox)",
+            source_path.display()
+        );
     }
 
     Ok(())
@@ -1108,7 +1246,7 @@ fn apply_dir_meta(
     entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
 
     for (comps, &(mode, mtime)) in entries {
-        let Some((dfd, _)) = resolve_dir_in_root(root_fd, comps, false)? else {
+        let Some((dfd, _)) = resolve_dir_in_root(root_fd, comps, false, None)? else {
             continue;
         };
         // Keep owner rwx (0o700) so the cache directory remains traversable and removable by
@@ -1117,6 +1255,10 @@ fn apply_dir_meta(
         unsafe { libc::fchmod(dfd.as_raw_fd(), final_mode) };
         let ts = timespecs(mtime);
         unsafe { libc::futimens(dfd.as_raw_fd(), ts.as_ptr()) };
+    }
+    if !dir_meta.contains_key(&Vec::new()) {
+        let ts = timespecs(Some(0));
+        unsafe { libc::futimens(root_fd, ts.as_ptr()) };
     }
     Ok(())
 }
@@ -1359,6 +1501,287 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+
+        let _ = remove_tree_safe(&tmp);
+    }
+
+    fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        // Minimal valid RFC 8878 zstd frame with single-segment 4-byte FCS and raw blocks.
+        let mut out = Vec::with_capacity(data.len() + 16);
+        out.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]); // magic
+        out.push(0xa0); // FHD: Single_Segment=1, FCS_Field_Size=2 (4 bytes)
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let max_block = 128 * 1024;
+        if data.is_empty() {
+            out.extend_from_slice(&[1, 0, 0]); // Last_Block=1, Raw, size=0
+        } else {
+            let chunks: Vec<&[u8]> = data.chunks(max_block).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let is_last = i + 1 == chunks.len();
+                let hdr: u32 = ((chunk.len() as u32) << 3) | u32::from(is_last);
+                out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+                out.extend_from_slice(chunk);
+            }
+        }
+        out
+    }
+
+    fn raw_tar_entry(name: &str, typeflag: u8, payload: &[u8]) -> Vec<u8> {
+        let blocks = payload.len().div_ceil(512);
+        let mut raw = vec![0u8; 512 * (1 + blocks + 2)];
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        raw[100..108].copy_from_slice(b"0000644\0");
+        raw[108..116].copy_from_slice(b"0000000\0");
+        raw[116..124].copy_from_slice(b"0000000\0");
+        let sz = format!("{:011o}\0", payload.len());
+        raw[124..136].copy_from_slice(sz.as_bytes());
+        raw[136..148].copy_from_slice(b"00000000000\0");
+        raw[148..156].copy_from_slice(b"        ");
+        raw[156] = typeflag;
+        raw[257..263].copy_from_slice(b"ustar\0");
+        raw[263..265].copy_from_slice(b"00");
+        let cksum: u32 = raw[..512].iter().map(|&b| b as u32).sum();
+        raw[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        raw[512..512 + payload.len()].copy_from_slice(payload);
+        raw
+    }
+
+    #[test]
+    fn extracts_multi_member_gzip_and_rejects_trailing_garbage() {
+        let tmp = make_temp_dir("multi-gzip");
+        let tar_bytes = build_tar_bytes(|b| {
+            append_file(b, "a.txt", b"alpha", 0o644);
+            append_file(b, "b.txt", b"beta", 0o644);
+        });
+        let mid = tar_bytes.len() / 2;
+        let mut multi_gz = Vec::new();
+        for part in [&tar_bytes[..mid], &tar_bytes[mid..]] {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(part).unwrap();
+            multi_gz.extend_from_slice(&gz.finish().unwrap());
+        }
+
+        let gz_path = tmp.join("multi.tar.gz");
+        fs::write(&gz_path, &multi_gz).unwrap();
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let root_fd = open_dir_nofollow(&rootfs).unwrap();
+        let mut dir_meta = BTreeMap::new();
+        extract_tar_file(
+            root_fd.as_raw_fd(),
+            &gz_path,
+            Some("application/vnd.oci.image.layer.v1.tar+gzip"),
+            &mut dir_meta,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(rootfs.join("a.txt")).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(rootfs.join("b.txt")).unwrap(), "beta");
+
+        // Trailing non-gzip garbage must be rejected.
+        let mut bad_gz = multi_gz;
+        bad_gz.extend_from_slice(b"not-a-gzip-member");
+        let bad_path = tmp.join("bad.tar.gz");
+        fs::write(&bad_path, &bad_gz).unwrap();
+        let rootfs2 = tmp.join("rootfs2");
+        fs::create_dir_all(&rootfs2).unwrap();
+        let root_fd2 = open_dir_nofollow(&rootfs2).unwrap();
+        let err = extract_tar_file(
+            root_fd2.as_raw_fd(),
+            &bad_path,
+            Some("application/vnd.oci.image.layer.v1.tar+gzip"),
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("trailing") || err.contains("gzip"),
+            "unexpected error: {err}"
+        );
+
+        let _ = remove_tree_safe(&tmp);
+    }
+
+    #[test]
+    fn extracts_multi_frame_zstd_and_rejects_trailing_garbage() {
+        let tmp = make_temp_dir("multi-zstd");
+        let tar_bytes = build_tar_bytes(|b| {
+            append_file(b, "first.txt", b"one", 0o644);
+            append_file(b, "second.txt", b"two", 0o644);
+        });
+        let mid = tar_bytes.len() / 2;
+        let mut multi_zst = zstd_raw_frame(&tar_bytes[..mid]);
+        multi_zst.extend_from_slice(&zstd_raw_frame(&tar_bytes[mid..]));
+
+        let zst_path = tmp.join("multi.tar.zst");
+        fs::write(&zst_path, &multi_zst).unwrap();
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let root_fd = open_dir_nofollow(&rootfs).unwrap();
+        let mut dir_meta = BTreeMap::new();
+        extract_tar_file(
+            root_fd.as_raw_fd(),
+            &zst_path,
+            Some("application/vnd.oci.image.layer.v1.tar+zstd"),
+            &mut dir_meta,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(rootfs.join("first.txt")).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(rootfs.join("second.txt")).unwrap(),
+            "two"
+        );
+
+        // Trailing non-zstd garbage must be rejected.
+        let mut bad_zst = multi_zst;
+        bad_zst.extend_from_slice(b"trailing-garbage");
+        let bad_path = tmp.join("bad.tar.zst");
+        fs::write(&bad_path, &bad_zst).unwrap();
+        let rootfs2 = tmp.join("rootfs2");
+        fs::create_dir_all(&rootfs2).unwrap();
+        let root_fd2 = open_dir_nofollow(&rootfs2).unwrap();
+        let err = extract_tar_file(
+            root_fd2.as_raw_fd(),
+            &bad_path,
+            Some("application/vnd.oci.image.layer.v1.tar+zstd"),
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("zstd") || err.contains("trailing"),
+            "unexpected error: {err}"
+        );
+
+        let _ = remove_tree_safe(&tmp);
+    }
+
+    #[test]
+    fn extracts_gnu_sparse_and_rejects_unknown_entry_type() {
+        let tmp = make_temp_dir("entry-types");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let root_fd = open_dir_nofollow(&rootfs).unwrap();
+
+        // Real GNU sparse tar header (`ustar  \0`): 4-byte zero hole + 5-byte "hello" = 9 bytes.
+        let mut sparse = vec![0u8; 512 * 4];
+        sparse[..10].copy_from_slice(b"sparse.bin");
+        sparse[100..108].copy_from_slice(b"0000644\0");
+        sparse[108..116].copy_from_slice(b"0000000\0");
+        sparse[116..124].copy_from_slice(b"0000000\0");
+        sparse[124..136].copy_from_slice(b"00000000005\0"); // stored size = 5
+        sparse[136..148].copy_from_slice(b"00000000000\0");
+        sparse[148..156].copy_from_slice(b"        ");
+        sparse[156] = b'S';
+        sparse[257..265].copy_from_slice(b"ustar  \0"); // GNU magic
+        sparse[386..398].copy_from_slice(b"00000000004\0"); // sparse[0].offset = 4
+        sparse[398..410].copy_from_slice(b"00000000005\0"); // sparse[0].numbytes = 5
+        sparse[483..495].copy_from_slice(b"00000000011\0"); // realsize = 9 (0o11)
+        let cksum: u32 = sparse[..512].iter().map(|&b| b as u32).sum();
+        sparse[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        sparse[512..517].copy_from_slice(b"hello");
+
+        let sparse_tar = tmp.join("sparse.tar");
+        fs::write(&sparse_tar, &sparse).unwrap();
+        extract_tar_file(root_fd.as_raw_fd(), &sparse_tar, None, &mut BTreeMap::new()).unwrap();
+        assert_eq!(
+            fs::read(rootfs.join("sparse.bin")).unwrap(),
+            b"\0\0\0\0hello"
+        );
+
+        let unknown_tar = tmp.join("unknown.tar");
+        fs::write(&unknown_tar, raw_tar_entry("weird", b'Z', b"")).unwrap();
+        let err = extract_tar_file(
+            root_fd.as_raw_fd(),
+            &unknown_tar,
+            None,
+            &mut BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported tar entry type"),
+            "unexpected error: {err}"
+        );
+
+        let _ = remove_tree_safe(&tmp);
+    }
+
+    #[test]
+    fn late_opaque_whiteout_prunes_lower_layer_nested_files() {
+        let tmp = make_temp_dir("late-opaque-nested");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let root_fd = open_dir_nofollow(&rootfs).unwrap();
+        let mut dir_meta = BTreeMap::new();
+
+        let l1 = tmp.join("l1.tar");
+        fs::write(
+            &l1,
+            build_tar_bytes(|b| {
+                append_file(b, "a/b/old.txt", b"old-b", 0o644);
+                append_file(b, "a/c/old.txt", b"old-c", 0o644);
+            }),
+        )
+        .unwrap();
+        let l2 = tmp.join("l2.tar");
+        fs::write(
+            &l2,
+            build_tar_bytes(|b| {
+                // Created BEFORE `a/.wh..wh..opq` in the same layer.
+                append_file(b, "a/b/new.txt", b"new-b", 0o644);
+                append_file(b, "a/.wh..wh..opq", b"", 0o644);
+            }),
+        )
+        .unwrap();
+
+        extract_tar_file(root_fd.as_raw_fd(), &l1, None, &mut dir_meta).unwrap();
+        extract_tar_file(root_fd.as_raw_fd(), &l2, None, &mut dir_meta).unwrap();
+        apply_dir_meta(root_fd.as_raw_fd(), &dir_meta).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(rootfs.join("a/b/new.txt")).unwrap(),
+            "new-b"
+        );
+        assert!(
+            !rootfs.join("a/b/old.txt").exists(),
+            "lower-layer nested file a/b/old.txt must be pruned by late opaque whiteout"
+        );
+        assert!(
+            !rootfs.join("a/c").exists(),
+            "lower-layer sibling dir a/c must be pruned by late opaque whiteout"
+        );
+
+        let _ = remove_tree_safe(&tmp);
+    }
+
+    #[test]
+    fn implicit_parent_dirs_have_deterministic_epoch_mtime() {
+        let tmp = make_temp_dir("implicit-mtime");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let root_fd = open_dir_nofollow(&rootfs).unwrap();
+        let mut dir_meta = BTreeMap::new();
+
+        let tar_path = tmp.join("implicit.tar");
+        fs::write(
+            &tar_path,
+            build_tar_bytes(|b| {
+                // No explicit dir entries for `im` or `im/plicit`.
+                append_file(b, "im/plicit/file.txt", b"hi", 0o644);
+            }),
+        )
+        .unwrap();
+
+        extract_tar_file(root_fd.as_raw_fd(), &tar_path, None, &mut dir_meta).unwrap();
+        apply_dir_meta(root_fd.as_raw_fd(), &dir_meta).unwrap();
+
+        for rel in ["", "im", "im/plicit"] {
+            let p = if rel.is_empty() {
+                rootfs.clone()
+            } else {
+                rootfs.join(rel)
+            };
+            use std::os::unix::fs::MetadataExt;
+            let mtime = fs::symlink_metadata(&p).unwrap().mtime();
+            assert_eq!(mtime, 0, "expected epoch-0 mtime for {rel:?}, got {mtime}");
+        }
 
         let _ = remove_tree_safe(&tmp);
     }

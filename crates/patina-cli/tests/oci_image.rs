@@ -328,8 +328,8 @@ fn oci_layout_whiteouts_replay_and_warm_batch_reuse() {
         );
     }
 
-    // 4. Wipe `$XDG_CACHE_HOME/patina/images` and run again -> re-extracts cleanly and produces
-    // identical guest output.
+    // 4. Wipe `$XDG_CACHE_HOME/patina/images`:
+    // (a) `patina run` re-extracts cleanly and produces identical guest output.
     fs::remove_dir_all(cache.join("patina/images")).expect("clear image cache");
     let run2_dir = tmp.path().join("run-oci-reextract");
     let out = Command::new(patina_bin())
@@ -354,7 +354,55 @@ fn oci_layout_whiteouts_replay_and_warm_batch_reuse() {
         "mode=prod:fresh"
     );
 
-    // 5. Reject a malicious tar archive with `../escape.txt` path traversal.
+    // (b) `patina replay` after cache wipe must NOT abort with `inputs-changed` / `host inode
+    // changed` (image digest + SHA-256 verify the re-extracted rootfs; note that dynamically
+    // linked `/bin/sh` may still observe new host `st_ino` in `fstat`).
+    fs::remove_dir_all(cache.join("patina/images")).expect("clear image cache for replay");
+    let replay2 = tmp.path().join("replay-after-cache-wipe");
+    let out = Command::new(patina_bin())
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["replay"])
+        .arg(&run_dir)
+        .args(["--out"])
+        .arg(&replay2)
+        .output()
+        .expect("replay after cache wipe");
+    let replay2_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !replay2_combined.contains("inputs-changed")
+            && !replay2_combined.contains("host inode changed"),
+        "replay after cache wipe falsely reported inputs-changed:\n{replay2_combined}"
+    );
+    assert!(
+        out.status.success() || replay2_combined.contains("guest: exit 0"),
+        "replay after cache wipe failed to execute guest:\n{replay2_combined}"
+    );
+
+    // 5. Missing system binary in image must error instead of silently falling back to host.
+    let missing_bin = Command::new(patina_bin())
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["run", "--seed", "1", "--out"])
+        .arg(tmp.path().join("run-missing-bin"))
+        .arg("--image")
+        .arg(&oci_dir)
+        .args(["--", "/usr/bin/env"])
+        .output()
+        .expect("run missing bin");
+    assert!(
+        !missing_bin.status.success(),
+        "missing system binary should not fall back to host"
+    );
+    let missing_err = String::from_utf8_lossy(&missing_bin.stderr);
+    assert!(
+        missing_err.contains("not found in image"),
+        "expected 'not found in image' error, got: {missing_err}"
+    );
+
+    // 6. Reject a malicious tar archive with `../escape.txt` path traversal.
     let mut evil = vec![0u8; 512 * 3];
     evil[..13].copy_from_slice(b"../escape.txt");
     evil[100..108].copy_from_slice(b"0000644\0");

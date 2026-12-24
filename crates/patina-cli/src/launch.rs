@@ -302,9 +302,13 @@ fn emit_rootfs_tree(
         fs::read_dir(host_dir).map_err(|e| format!("read image dir {}: {e}", host_dir.display()))?
     {
         let e = e.map_err(|e| format!("read image dir {}: {e}", host_dir.display()))?;
-        let Some(name) = e.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
+        let name = e.file_name().into_string().map_err(|raw| {
+            format!(
+                "image entry in {} has non-UTF-8 name {:?}",
+                host_dir.display(),
+                raw
+            )
+        })?;
         let ft = e
             .file_type()
             .map_err(|err| format!("stat {}: {err}", e.path().display()))?;
@@ -322,10 +326,19 @@ fn emit_rootfs_tree(
             continue;
         }
         if ft.is_symlink() {
-            let target =
-                fs::read_link(&path).map_err(|e| format!("readlink {}: {e}", path.display()))?;
+            let target = fs::read_link(&path)
+                .map_err(|e| format!("readlink {}: {e}", path.display()))?
+                .into_os_string()
+                .into_string()
+                .map_err(|raw| {
+                    format!(
+                        "image symlink {} has non-UTF-8 target {:?}",
+                        path.display(),
+                        raw
+                    )
+                })?;
             ops.push(Op::Symlink {
-                target: target.display().to_string(),
+                target,
                 dst: child_guest,
             });
         } else if ft.is_dir() && split_prefixes.contains(&child_guest) {
