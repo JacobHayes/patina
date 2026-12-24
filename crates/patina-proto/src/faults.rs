@@ -145,7 +145,12 @@ pub fn class_of(nr: u64) -> Option<FClass> {
         | nr::PWRITEV
         | nr::PWRITEV2
         | nr::COPY_FILE_RANGE
-        | nr::SENDFILE => FClass::Write,
+        | nr::SENDFILE
+        | nr::SENDTO
+        | nr::SENDMSG
+        | nr::SENDMMSG
+        | nr::SPLICE
+        | nr::TEE => FClass::Write,
         nr::FSYNC | nr::FDATASYNC | nr::SYNC_FILE_RANGE | nr::MSYNC | nr::SYNC | nr::SYNCFS => {
             FClass::Sync
         }
@@ -183,6 +188,8 @@ pub const SUB_SWAP_PICK: u64 = 11;
 pub const SUB_SWAP_SIBLING: u64 = 12;
 /// `fs-error` at the sync an `O_SYNC`/`O_DSYNC` write makes (the write drew `SUB_ERR_FIRE`).
 pub const SUB_WSYNC_ERR_FIRE: u64 = 13;
+/// `ipc-delay-ms` length draw on an `AF_UNIX` socket or pipe write/send.
+pub const SUB_IPC_DELAY_LEN: u64 = 14;
 
 /// Injected-fault kinds (`Rec::args[0]` of an `Injected` boundary record).
 pub const INJ_ERROR: u64 = 1;
@@ -200,6 +207,8 @@ pub const INJ_MEM_LIMIT: u64 = 7;
 /// `swap_how` code, 0, the guest's first argument, the checking call's number, its seq];
 /// two `Name` records follow: the swapped path, then the target (`swap_how`).
 pub const INJ_PATH_SWAP: u64 = 8;
+/// `ipc-delay-ms`: virtual-time sleep before an `AF_UNIX` socket or pipe write/send.
+pub const INJ_IPC_DELAY: u64 = 9;
 
 /// The runtime's fault classes whose eligible calls are counted (`FaultCtl::eligible`): a
 /// call is eligible for a class when that class could act on it, whatever its rate.
@@ -213,9 +222,10 @@ pub enum Kind {
     MemError = 4,
     MemLimit = 5,
     PathSwap = 6,
+    IpcDelay = 7,
 }
 
-pub const NKIND: usize = 7;
+pub const NKIND: usize = 8;
 /// The plan's class name of each `Kind` (`result.json` `faults.counts`).
 pub const KIND_NAMES: [&str; NKIND] = [
     "fs-error",
@@ -225,6 +235,7 @@ pub const KIND_NAMES: [&str; NKIND] = [
     "mem-error",
     "mem-limit",
     "path-swap",
+    "ipc-delay",
 ];
 
 /// Written by the launcher, read-only afterwards (except the counters below it).
@@ -268,6 +279,16 @@ pub struct FaultCfg {
     pub mem_limit_bytes: u64,
     /// `path-swap-permille` (0: off).
     pub path_swap_permille: u64,
+    /// `ipc-delay-ms=A..B` on `AF_UNIX` sockets and pipes (ns; `ipc_delay_set` 1 when set).
+    pub ipc_delay_min_ns: u64,
+    pub ipc_delay_max_ns: u64,
+    pub ipc_delay_set: u64,
+    /// `process-pause-gap-ms` and `process-pause-ms` (ns; `proc_pause_max_ns` 0: off):
+    /// seed-drawn starvation pauses of individual processes inside a machine's process tree.
+    pub proc_pause_gap_min_ns: u64,
+    pub proc_pause_gap_max_ns: u64,
+    pub proc_pause_min_ns: u64,
+    pub proc_pause_max_ns: u64,
 }
 
 impl FaultCfg {

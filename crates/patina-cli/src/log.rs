@@ -207,6 +207,12 @@ pub fn describe(r: &Rec) -> String {
                 r.args[0],
                 proto::machine::pause_end_name(r.args[2])
             ),
+            proto::ctl::DEC_PROC_PAUSE => format!("process pause pid={}", r.args[1]),
+            proto::ctl::DEC_PROC_RESUME => format!(
+                "process resume pid={} {}",
+                r.args[1],
+                proto::machine::pause_end_name(r.args[2])
+            ),
             proto::ctl::DEC_MACHINE_CLOCK => format!(
                 "machine clock {} {} {} ns, offset {} ns",
                 r.args[0],

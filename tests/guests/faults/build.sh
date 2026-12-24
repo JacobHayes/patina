@@ -9,6 +9,7 @@ cc=${CC:-gcc}
 for g in io-errors short delay randops closedir; do
     $cc -O1 -Wall -o "$out/$g" "$here/$g.c"
 done
+$cc -O1 -Wall -pthread -o "$out/ipc-deadline" "$here/ipc-deadline.c"
 $cc -O1 -Wall -o "$out/ack-log" "$here/acklog.c"
 $cc -O1 -Wall -o "$out/errseq" "$here/errseq.c"
 $cc -O1 -Wall -I "$here/../../../sdk/c" -o "$out/window" "$here/window.c"

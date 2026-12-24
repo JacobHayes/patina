@@ -457,6 +457,7 @@ impl Sup {
             && self.machines.pending.is_empty()
             && self.sig.proc_pending_count == 0
             && !self.wire.has_retry
+            && self.pauses.proc_on == 0
             && !self.sched.is_frozen(to);
         let mut fast = if fast_base { FAST_BASE } else { 0 };
         if fast_base && eligible == 1 {
@@ -950,6 +951,9 @@ impl Sup {
                 }
                 self.sched.add(child, tid, pid, asid);
                 self.slot_machine(child, self.machine_of(idx));
+                if self.proc_paused(pid) {
+                    self.sched.freeze(child);
+                }
                 let s = self.slot(child);
                 s.tid.store(tid, Relaxed);
                 s.pid.store(pid, Relaxed);
@@ -1781,10 +1785,13 @@ pub fn main_with_sandbox_times(args: &[String], mut sandbox_times: [u64; 2]) -> 
     }
     if machines {
         sup.boot_machines();
-    } else if sup.ready.declared() {
-        // Main's probe, alone: main's `Hello` first, then its runner's.
-        sup.boot_hello(0, 0, 0);
-        sup.ready_begin();
+    } else {
+        if sup.ready.declared() {
+            // Main's probe, alone: main's `Hello` first, then its runner's.
+            sup.boot_hello(0, 0, 0);
+            sup.ready_begin();
+        }
+        sup.proc_pauses_begin();
     }
     sup.serve()
 }

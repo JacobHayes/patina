@@ -147,6 +147,12 @@ patina sweep --seeds 1..200 --faults net,partition,crash -- sh test.sh
   it (`stat`, `access`, `open`) and its use: a symlink, a rename into its place, a rename away.
   In no class: it models another writer, so a finding is a bug only where the program must
   withstand one (a server reading a shared directory).
+- **IPC and process pauses.** `--fault ipc-delay-ms=A..B` sleeps the sending thread in virtual
+  time for a seed-drawn duration in A..B ms before each `AF_UNIX` socket or pipe send/write
+  (including on non-blocking descriptors). `--fault process-pause-ms=A..B` (and `--fault
+  process-pause-gap-ms=A..B`, default `10..200`) periodically freezes one live process in a
+  multi-process tree while its peers keep running, exposing cross-process IPC deadline races on a
+  single machine (or per machine with `@MACHINE`).
 - **Buggify.** `--faults buggify` enables the program's SDK fault points; `--fault
   buggify:LABEL=P` sets one point's rate directly. Each site applies geometric backoff after 32
   full-rate firings, halving up to a default cap of 128 firings per site

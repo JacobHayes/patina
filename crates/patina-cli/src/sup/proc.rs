@@ -456,6 +456,7 @@ impl Sup {
             0,
         );
         self.machine_gone(pid, word);
+        self.proc_pause_gone(pid);
         self.ready_gone(pid, word);
         if pid == self.procs.main {
             self.ready_main_gone(word);
