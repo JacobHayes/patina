@@ -29,6 +29,7 @@ $ cc -o kvlog examples/kvlog-c/kvlog.c
 $ patina sweep --seeds 1..30 --fault crash-permille=10 --check examples/checks/acked-kept -- ./kvlog
 new: violation check: acked-record-lost: acknowledged N, N stored after the crash   (seed 5: patina replay /tmp/kvlog/patina-out/sweep/seed-5)
 sweep: replaying the first seed of 1 finding
+sweep: checking 1 finding with --faults none
 sweep: 301.3 KiB kept in /tmp/kvlog/patina-out/sweep
 patina sweep: 30 runs, 7 findings in 1 group, 23 ok   (0.8s, 8 jobs)
 outcomes: ok 23, violation 7
@@ -38,6 +39,7 @@ violation check: acked-record-lost: acknowledged N, N stored after the crash
   7 of 30 runs   first: seed 5   replayed: identical
   example: acked-record-lost: acknowledged 7, 6 stored after the crash
   faults in every failing run: crash      in none: -
+  attribution: fault-triggered (seed 5 passes with --faults none)
   rerun:  patina run --seed 5 --fault crash-permille=10 --check examples/checks/acked-kept -- /tmp/kvlog/kvlog
   replay: patina replay /tmp/kvlog/patina-out/sweep/seed-5
   explain: patina inspect story /tmp/kvlog/patina-out/sweep/seed-5

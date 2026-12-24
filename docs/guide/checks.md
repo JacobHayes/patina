@@ -99,6 +99,7 @@ $ patina sweep --seeds 1..100 --faults disk --ok-exit 1 --check 'examples/checks
 sweep: /tmp/upcase/patina-out/sweep holds another sweep (other settings: ok-exit); replacing it
 new: violation check: wrong-output: Files want/out.txt and got/out.txt differ   (seed 2: patina replay /tmp/upcase/patina-out/sweep/seed-2)
 sweep: replaying the first seed of 1 finding
+sweep: checking 1 finding with --faults none
 sweep: 12.0 MiB kept in /tmp/upcase/patina-out/sweep
 patina sweep: 100 runs, 21 findings in 1 group, 79 ok (5 by --ok-exit)   (0.5s, 8 jobs)
 outcomes: ok 79, violation 21
@@ -107,6 +108,7 @@ check: judged 95 of 100 runs: 74 passed, 21 failed; 5 not judged (clean-failure 
 violation check: wrong-output: Files want/out.txt and got/out.txt differ
   21 of 100 runs   first: seed 2   replayed: identical
   faults in every failing run: fs-short      in none: fs-error, fsync-error
+  attribution: fault-triggered (seed 2 passes with --faults none)
   rerun:  patina run --seed 2 --faults disk --check 'examples/checks/same-tree patina-out/ref' --ok-exit 1 -- /tmp/upcase/upcase
   replay: patina replay /tmp/upcase/patina-out/sweep/seed-2
   explain: patina inspect story /tmp/upcase/patina-out/sweep/seed-2
