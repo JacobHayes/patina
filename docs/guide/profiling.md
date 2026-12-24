@@ -118,7 +118,8 @@ image).
 
 **In `patina batch`.** Coverage defaults to `--coverage=new`, which tracks a virgin bitmap and
 emits only newly-discovered edges per run (`--coverage=full` emits all hit edges every run;
-`--shared-virgin` shares one atomic virgin map across `-j N` workers).
+`--shared-virgin` shares one atomic virgin map across `-j N` workers and defaults to on when
+`-j > 1` and `--coverage=new`, with `--no-shared-virgin` to opt out).
 
 ## Runtime comparison logging (`--cmplog`, on by default)
 

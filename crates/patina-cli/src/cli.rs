@@ -791,8 +791,15 @@ pub const FLAGS: &[Flag] = &[
     flag(
         "--shared-virgin",
         "",
-        "off",
+        "auto",
         "share one atomic virgin map across -j N workers",
+        &[Cmd::Batch],
+    ),
+    flag(
+        "--no-shared-virgin",
+        "",
+        "off",
+        "use per-worker virgin maps instead of a shared map",
         &[Cmd::Batch],
     ),
     flag(

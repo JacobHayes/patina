@@ -167,7 +167,6 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     let t0 = crate::profile::stamp();
     let cfg = crate::config::resolve(a).map_err(error)?;
     let default_cov_mode = resolve_coverage_mode(a).map_err(error)?;
-    let shared_virgin_flag = a.has("--shared-virgin");
     let ipc_endpoint = resolve_ipc_endpoint(a).map_err(error)?;
     let wire_format = resolve_wire_format(a).map_err(error)?;
     let base_opts = Arc::new(cfg.opts().map_err(error)?);
@@ -250,7 +249,9 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     let queue = Arc::new(Queue::new());
     let sink = Arc::new(Mutex::new(ResponseSink::new(writer, wire_format)));
     let seq_counter = Arc::new(AtomicU64::new(0));
-    let shared_virgin = if base_opts.cfg.coverage && shared_virgin_flag {
+    let use_shared_virgin =
+        resolve_shared_virgin(a, jobs, base_opts.cfg.coverage, default_cov_mode).map_err(error)?;
+    let shared_virgin = if use_shared_virgin {
         Some(Arc::new(SharedVirginMap::new().map_err(internal)?))
     } else {
         None
@@ -377,6 +378,29 @@ fn resolve_coverage_mode(a: &Args) -> Result<CoverageMode, String> {
         return Ok(CoverageMode::New);
     }
     CoverageMode::parse(s)
+}
+
+fn resolve_shared_virgin(
+    a: &Args,
+    jobs: usize,
+    coverage_enabled: bool,
+    default_cov_mode: CoverageMode,
+) -> Result<bool, String> {
+    let explicit_on = a.has("--shared-virgin");
+    let explicit_off = a.has("--no-shared-virgin");
+    if explicit_on && explicit_off {
+        return Err("--shared-virgin and --no-shared-virgin cannot be combined".into());
+    }
+    if !coverage_enabled {
+        return Ok(false);
+    }
+    if explicit_on {
+        Ok(true)
+    } else if explicit_off {
+        Ok(false)
+    } else {
+        Ok(jobs > 1 && default_cov_mode == CoverageMode::New)
+    }
 }
 
 fn resolve_ipc_endpoint(a: &Args) -> Result<IpcEndpoint, String> {
@@ -793,6 +817,32 @@ mod tests {
         assert!(sv.has("--shared-virgin"));
         assert!(sv.has("--cmplog"));
         assert!(parse(Cmd::Run, &["--shared-virgin".into()]).is_err());
+        assert!(parse(Cmd::Run, &["--no-shared-virgin".into()]).is_err());
         assert!(parse(Cmd::Run, &["--cmplog".into()]).is_ok());
+    }
+
+    #[test]
+    fn batch_shared_virgin_defaults_on_for_parallel_new_coverage() {
+        let def = parse(Cmd::Batch, &[]).unwrap();
+        assert!(!resolve_shared_virgin(&def, 1, true, CoverageMode::New).unwrap());
+        assert!(resolve_shared_virgin(&def, 2, true, CoverageMode::New).unwrap());
+        assert!(resolve_shared_virgin(&def, 4, true, CoverageMode::New).unwrap());
+        assert!(!resolve_shared_virgin(&def, 4, true, CoverageMode::Full).unwrap());
+        assert!(!resolve_shared_virgin(&def, 4, false, CoverageMode::New).unwrap());
+
+        let opt_out = parse(Cmd::Batch, &["--no-shared-virgin".into()]).unwrap();
+        assert!(!resolve_shared_virgin(&opt_out, 4, true, CoverageMode::New).unwrap());
+
+        let opt_in = parse(Cmd::Batch, &["--shared-virgin".into()]).unwrap();
+        assert!(resolve_shared_virgin(&opt_in, 1, true, CoverageMode::New).unwrap());
+        assert!(resolve_shared_virgin(&opt_in, 4, true, CoverageMode::Full).unwrap());
+        assert!(!resolve_shared_virgin(&opt_in, 4, false, CoverageMode::New).unwrap());
+
+        let conflict = parse(
+            Cmd::Batch,
+            &["--shared-virgin".into(), "--no-shared-virgin".into()],
+        )
+        .unwrap();
+        assert!(resolve_shared_virgin(&conflict, 4, true, CoverageMode::New).is_err());
     }
 }
