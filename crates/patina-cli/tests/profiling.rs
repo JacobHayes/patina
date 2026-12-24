@@ -393,6 +393,23 @@ fn profiling_suite_end_to_end() {
         .as_array()
         .unwrap()
         .is_empty());
+    let inst_sites = ra1["coverage"]["instrumented_sites"].as_u64().unwrap();
+    let sites_hit = ra1["coverage"]["sites_hit"].as_u64().unwrap();
+    assert!(inst_sites > 0, "instrumented_sites denominator must be > 0");
+    assert!(
+        sites_hit > 0 && sites_hit <= inst_sites,
+        "sites_hit ({sites_hit}) must be in 1..={inst_sites}"
+    );
+    assert_eq!(ra1["coverage"]["map_size"].as_u64(), Some(1 << 20));
+    let cov_imgs = ra1["coverage"]["images"].as_array().unwrap();
+    assert!(
+        !cov_imgs.is_empty(),
+        "per-image coverage array must be non-empty"
+    );
+    assert!(
+        cov_a1.join("coverage.bin").is_file(),
+        "coverage.bin sidecar must be written to run dir"
+    );
     assert_eq!(
         ra1["coverage"], ra2["coverage"],
         "same seed + input must produce identical edge coverage"
@@ -400,6 +417,85 @@ fn profiling_suite_end_to_end() {
     assert_ne!(
         ra1["coverage"]["edge_hashes"], rb["coverage"]["edge_hashes"],
         "different guest branches must produce different edge coverage hashes"
+    );
+
+    // Offline `patina inspect coverage` (JSON + symbol/DWARF + diff-targeted filtering)
+    let ic = run_patina(&[
+        "inspect",
+        "coverage",
+        cov_a1.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic.status.success(),
+        "inspect coverage failed: {}",
+        String::from_utf8_lossy(&ic.stderr)
+    );
+    let ic_val: Value = serde_json::from_slice(&ic.stdout).expect("inspect coverage json");
+    assert_eq!(ic_val["instrumented_sites"].as_u64(), Some(inst_sites));
+    assert_eq!(ic_val["sites_hit"].as_u64(), Some(sites_hit));
+    assert_eq!(ic_val["images"][0]["has_symbols"].as_bool(), Some(true));
+    assert_eq!(ic_val["images"][0]["has_dwarf_lines"].as_bool(), Some(true));
+    let syms = ic_val["symbols"].as_array().unwrap();
+    let alpha_sym = syms
+        .iter()
+        .find(|s| s["symbol"].as_str() == Some("branch_alpha"))
+        .expect("branch_alpha symbol in coverage breakdown");
+    assert!(
+        alpha_sym["sites_hit"].as_u64().unwrap() > 0,
+        "branch_alpha must have hit sites in alpha mode"
+    );
+    let beta_sym = syms
+        .iter()
+        .find(|s| s["symbol"].as_str() == Some("branch_beta"))
+        .expect("branch_beta symbol in coverage breakdown");
+    assert_eq!(
+        beta_sym["sites_hit"].as_u64(),
+        Some(0),
+        "branch_beta must have 0 hit sites in alpha mode"
+    );
+    let files = ic_val["files"].as_array().unwrap();
+    assert!(
+        files.iter().any(|f| f["file"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("guest_prof.c"))
+            && f["sites_hit"].as_u64().unwrap() > 0),
+        "DWARF .debug_line breakdown must attribute hit sites to guest_prof.c"
+    );
+
+    // Diff-targeted coverage via `--diff`
+    let diff_file = root.join("change.diff");
+    std::fs::write(
+        &diff_file,
+        "diff --git a/guest_prof.c b/guest_prof.c\n--- a/guest_prof.c\n+++ b/guest_prof.c\n@@ -1 +1 @@\n+// change\n",
+    )
+    .unwrap();
+    let ic_diff = run_patina(&[
+        "inspect",
+        "coverage",
+        cov_a1.to_str().unwrap(),
+        "--format",
+        "json",
+        "--diff",
+        diff_file.to_str().unwrap(),
+    ]);
+    assert!(
+        ic_diff.status.success(),
+        "inspect coverage --diff failed: {}",
+        String::from_utf8_lossy(&ic_diff.stderr)
+    );
+    let ic_diff_val: Value = serde_json::from_slice(&ic_diff.stdout).expect("diff json");
+    assert!(
+        ic_diff_val["targeted"]["instrumented_sites"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "diff-targeted coverage must match guest.c sites"
+    );
+    assert!(
+        ic_diff_val["targeted"]["sites_hit"].as_u64().unwrap() > 0,
+        "diff-targeted coverage must report hit sites in guest.c"
     );
 
     // `patina batch --coverage` NDJSON response must include `coverage`
@@ -429,6 +525,14 @@ fn profiling_suite_end_to_end() {
     assert_eq!(
         b_val["coverage"]["edge_hashes"], ra1["coverage"]["edge_hashes"],
         "batch --coverage must report identical edge_hashes"
+    );
+    assert_eq!(
+        b_val["coverage"]["instrumented_sites"], ra1["coverage"]["instrumented_sites"],
+        "batch --coverage must report the same instrumented_sites denominator"
+    );
+    assert_eq!(
+        b_val["coverage"]["sites_hit"], ra1["coverage"]["sites_hit"],
+        "batch --coverage must report the same sites_hit count"
     );
 
     // `patina batch -j 4` defaults `--shared-virgin` to on when `--coverage=new`:

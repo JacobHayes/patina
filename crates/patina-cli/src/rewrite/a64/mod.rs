@@ -215,6 +215,11 @@ pub fn plan_placed_full(
         ("refused-data", f.data),
         ("refused-read", f.read),
         ("patches", em.sites.len() as u64),
+        ("coverage-sites", em.cov_sites.len() as u64),
+        (
+            "coverage-edges",
+            em.cov_sites.iter().map(|c| c.edge_count()).sum::<u64>(),
+        ),
         (
             "cov-only-sites",
             em.sites
@@ -280,5 +285,6 @@ pub fn plan_placed_full(
         scans,
         counts,
         dict,
+        cov_sites: em.cov_sites,
     })
 }

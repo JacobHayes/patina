@@ -13,8 +13,9 @@
 //! contiguous little-endian words so encoding/decoding 1,000+ edges takes ~1 us.
 
 use crate::{
-    BatchRequest, BatchResponse, CoveragePayload, DictResponse, FeedbackPayload, RequestEnvelope,
-    ResponseEnvelope, RuleViolationPayload, RulesPayload, SdkPayload, SdkSitePayload,
+    BatchRequest, BatchResponse, CoveragePayload, DictResponse, FeedbackPayload,
+    ImageCoveragePayload, RequestEnvelope, ResponseEnvelope, RuleViolationPayload, RulesPayload,
+    SdkPayload, SdkSitePayload,
 };
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -435,6 +436,17 @@ pub fn encode_response(env: &ResponseEnvelope, out: &mut Vec<u8>) {
                 e.u64(cov.edges_hit);
                 e.u64(cov.total_hits);
                 e.u64s(&cov.edge_hashes);
+                e.u64(cov.instrumented_sites);
+                e.u64(cov.sites_hit);
+                e.u32(cov.images.len() as u32);
+                for img in &cov.images {
+                    e.str(&img.path);
+                    e.str(&img.sha256);
+                    e.u64(img.instrumented_sites);
+                    e.u64(img.sites_hit);
+                    e.u64(img.instrumented_edges);
+                    e.u64(img.edges_hit);
+                }
             }
             if let Some(rules) = &resp.rules {
                 e.u64(rules.events_observed);
@@ -541,10 +553,27 @@ pub fn decode_response(kind: FrameKind, payload: &[u8]) -> io::Result<ResponseEn
                 let edges_hit = d.u64()?;
                 let total_hits = d.u64()?;
                 let edge_hashes = d.u64s()?;
+                let instrumented_sites = d.u64()?;
+                let sites_hit = d.u64()?;
+                let n = d.u32()? as usize;
+                let mut images = Vec::with_capacity(n.min(256));
+                for _ in 0..n {
+                    images.push(ImageCoveragePayload {
+                        path: d.str()?,
+                        sha256: d.str()?,
+                        instrumented_sites: d.u64()?,
+                        sites_hit: d.u64()?,
+                        instrumented_edges: d.u64()?,
+                        edges_hit: d.u64()?,
+                    });
+                }
                 Some(CoveragePayload {
                     edges_hit,
                     total_hits,
                     edge_hashes,
+                    instrumented_sites,
+                    sites_hit,
+                    images,
                 })
             } else {
                 None
@@ -684,4 +713,45 @@ pub fn read_frame<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<Optio
 pub fn write_frame<W: Write>(w: &mut W, frame: &[u8]) -> io::Result<()> {
     w.write_all(frame)?;
     w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_response_round_trips_relative_coverage_images() {
+        let resp = BatchResponse {
+            id: 7,
+            seed: 42,
+            outcome: "ok".into(),
+            stop: "exit".into(),
+            digest: "abcdef0123456789".into(),
+            exit: Some(0),
+            wall_ms: 3,
+            coverage: Some(CoveragePayload {
+                edges_hit: 12,
+                total_hits: 99,
+                edge_hashes: vec![1, 2, 3],
+                instrumented_sites: 50,
+                sites_hit: 11,
+                images: vec![ImageCoveragePayload {
+                    path: "/bin/sut".into(),
+                    sha256: "ab".repeat(32),
+                    instrumented_sites: 50,
+                    sites_hit: 11,
+                    instrumented_edges: 64,
+                    edges_hit: 12,
+                }],
+            }),
+            ..Default::default()
+        };
+        let mut frame = Vec::new();
+        encode_response(&ResponseEnvelope::Run(resp.clone()), &mut frame);
+        let mut cursor = std::io::Cursor::new(frame);
+        let mut payload = Vec::new();
+        let kind = read_frame(&mut cursor, &mut payload).unwrap().unwrap();
+        let decoded = decode_response(kind, &payload).unwrap();
+        assert_eq!(decoded, ResponseEnvelope::Run(resp));
+    }
 }

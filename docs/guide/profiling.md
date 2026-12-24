@@ -102,13 +102,31 @@ jq '.coverage' patina-out/run-1/result.json
 ```
 
 When coverage is active, Patina's load-time ELF rewriter instruments branch and call sites to
-update a shared 64 KiB edge bitmap with saturating byte counters. At the end of the run, Patina
-hashes each hit edge with its log2 hit-count bucket and emits a `coverage` object in
+update a shared 1 MiB (1,048,576-slot) edge bitmap with saturating byte counters and sequential
+per-image ordinals (zero intra-image hash collisions up to 1,048,576 edges). At the end of the run,
+Patina hashes each hit edge with its log2 hit-count bucket and emits a `coverage` object in
 `result.json` and in `patina batch` responses:
 
 - `edges_hit`: number of distinct bitmap slots hit
 - `total_hits`: sum of saturated hits across slots
 - `edge_hashes`: sorted FNV-1a hashes of `(edge_index, hit_bucket)` for coverage-guided fuzzers
+- `map_size`: bitmap capacity in slots (`1048576`)
+- `instrumented_sites`: static denominator of instrumented branch/call sites across filtered ELF images
+- `sites_hit`: number of instrumented sites executed at least once (`site_coverage_pct` = `sites_hit / instrumented_sites * 100`)
+- `images`: per-image breakdown (`path`, `sha256`, `instrumented_sites`, `sites_hit`, `site_coverage_pct`)
+
+**Offline symbol, DWARF source-file, and diff-targeted coverage (`patina inspect coverage`).**
+Each run directory also stores exact per-image site hits in `coverage.bin`. Use
+`patina inspect coverage` on a single run directory or a sweep directory (which unions hit sites
+across all runs) to break down relative coverage by image, `.symtab`/`.dynsym` symbol, and DWARF
+`.debug_line` source file — or restrict to changed files with `--diff`:
+
+<!-- no-run inspect-coverage: example relative coverage breakdown on a run or sweep directory -->
+```sh
+patina inspect coverage patina-out/run-1
+patina inspect coverage patina-out/sweep --by file --format json
+git diff main | patina inspect coverage patina-out/sweep --diff -
+```
 
 **Filtering images (`--coverage-filter`).** By default (`sut-only`), coverage instruments the
 program and its non-system libraries while excluding standard system libraries so coverage signal

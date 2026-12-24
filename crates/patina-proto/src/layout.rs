@@ -132,7 +132,7 @@ pub const FD_MACHINES: i32 = 3024;
 /// Deterministic CPU profile sidecar (`cpu_profile.bin`): written directly by `patina-rt` when
 /// `--profile-cpu` is active, completely decoupled from `boundary.log` and its replay digest.
 pub const FD_CPU_PROFILE: i32 = 3025;
-/// Shared 64 KiB edge-coverage bitmap memfd (`plan::COVERAGE_MAP`): mapped `MAP_SHARED` by
+/// Shared 1 MiB edge-coverage bitmap memfd (`plan::COVERAGE_MAP`): mapped `MAP_SHARED` by
 /// `patina-rt` when `--coverage` is active and read by the launcher at run end.
 pub const FD_COVERAGE: i32 = 3026;
 /// Shared CmpLog ring buffer memfd (`plan::CMPLOG_MAP`): mapped `MAP_SHARED` by `patina-rt`

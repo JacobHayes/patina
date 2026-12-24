@@ -475,6 +475,20 @@ fn build_proto_response(
         edges_hit: cov.edges_hit,
         total_hits: cov.total_hits,
         edge_hashes: cov.edge_hashes,
+        instrumented_sites: cov.instrumented_sites,
+        sites_hit: cov.sites_hit,
+        images: cov
+            .images
+            .into_iter()
+            .map(|img| batch_proto::ImageCoveragePayload {
+                path: img.path,
+                sha256: img.sha256,
+                instrumented_sites: img.instrumented_sites,
+                sites_hit: img.sites_hit,
+                instrumented_edges: img.instrumented_edges,
+                edges_hit: img.edges_hit,
+            })
+            .collect(),
     });
     let rules = end.rules.map(|rep| RulesPayload {
         events_observed: rep.events_observed,

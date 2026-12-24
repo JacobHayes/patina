@@ -430,6 +430,7 @@ mod tests {
                 edges_hit: 800,
                 total_hits: 14_200,
                 edge_hashes: (0..256).map(|i| crate::mix64(i + id)).collect(),
+                ..Default::default()
             }),
             rules: Some(crate::RulesPayload {
                 events_observed: 12,
@@ -542,6 +543,7 @@ mod tests {
                 edges_hit: 788,
                 total_hits: 5120,
                 edge_hashes: (0..32).map(crate::mix64).collect(),
+                ..Default::default()
             }),
             ..Default::default()
         };

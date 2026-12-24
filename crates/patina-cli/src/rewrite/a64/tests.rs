@@ -69,6 +69,7 @@ fn plan_of(f: &[u8], em: points::Emitted) -> Plan {
         has_scans: false,
         scans: vec![],
         dict: vec![],
+        cov_sites: em.cov_sites,
     }
 }
 

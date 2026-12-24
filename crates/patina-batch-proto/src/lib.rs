@@ -51,6 +51,20 @@ pub enum RequestEnvelope {
     Dict,
 }
 
+/// Per-image relative coverage breakdown returned in [`CoveragePayload`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageCoveragePayload {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    pub instrumented_sites: u64,
+    pub sites_hit: u64,
+    #[serde(default)]
+    pub instrumented_edges: u64,
+    #[serde(default)]
+    pub edges_hit: u64,
+}
+
 /// Coverage feedback summary returned per batch execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoveragePayload {
@@ -58,6 +72,12 @@ pub struct CoveragePayload {
     pub total_hits: u64,
     #[serde(default)]
     pub edge_hashes: Vec<u64>,
+    #[serde(default)]
+    pub instrumented_sites: u64,
+    #[serde(default)]
+    pub sites_hit: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageCoveragePayload>,
 }
 
 /// One violated temporal/safety rule summary.

@@ -375,6 +375,28 @@ impl<'a> Elf<'a> {
         Ok(out)
     }
 
+    /// Raw bytes of the section named `target` (e.g. `.debug_line`), if present and uncompressed.
+    pub fn section_data(&self, target: &str) -> Option<&'a [u8]> {
+        let secs = self.sections().ok()?;
+        let shstrndx = u16_at(self.data, 0x3e).ok()? as usize;
+        let strtab = secs.get(shstrndx)?;
+        let str_bytes = self.data.get(strtab.off..strtab.off + strtab.size)?;
+        let target_b = target.as_bytes();
+        for s in &secs {
+            let start = s.name as usize;
+            let raw = str_bytes.get(start..)?;
+            let end = raw.iter().position(|&b| b == 0)?;
+            if &raw[..end] == target_b {
+                // Skip SHF_COMPRESSED (0x800) sections; callers only decode raw DWARF bytes.
+                if s.flags & 0x800 != 0 {
+                    return None;
+                }
+                return self.data.get(s.off..s.off + s.size);
+            }
+        }
+        None
+    }
+
     /// The text range holding `a`.
     pub fn text_at(&self, a: u64) -> Option<&Text> {
         let i = self.text.partition_point(|t| t.addr <= a).checked_sub(1)?;

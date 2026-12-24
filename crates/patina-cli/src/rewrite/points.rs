@@ -32,8 +32,8 @@ use super::elf;
 use super::flags::{dead_at_flags, COUNT_FLAGS};
 use super::par::Par;
 use super::plan::{
-    Entry, Site, CELL, KIND_BEFORE, KIND_COV_BEFORE, KIND_COV_JUMP, KIND_CPUID, KIND_INTERIOR,
-    KIND_JUMP, NO_COPY, NO_TRAP, PAD_PREFIX, PAGE, TRAP_BYTES,
+    CovSite, Entry, Site, CELL, KIND_BEFORE, KIND_COV_BEFORE, KIND_COV_JUMP, KIND_CPUID,
+    KIND_INTERIOR, KIND_JUMP, NO_ALT_SLOT, NO_COPY, NO_TRAP, PAD_PREFIX, PAGE, TRAP_BYTES,
 };
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -550,6 +550,8 @@ pub struct Emitted {
     pub used: u64,
     pub far: BTreeSet<u64>,
     pub groups: u64,
+    /// Host-only coverage site table (populated when `cov_sha.is_some()`, sorted by `addr`).
+    pub cov_sites: Vec<CovSite>,
 }
 
 /// Free room of the trampolines' span: offset → end. Placement is first fit among the first
@@ -615,6 +617,7 @@ pub fn emit_with(
         used: 0,
         far: BTreeSet::new(),
         groups: 0,
+        cov_sites: vec![],
     };
     // Each patch's instructions, deterministic coverage ordinal (in ascending address order),
     // and layout; those whose trampoline's address is constrained are placed first.
@@ -723,12 +726,19 @@ pub fn emit_with(
             .collect::<Vec<_>>()
     });
     let mut top = 0;
-    for ((x, a, _, _, _, _, ins, _), m) in placed.iter().zip(made.into_iter().flatten()) {
-        let (x, a) = (*x, *a);
+    for ((x, a, _, _, _, ord, ins, _), m) in placed.iter().zip(made.into_iter().flatten()) {
+        let (x, a, ord) = (*x, *a, *ord);
         let Some((b, site, patch)) = m else {
             e.far.insert(a);
             continue;
         };
+        if let Some(sha) = cov_sha {
+            e.cov_sites.push(CovSite {
+                addr: a,
+                slot: proto::plan::coverage_slot(sha, ord),
+                alt_slot: NO_ALT_SLOT,
+            });
+        }
         top = top.max(x + b.len() as u64);
         if e.tramp.len() < top as usize {
             e.tramp.resize(top as usize, 0);
@@ -750,6 +760,7 @@ pub fn emit_with(
         .resize(e.tramp.len().next_multiple_of(PAGE as usize), 0);
     e.sites.sort_by_key(|s| s.tramp);
     e.entries.sort_by_key(|n| n.addr);
+    e.cov_sites.sort_by_key(|c| c.addr);
     e
 }
 

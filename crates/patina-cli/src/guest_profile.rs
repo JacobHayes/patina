@@ -360,6 +360,9 @@ pub struct CoverageSummary {
     pub total_hits: u64,
     pub map_size: usize,
     pub density_pct: f64,
+    pub instrumented_sites: u64,
+    pub sites_hit: u64,
+    pub site_coverage_pct: f64,
     pub unique_hashes: usize,
     pub sample_hashes: Vec<String>,
 }
@@ -1351,12 +1354,33 @@ pub fn profile_run(dir: &Path) -> Res<RunProfile> {
             .unwrap_or_default();
         let unique_hashes = hashes.len();
         let sample_hashes = hashes.into_iter().take(32).collect();
-        let map_size = proto::plan::COVERAGE_SIZE;
+        let map_size = cov
+            .get("map_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(proto::plan::COVERAGE_SIZE);
+        let instrumented_sites = cov
+            .get("instrumented_sites")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let sites_hit = cov.get("sites_hit").and_then(|v| v.as_u64()).unwrap_or(0);
+        let site_coverage_pct = cov
+            .get("site_coverage_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| {
+                if instrumented_sites == 0 {
+                    0.0
+                } else {
+                    (sites_hit as f64 / instrumented_sites as f64) * 100.0
+                }
+            });
         CoverageSummary {
             edges_hit,
             total_hits,
             map_size: map_size as usize,
             density_pct: (edges_hit as f64 / map_size as f64) * 100.0,
+            instrumented_sites,
+            sites_hit,
+            site_coverage_pct,
             unique_hashes,
             sample_hashes,
         }
@@ -2336,6 +2360,12 @@ pub fn format_run_summary(r: &RunProfile) -> String {
             "\nEdge Coverage\n   edges hit: {} / {} ({:.2}%)   total hits: {}   unique hashes: {}\n",
             cov.edges_hit, cov.map_size, cov.density_pct, cov.total_hits, cov.unique_hashes
         ));
+        if cov.instrumented_sites > 0 {
+            s.push_str(&format!(
+                "   sites hit: {} / {} ({:.2}%)\n",
+                cov.sites_hit, cov.instrumented_sites, cov.site_coverage_pct
+            ));
+        }
     }
 
     s

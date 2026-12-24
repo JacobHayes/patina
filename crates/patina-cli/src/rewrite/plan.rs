@@ -23,7 +23,7 @@
 use crate::cli::Res;
 
 pub const MAGIC: &[u8; 8] = b"PATPLAN\0";
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const PAGE: u64 = 4096;
 /// The count's cell, which the runtime maps: one word below 2 GiB, so `dec qword [abs32]`
 /// reaches it from any image.
@@ -94,6 +94,32 @@ pub struct Pages {
     pub bytes: Vec<u8>,
 }
 
+/// Sentinel for `CovSite::alt_slot` when an instrumented site has a single coverage edge.
+pub const NO_ALT_SLOT: u32 = u32::MAX;
+
+/// Host-only mapping from an instrumented ELF site's link-time virtual address to its coverage
+/// bitmap slot(s) (`0..COVERAGE_SIZE`). On x86_64 and non-conditional arm64 sites,
+/// `alt_slot == NO_ALT_SLOT`; on arm64 conditional branches (`KIND_COND` / `KIND_COV_COND`),
+/// `slot` is the taken-edge slot and `alt_slot` is the fall-through-edge slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CovSite {
+    pub addr: u64,
+    pub slot: u32,
+    pub alt_slot: u32,
+}
+
+impl CovSite {
+    /// Number of bitmap edge slots belonging to this site (1, or 2 for arm64 conditional branches).
+    #[inline]
+    pub const fn edge_count(self) -> u64 {
+        if self.alt_slot == NO_ALT_SLOT {
+            1
+        } else {
+            2
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// The file's ELF machine (`elf::EM_X86_64`, `elf::EM_AARCH64`).
@@ -118,6 +144,8 @@ pub struct Plan {
     pub counts: Vec<(String, u64)>,
     /// Host-only static auto-dictionary tokens (len 2..=32, priority-ranked & deduped).
     pub dict: Vec<Vec<u8>>,
+    /// Host-only coverage site table (populated when `coverage` is true, sorted by `addr`).
+    pub cov_sites: Vec<CovSite>,
 }
 
 fn align(n: usize) -> usize {
@@ -165,14 +193,16 @@ impl Plan {
         let truns = tramp_runs(&self.tramp);
         let counts_bytes: usize = self.counts.iter().map(|(k, _)| 2 + k.len() + 8).sum();
         let dict_bytes: usize = self.dict.iter().map(|t| 1 + t.len()).sum();
-        let hdr_len = 104
+        let cov_bytes: usize = 16 * self.cov_sites.len();
+        let hdr_len = 108
             + self.build.len()
             + 24 * (self.pages.len() + truns.len())
             + 20 * self.sites.len()
             + 16 * self.entries.len()
             + 8 * self.scans.len()
             + counts_bytes
-            + dict_bytes;
+            + dict_bytes
+            + cov_bytes;
         let data_bytes: usize = self
             .pages
             .iter()
@@ -202,6 +232,7 @@ impl Plan {
             self.counts.len(),
             self.build.len(),
             self.dict.len(),
+            self.cov_sites.len(),
         ] {
             h.extend_from_slice(&(n as u32).to_le_bytes());
         }
@@ -233,6 +264,11 @@ impl Plan {
             debug_assert!(tok.len() <= u8::MAX as usize);
             h.push(tok.len() as u8);
             h.extend_from_slice(tok);
+        }
+        for cs in &self.cov_sites {
+            h.extend_from_slice(&cs.addr.to_le_bytes());
+            h.extend_from_slice(&cs.slot.to_le_bytes());
+            h.extend_from_slice(&cs.alt_slot.to_le_bytes());
         }
         let mut off = align(h.len());
         let rows = self
@@ -282,7 +318,8 @@ impl Plan {
         let has_scans = flags & proto::plan::PLAN_FLAG_SCANS != 0;
         let sha256 = r.take(32)?.try_into().unwrap();
         let (cell, tramp_vaddr, span) = (r.u64()?, r.u64()?, r.u64()? as usize);
-        let (np, nt, ns, ne, nsc, nc, nb, nd) = (
+        let (np, nt, ns, ne, nsc, nc, nb, nd, ncov) = (
+            r.u32()?,
             r.u32()?,
             r.u32()?,
             r.u32()?,
@@ -338,6 +375,17 @@ impl Plan {
         for _ in 0..nd {
             let n = r.take(1)?[0] as usize;
             dict.push(r.take(n)?.to_vec());
+        }
+        let mut cov_sites = Vec::with_capacity(ncov as usize);
+        for _ in 0..ncov {
+            let addr = r.u64()?;
+            let slot = r.u32()?;
+            let alt_slot = r.u32()?;
+            cov_sites.push(CovSite {
+                addr,
+                slot,
+                alt_slot,
+            });
         }
         if span % PAGE as usize != 0 {
             return Err("plan: the trampolines' span is not whole pages".into());
@@ -396,6 +444,7 @@ impl Plan {
             scans,
             counts,
             dict,
+            cov_sites,
         })
     }
 }

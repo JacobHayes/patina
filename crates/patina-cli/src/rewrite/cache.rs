@@ -33,7 +33,7 @@
 
 use super::elf::Elf;
 use super::par::Par;
-use super::plan::{CELL, MAGIC, PAGE, VERSION};
+use super::plan::{CovSite, CELL, MAGIC, PAGE, VERSION};
 use crate::cli::Res;
 use proto::plan::*;
 use sha2::{Digest, Sha256};
@@ -199,6 +199,14 @@ fn glob_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Coverage-instrumented image metadata tracked by `Planner` for relative coverage reporting.
+#[derive(Clone, Debug)]
+pub struct CoverageImage {
+    pub path: String,
+    pub sha256: String,
+    pub sites: Arc<Vec<CovSite>>,
+}
+
 /// What the broker answers for one file.
 #[derive(Clone)]
 enum Entry {
@@ -209,6 +217,8 @@ enum Entry {
         loads: Arc<Vec<(u64, u64, u64)>>,
         /// Host-only static auto-dictionary tokens.
         dict: Arc<Vec<Vec<u8>>>,
+        /// Host-only coverage site table (non-empty when planned with `PLAN_FLAG_COVERAGE`).
+        cov_sites: Arc<Vec<CovSite>>,
         report: ImageReport,
     },
     None(u64, ImageReport),
@@ -248,6 +258,8 @@ pub struct Planner {
     is_session: bool,
     /// Files the runtime asked for, in the order first asked.
     reported: Mutex<Vec<ImageReport>>,
+    /// Coverage-instrumented files the runtime asked for in this session, in first-seen order.
+    cov_reported: Mutex<Vec<CoverageImage>>,
     seen: Mutex<std::collections::HashSet<(Key, bool, bool)>>,
 }
 
@@ -263,14 +275,14 @@ fn le(d: &[u8], o: usize, n: usize) -> u64 {
     u64::from_le_bytes(v)
 }
 
-/// The fixed part of a Plan v3 header: magic 8, version 4, machine|flags 4, SHA-256 32, cell,
+/// The fixed part of a Plan header: magic 8, version 4, machine|flags 4, SHA-256 32, cell,
 /// trampolines' address and span 8 each, then counts of page runs, trampoline runs, sites,
-/// entries, baked scans, counts, build bytes and dict tokens, 4 each (104 bytes total).
-const FIXED: usize = 104;
+/// entries, baked scans, counts, build bytes, dict tokens, and coverage sites, 4 each (108 bytes).
+const FIXED: usize = 108;
 
 /// Check the header of the plan file `f` (length `len`) for the file `sha` and build `build`,
 /// and find what the runtime needs: the reply's words but `R_STATUS` and `R_VADDR`, where
-/// the counts+dict start, and `(nc, nd)`.
+/// the counts+dict+cov_sites start, and `(nc, nd, ncov)`.
 fn header(
     f: &File,
     len: u64,
@@ -278,10 +290,10 @@ fn header(
     build: &str,
     coverage: bool,
     cmplog: bool,
-) -> Res<([u64; REPLY_WORDS], u64, u32, u32)> {
+) -> Res<([u64; REPLY_WORDS], u64, u32, u32, u32)> {
     let mut h = [0u8; FIXED];
     f.read_exact_at(&mut h, 0).map_err(|e| e.to_string())?;
-    let (np, nt, ns, ne, nsc, nc, nb, nd) = (
+    let (np, nt, ns, ne, nsc, nc, nb, nd, ncov) = (
         le(&h, 72, 4),
         le(&h, 76, 4),
         le(&h, 80, 4),
@@ -290,6 +302,7 @@ fn header(
         le(&h, 92, 4) as u32,
         le(&h, 96, 4),
         le(&h, 100, 4) as u32,
+        le(&h, 104, 4) as u32,
     );
     let span = le(&h, 64, 8);
     let machine_flags = le(&h, 12, 4);
@@ -364,8 +377,10 @@ fn header(
     w[R_SCANS] = scans;
     w[R_NSCANS] = nsc;
     w[R_FLAGS] = flags as u64;
-    Ok((w, counts, nc, nd))
+    Ok((w, counts, nc, nd, ncov))
 }
+
+type PlanHostTables = (Vec<(String, u64)>, Vec<Vec<u8>>, Vec<CovSite>);
 
 fn read_counts_and_dict(
     f: &File,
@@ -373,10 +388,11 @@ fn read_counts_and_dict(
     to: u64,
     nc: u32,
     nd: u32,
-) -> (Vec<(String, u64)>, Vec<Vec<u8>>) {
+    ncov: u32,
+) -> PlanHostTables {
     let mut b = vec![0u8; to.saturating_sub(from) as usize];
     if f.read_exact_at(&mut b, from).is_err() {
-        return (vec![], vec![]);
+        return (vec![], vec![], vec![]);
     }
     let mut counts = Vec::with_capacity(nc as usize);
     let mut p = 0;
@@ -405,7 +421,22 @@ fn read_counts_and_dict(
         dict.push(b[p..p + n].to_vec());
         p += n;
     }
-    (counts, dict)
+    let mut cov_sites = Vec::with_capacity(ncov as usize);
+    for _ in 0..ncov {
+        if p + 16 > b.len() {
+            break;
+        }
+        let addr = le(&b, p, 8);
+        let slot = le(&b, p + 8, 4) as u32;
+        let alt_slot = le(&b, p + 12, 4) as u32;
+        cov_sites.push(CovSite {
+            addr,
+            slot,
+            alt_slot,
+        });
+        p += 16;
+    }
+    (counts, dict, cov_sites)
 }
 
 /// The executable load segments of an ELF file of this host's machine: (link address, file offset, file size). Only
@@ -740,6 +771,7 @@ impl Planner {
             known: Arc::new(Mutex::new(HashMap::new())),
             is_session: false,
             reported: Mutex::new(vec![]),
+            cov_reported: Mutex::new(vec![]),
             seen: Mutex::new(Default::default()),
         }
     }
@@ -785,6 +817,7 @@ impl Planner {
             known: Arc::clone(&self.known),
             is_session: true,
             reported: Mutex::new(vec![]),
+            cov_reported: Mutex::new(vec![]),
             seen: Mutex::new(Default::default()),
         }
     }
@@ -883,7 +916,7 @@ impl Planner {
         sha: &[u8; 32],
         img_cov: bool,
         img_cmplog: bool,
-    ) -> Option<(File, [u64; REPLY_WORDS], u64, u32, u32)> {
+    ) -> Option<(File, [u64; REPLY_WORDS], u64, u32, u32, u32)> {
         let f = File::open(base.with_extension("plan")).ok()?;
         let m = f.metadata().ok()?;
         let ok_path = base.with_extension("ok");
@@ -893,7 +926,7 @@ impl Planner {
         std::io::Read::read_to_string(&mut ok_file, &mut ok).ok()?;
         drop(ok_file);
         let w: Vec<&str> = ok.split_whitespace().collect();
-        let (hdr, counts, nc, nd) =
+        let (hdr, counts, nc, nd, ncov) =
             header(&f, m.size(), sha, &self.build, img_cov, img_cmplog).ok()?;
         let same = w.len() == 4
             && w[0] == m.ino().to_string()
@@ -921,7 +954,7 @@ impl Planner {
                     .and_then(|o| o.set_modified(now));
             }
         }
-        Some((f, hdr, counts, nc, nd))
+        Some((f, hdr, counts, nc, nd, ncov))
     }
 
     /// Write the `.ok` of the plan `f` at `base` (its identity and digest), whole then renamed.
@@ -1146,7 +1179,7 @@ impl Planner {
                 busy.begin(path, &self.dir);
             }
         }
-        let (file, hdr, counts, nc, nd) = match found {
+        let (file, hdr, counts, nc, nd, ncov) = match found {
             Some(c) => c,
             None => {
                 if !keep {
@@ -1181,10 +1214,10 @@ impl Planner {
                     Ok((file, ms)) => {
                         report.ms = ms as u64;
                         let len = file.metadata().map_err(|e| e.to_string())?.len();
-                        let (hdr, counts, nc, nd) =
+                        let (hdr, counts, nc, nd, ncov) =
                             header(&file, len, &sha, &self.build, img_cov, img_cmplog)
                                 .map_err(|e| format!("{path}: the plan just made: {e}"))?;
-                        (file, hdr, counts, nc, nd)
+                        (file, hdr, counts, nc, nd, ncov)
                     }
                     Err((why, text)) => {
                         if keep {
@@ -1197,13 +1230,15 @@ impl Planner {
                 }
             }
         };
-        let (counts_vec, dict_vec) = read_counts_and_dict(&file, counts, hdr[R_HDR], nc, nd);
+        let (counts_vec, dict_vec, cov_sites_vec) =
+            read_counts_and_dict(&file, counts, hdr[R_HDR], nc, nd, ncov);
         report.counts = counts_vec;
         Ok(Entry::Plan {
             file: Arc::new(file),
             hdr,
             loads: Arc::new(loads),
             dict: Arc::new(dict_vec),
+            cov_sites: Arc::new(cov_sites_vec),
             report,
         })
     }
@@ -1267,6 +1302,18 @@ impl Planner {
         };
         if self.seen.lock().unwrap().insert(k) {
             self.reported.lock().unwrap().push(report.clone());
+            if let Entry::Plan {
+                cov_sites, report, ..
+            } = &e
+            {
+                if !cov_sites.is_empty() {
+                    self.cov_reported.lock().unwrap().push(CoverageImage {
+                        path: report.path.clone(),
+                        sha256: report.sha256.clone(),
+                        sites: Arc::clone(cov_sites),
+                    });
+                }
+            }
         }
         match e {
             Entry::None(why, _) => {
@@ -1301,6 +1348,39 @@ impl Planner {
             .iter()
             .map(ImageReport::json)
             .collect()
+    }
+
+    /// Coverage-instrumented images mapped during this run (or warmed in `known` for
+    /// zygote-forked batch runs where the child inherited mappings without calling `answer()`).
+    pub fn coverage_images(&self) -> Vec<CoverageImage> {
+        let reported = self.cov_reported.lock().unwrap();
+        if !reported.is_empty() {
+            return reported.clone();
+        }
+        drop(reported);
+        let known = self.known.lock().unwrap();
+        let mut out: Vec<CoverageImage> = Vec::new();
+        let mut seen_sha = std::collections::HashSet::new();
+        for entry in known.values() {
+            if let Entry::Plan {
+                cov_sites, report, ..
+            } = entry
+            {
+                if !cov_sites.is_empty() && seen_sha.insert(report.sha256.clone()) {
+                    out.push(CoverageImage {
+                        path: report.path.clone(),
+                        sha256: report.sha256.clone(),
+                        sites: Arc::clone(cov_sites),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            let a_so = a.path.contains(".so");
+            let b_so = b.path.contains(".so");
+            a_so.cmp(&b_so).then_with(|| a.path.cmp(&b.path))
+        });
+        out
     }
 }
 
