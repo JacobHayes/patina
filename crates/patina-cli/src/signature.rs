@@ -75,8 +75,16 @@ pub fn of(r: &Value, dir: &Path) -> Value {
 fn primary(r: &Value, stderr: &str) -> String {
     let message = r["message"].as_str().unwrap_or("");
     let p = match r["outcome"].as_str().unwrap_or("") {
-        // A failed `always`, or a `--check` finding: the same rule.
+        // A failed `always`, a rule violation, or a `--check` finding: the same rule.
         "violation" => {
+            if r["stop"] == "rule" {
+                if let Some(first) = r["rules"]["violated"].as_array().and_then(|a| a.first()) {
+                    if let Some(id) = first["id"].as_str() {
+                        return violation(id, first["detail"].as_str().unwrap_or(""), false);
+                    }
+                }
+                return message.to_string();
+            }
             let v = if r["stop"] == "check" {
                 &r["check"]
             } else {

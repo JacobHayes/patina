@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PATINA_CHECK_DIR }}/guests
-          key: guests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/guests.sh', 'tests/guests/**', 'tests/determinism/attack/**', 'tests/sandbox/guests/**', 'crates/patina/**', 'rust-toolchain.toml', 'mise.lock') }}
+          key: guests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/guests.sh', 'tests/guests/**', 'tests/determinism/attack/**', 'tests/sandbox/guests/**', 'crates/patina/**', 'sdk/**', 'go/patina/**', 'rust-toolchain.toml', 'mise.lock') }}
           restore-keys: guests-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the guests
         run: |
@@ -111,7 +111,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PATINA_CHECK_DIR }}/guests
-          key: guests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/guests.sh', 'tests/guests/**', 'tests/determinism/attack/**', 'tests/sandbox/guests/**', 'crates/patina/**', 'rust-toolchain.toml', 'mise.lock') }}
+          key: guests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/guests.sh', 'tests/guests/**', 'tests/determinism/attack/**', 'tests/sandbox/guests/**', 'crates/patina/**', 'sdk/**', 'go/patina/**', 'rust-toolchain.toml', 'mise.lock') }}
           restore-keys: guests-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the guests
         run: |

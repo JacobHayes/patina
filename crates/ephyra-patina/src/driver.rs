@@ -526,6 +526,7 @@ mod tests {
                 feedback: Some(FeedbackPayload {
                     fault_keys: vec![500],
                     interleaving_keys: vec![600 + (x % 2)],
+                    ..Default::default()
                 }),
                 ..Default::default()
             };
@@ -591,6 +592,7 @@ mod tests {
                                     vec![99]
                                 },
                                 interleaving_keys: vec![],
+                                ..Default::default()
                             }),
                             ..Default::default()
                         };

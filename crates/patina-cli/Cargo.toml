@@ -17,6 +17,7 @@ profile = ["proto/profile"]
 [dependencies]
 proto = { package = "patina-proto", path = "../patina-proto" }
 batch_proto = { package = "patina-batch-proto", path = "../patina-batch-proto" }
+patina-rules = { path = "../patina-rules" }
 libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

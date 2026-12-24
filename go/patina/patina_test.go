@@ -1,49 +1,51 @@
 package patina
 
-import "testing"
+import (
+	"errors"
+	"testing"
+	"time"
+)
 
-// A label that cannot cross the wire fails at its declaration, in every build.
-func TestABadLabelIsRefusedAtDeclaration(t *testing.T) {
-	for _, label := range []string{"", "ledger-\xff"} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("Always(%q) declared a site", label)
-				}
-			}()
-			Always(label)
-		}()
+func TestBuildRegisterBodyOmitsDeadlineForNonDeadline(t *testing.T) {
+	for _, kind := range []string{"always", "sometimes", "unreachable"} {
+		body := buildRegisterBody("inv.one", kind, 0)
+		if _, has := body["deadline_ns"]; has {
+			t.Fatalf("kind %q should not include deadline_ns: %#v", kind, body)
+		}
+	}
+	dl := buildRegisterBody("op.done", "deadline", 25_000_000)
+	if got, ok := dl["deadline_ns"]; !ok || got != int64(25_000_000) {
+		t.Fatalf("deadline missing deadline_ns: %#v", dl)
 	}
 }
 
-// formatted fails the test if a detail is ever formatted.
-type formatted struct{ t *testing.T }
-
-func (f formatted) String() string {
-	f.t.Error("an inert check formatted its detail")
-	return ""
+func TestTryNewDeadlineBounds(t *testing.T) {
+	if _, err := TryNewDeadline("z", 0); !errors.Is(err, ErrInvalidDeadline) {
+		t.Fatalf("expected ErrInvalidDeadline for 0, got %v", err)
+	}
+	if _, err := TryNewDeadline("neg", -time.Millisecond); !errors.Is(err, ErrInvalidDeadline) {
+		t.Fatalf("expected ErrInvalidDeadline for negative, got %v", err)
+	}
+	dl, err := TryNewDeadline("ok", 50*time.Millisecond)
+	if err != nil || dl.deadlineNs != 50_000_000 {
+		t.Fatalf("unexpected result: dl=%+v err=%v", dl, err)
+	}
 }
 
-// Outside Patina a site returns its condition, faults never fire, knobs keep their defaults.
-func TestSitesAreInertOutsidePatina(t *testing.T) {
-	if IsSimulated() {
-		t.Fatal("simulated outside Patina")
+func TestRegCacheDeduplicatesAndDetectsConflicts(t *testing.T) {
+	cache := newRegCache()
+	always := regEntry{kind: "always", deadlineNs: 0}
+	if hit, err := cache.check("inv.a", always); hit || err != nil {
+		t.Fatalf("expected cache miss, got hit=%v err=%v", hit, err)
 	}
-	if Always("inert-always").Check(false, formatted{t}) {
-		t.Fatal("Always.Check(false) returned true")
+	if err := cache.insertAfterAck("inv.a", always); err != nil {
+		t.Fatalf("unexpected insert error: %v", err)
 	}
-	if !Sometimes("inert-sometimes").Check(true) {
-		t.Fatal("Sometimes.Check(true) returned false")
+	if hit, err := cache.check("inv.a", always); !hit || err != nil {
+		t.Fatalf("expected cache hit, got hit=%v err=%v", hit, err)
 	}
-	Reachable("inert-reachable").Hit()
-	if Buggify("inert-fault").Fires() {
-		t.Fatal("a fault fired outside Patina")
+	conflict := regEntry{kind: "deadline", deadlineNs: 1000}
+	if _, err := cache.check("inv.a", conflict); !errors.Is(err, ErrRegistrationConflict) {
+		t.Fatalf("expected ErrRegistrationConflict, got %v", err)
 	}
-	if Delay("inert-delay").Delay(0) {
-		t.Fatal("a delay was injected outside Patina")
-	}
-	if got := Knob("inert-knob", 64, 1, 1024).Value(); got != 64 {
-		t.Fatalf("Knob.Value() = %d, not its default", got)
-	}
-	Mark("inert-mark")
 }

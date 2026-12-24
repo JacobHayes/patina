@@ -127,6 +127,7 @@ Keep run output out of your context: read the summary, `report.json`, `result.js
 - `patina guide failures`: reading a failing run: story, debug, replay, logs
 - `patina guide profiling`: 4-bucket attribution, Perfetto traces, CPU flamegraphs, edge coverage, CmpLog, HTML dashboards
 - `patina guide sdk`: the SDK in Rust, C, Go and Python
+- `patina guide rules`: temporal and safety rules over structured events (`--rules`)
 - `patina guide limits`: host setup, containers, CI, and what Patina refuses
 - `patina guide config`: every `patina.toml` key
 - `patina guide outcomes`: every outcome and exit status

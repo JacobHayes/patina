@@ -716,6 +716,7 @@ mod tests {
             net: [0; NET_FIELDS],
             unix_sockets: 0,
             tmpfs_full: 0,
+            passive_sdk_dropped: 0,
             shadow_bytes: 0,
             sdk: Default::default(),
             fault_after_seq: 0,

@@ -416,6 +416,10 @@ pub struct SweepProfile {
     pub groups: Vec<SweepGroup>,
     pub runs: Vec<SweepRunRow>,
     pub summary_stats: SweepStats,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_schema_counts: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unemitted_rule_schemas: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2048,6 +2052,22 @@ pub fn profile_sweep(dir: &Path) -> Res<SweepProfile> {
     let unique_seeds = report_val["seeds"].as_u64().unwrap_or(0) as usize;
     let findings = report_val["findings"].as_u64().unwrap_or(0) as usize;
     let vacuous = report_val["vacuous"].as_bool().unwrap_or(false);
+    let rule_schema_counts: BTreeMap<String, u64> = report_val["rules"]["schema_counts"]
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let unemitted_rule_schemas: Vec<String> = report_val["rules"]["unemitted_schemas"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(SweepProfile {
         schema: PROFILE_SCHEMA,
@@ -2070,6 +2090,8 @@ pub fn profile_sweep(dir: &Path) -> Res<SweepProfile> {
             total_faults_injected,
             max_edges_hit,
         },
+        rule_schema_counts,
+        unemitted_rule_schemas,
     })
 }
 
@@ -2345,6 +2367,20 @@ pub fn format_sweep_summary(sw: &SweepProfile) -> String {
         sw.summary_stats.total_traps,
         sw.summary_stats.total_faults_injected,
     ));
+    if !sw.rule_schema_counts.is_empty() {
+        let counts: Vec<String> = sw
+            .rule_schema_counts
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        s.push_str(&format!("  rule schemas: {}\n", counts.join("  ")));
+    }
+    if !sw.unemitted_rule_schemas.is_empty() {
+        s.push_str(&format!(
+            "  unemitted rule schemas (0 hits): {}\n",
+            sw.unemitted_rule_schemas.join(", ")
+        ));
+    }
     if !sw.groups.is_empty() {
         s.push_str("\nFinding Groups:\n");
         for g in &sw.groups {
