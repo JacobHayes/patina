@@ -26,7 +26,7 @@ pub fn fingerprints(o: &Opts) -> Value {
     let image = o
         .image
         .as_ref()
-        .map(|img| json!({"dst": "/", "fp": img.digest}));
+        .map(|img| json!({"dst": "/", "fp": img.digest, "extract_id": img.extract_id}));
     Value::Array(
         image
             .into_iter()
@@ -122,8 +122,19 @@ pub fn changed(run: &Value, o: &Opts) -> Vec<String> {
     let now = now.as_array().map(Vec::as_slice).unwrap_or(&[]);
     was.iter()
         .zip(now)
-        .filter(|(a, b)| a["dst"] == b["dst"] && a["fp"].is_string() && a["fp"] != b["fp"])
-        .filter_map(|(a, _)| a["dst"].as_str().map(str::to_string))
+        .filter_map(|(a, b)| {
+            if a["dst"] != b["dst"] || !a["fp"].is_string() {
+                return None;
+            }
+            let dst = a["dst"].as_str()?;
+            if a["fp"] != b["fp"] {
+                return Some(dst.to_string());
+            }
+            if dst == "/" && a["extract_id"].is_string() && a["extract_id"] != b["extract_id"] {
+                return Some("/ (image was re-extracted)".to_string());
+            }
+            None
+        })
         .collect()
 }
 

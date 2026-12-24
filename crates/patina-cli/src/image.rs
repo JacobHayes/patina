@@ -40,6 +40,9 @@ pub struct ResolvedImage {
     pub digest: String,
     /// Absolute path to the extracted rootfs directory on the host.
     pub rootfs: PathBuf,
+    /// Unique identifier for this cache extraction (changes whenever the cache is wiped and
+    /// re-extracted, even if the host filesystem recycles inode numbers).
+    pub extract_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,6 +331,25 @@ fn plan_source(source: &Path) -> Res<SourcePlan> {
     }
 }
 
+fn read_cache_extract_id(ok_path: &Path) -> Option<String> {
+    let s = fs::read_to_string(ok_path).ok()?;
+    let rest = s.strip_prefix(CACHE_MARKER)?;
+    let id = rest.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn new_extract_id() -> String {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{ns}-{}", tmp_tag())
+}
+
 /// Resolve and extract (or hit cache for) a local OCI layout directory or rootfs tar archive.
 pub fn resolve(source: &Path) -> Res<ResolvedImage> {
     let plan = plan_source(source)?;
@@ -343,8 +365,14 @@ pub fn resolve(source: &Path) -> Res<ResolvedImage> {
     let ok_path = entry_dir.join(".ok");
 
     // Fast path: already extracted and verified.
-    if rootfs.is_dir() && fs::read_to_string(&ok_path).ok().as_deref() == Some(CACHE_MARKER) {
-        return Ok(ResolvedImage { digest, rootfs });
+    if rootfs.is_dir() {
+        if let Some(extract_id) = read_cache_extract_id(&ok_path) {
+            return Ok(ResolvedImage {
+                digest,
+                rootfs,
+                extract_id,
+            });
+        }
     }
 
     fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
@@ -366,8 +394,14 @@ pub fn resolve(source: &Path) -> Res<ResolvedImage> {
     }
 
     // Re-check after acquiring lock in case a sibling process finished extraction.
-    if rootfs.is_dir() && fs::read_to_string(&ok_path).ok().as_deref() == Some(CACHE_MARKER) {
-        return Ok(ResolvedImage { digest, rootfs });
+    if rootfs.is_dir() {
+        if let Some(extract_id) = read_cache_extract_id(&ok_path) {
+            return Ok(ResolvedImage {
+                digest,
+                rootfs,
+                extract_id,
+            });
+        }
     }
 
     let staging = base.join(format!(".tmp-{digest}-{}", tmp_tag()));
@@ -375,6 +409,7 @@ pub fn resolve(source: &Path) -> Res<ResolvedImage> {
     fs::create_dir_all(&staging_rootfs)
         .map_err(|e| format!("create {}: {e}", staging_rootfs.display()))?;
 
+    let extract_id = new_extract_id();
     let extract_res = (|| -> Res<()> {
         let root_fd = open_dir_nofollow(&staging_rootfs)?;
         let mut dir_meta: BTreeMap<Vec<OsString>, (u32, Option<i64>)> = BTreeMap::new();
@@ -396,7 +431,7 @@ pub fn resolve(source: &Path) -> Res<ResolvedImage> {
         apply_dir_meta(root_fd.as_raw_fd(), &dir_meta)?;
         drop(root_fd);
 
-        fs::write(staging.join(".ok"), CACHE_MARKER)
+        fs::write(staging.join(".ok"), format!("{CACHE_MARKER}{extract_id}\n"))
             .map_err(|e| format!("write {}: {e}", staging.join(".ok").display()))?;
         if entry_dir.exists() {
             remove_tree_safe(&entry_dir)?;
@@ -411,7 +446,11 @@ pub fn resolve(source: &Path) -> Res<ResolvedImage> {
         return Err(err);
     }
 
-    Ok(ResolvedImage { digest, rootfs })
+    Ok(ResolvedImage {
+        digest,
+        rootfs,
+        extract_id,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -885,17 +924,201 @@ fn timespecs(mtime: Option<i64>) -> [libc::timespec; 2] {
     [ts, ts]
 }
 
+/// Small buffered reader supporting multi-byte lookahead (`peek_4`) and exact skipping,
+/// used by both `MultiGzReader` (member boundary + GNU zero-padding) and `MultiZstdReader`
+/// (concatenated frames + RFC 8878 skippable frames).
+struct PeekReader<R: Read> {
+    inner: R,
+    buf: [u8; 8192],
+    pos: usize,
+    len: usize,
+}
+
+impl<R: Read> PeekReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: [0u8; 8192],
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    fn peek_4(&mut self) -> io::Result<&[u8]> {
+        if self.len - self.pos < 4 {
+            let rem = self.len - self.pos;
+            if rem > 0 && self.pos > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+            }
+            self.pos = 0;
+            self.len = rem;
+            while self.len < 4 {
+                let n = self.inner.read(&mut self.buf[self.len..])?;
+                if n == 0 {
+                    break;
+                }
+                self.len += n;
+            }
+        }
+        let avail = (self.len - self.pos).min(4);
+        Ok(&self.buf[self.pos..self.pos + avail])
+    }
+
+    fn skip_exact(&mut self, mut n: u64) -> io::Result<()> {
+        let buffered = (self.len - self.pos) as u64;
+        if buffered >= n {
+            self.pos += n as usize;
+            return Ok(());
+        }
+        self.pos = 0;
+        self.len = 0;
+        n -= buffered;
+        let copied = io::copy(&mut self.inner.by_ref().take(n), &mut io::sink())?;
+        if copied != n {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated skippable zstd frame",
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_all_zero_to_eof(&mut self) -> io::Result<bool> {
+        if self.buf[self.pos..self.len].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        self.pos = 0;
+        self.len = 0;
+        loop {
+            let n = self.inner.read(&mut self.buf)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            if self.buf[..n].iter().any(|&b| b != 0) {
+                return Ok(false);
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for PeekReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.len {
+            let avail = self.len - self.pos;
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        self.pos = 0;
+        self.len = 0;
+        if out.len() >= self.buf.len() {
+            return self.inner.read(out);
+        }
+        let n = self.inner.read(&mut self.buf)?;
+        let take = n.min(out.len());
+        out[..take].copy_from_slice(&self.buf[..take]);
+        self.pos = take;
+        self.len = n;
+        Ok(take)
+    }
+}
+
+impl<R: Read> BufRead for PeekReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.len {
+            self.pos = 0;
+            self.len = self.inner.read(&mut self.buf)?;
+        }
+        Ok(&self.buf[self.pos..self.len])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.len);
+    }
+}
+
+fn is_zstd_skippable_magic(b: &[u8]) -> bool {
+    b.len() == 4 && (b[0] & 0xf0) == 0x50 && b[1] == 0x2a && b[2] == 0x4d && b[3] == 0x18
+}
+
+/// Skip any RFC 8878 §3.1.2 skippable frames (`0x184D2A50..=0x184D2A5F`).
+/// Returns `Ok(true)` if non-skippable bytes remain, `Ok(false)` on clean EOF.
+fn skip_zstd_skippable_frames<R: Read>(peek: &mut PeekReader<R>) -> io::Result<bool> {
+    loop {
+        let head = peek.peek_4()?;
+        if head.is_empty() {
+            return Ok(false);
+        }
+        if is_zstd_skippable_magic(head) {
+            let mut hdr = [0u8; 8];
+            peek.read_exact(&mut hdr)?;
+            let frame_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+            peek.skip_exact(frame_size)?;
+            continue;
+        }
+        return Ok(true);
+    }
+}
+
+/// Multi-member gzip reader supporting concatenated gzip streams and GNU-style trailing
+/// zero padding, while rejecting non-zero trailing garbage. Uses `flate2::bufread::GzDecoder`
+/// directly on `PeekReader` so bytes belonging to the next member are never dropped.
+struct MultiGzReader<R: Read> {
+    dec: Option<flate2::bufread::GzDecoder<PeekReader<R>>>,
+}
+
+impl<R: Read> MultiGzReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            dec: Some(flate2::bufread::GzDecoder::new(PeekReader::new(inner))),
+        }
+    }
+}
+
+impl<R: Read> Read for MultiGzReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(dec) = self.dec.as_mut() else {
+                return Ok(0);
+            };
+            let n = dec.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let mut peek = self.dec.take().unwrap().into_inner();
+            let head = peek.peek_4()?;
+            if head.is_empty() {
+                return Ok(0);
+            }
+            if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
+                self.dec = Some(flate2::bufread::GzDecoder::new(peek));
+                continue;
+            }
+            if peek.is_all_zero_to_eof()? {
+                return Ok(0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing non-gzip bytes after gzip stream",
+            ));
+        }
+    }
+}
+
 /// Multi-frame zstd reader: `ruzstd::decoding::StreamingDecoder` decodes one frame per instance,
-/// whereas `zstd:chunked` OCI layers concatenate multiple zstd frames.
+/// whereas `zstd:chunked` OCI layers concatenate multiple zstd frames and skippable metadata frames.
 struct MultiZstdReader<R: Read> {
-    dec: Option<
-        ruzstd::decoding::StreamingDecoder<io::BufReader<R>, ruzstd::decoding::FrameDecoder>,
-    >,
+    dec: Option<ruzstd::decoding::StreamingDecoder<PeekReader<R>, ruzstd::decoding::FrameDecoder>>,
 }
 
 impl<R: Read> MultiZstdReader<R> {
-    fn new(inner: io::BufReader<R>) -> io::Result<Self> {
-        let dec = ruzstd::decoding::StreamingDecoder::new(inner)
+    fn new(inner: R) -> io::Result<Self> {
+        let mut peek = PeekReader::new(inner);
+        if !skip_zstd_skippable_frames(&mut peek)? {
+            return Ok(Self { dec: None });
+        }
+        let dec = ruzstd::decoding::StreamingDecoder::new(peek)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd decode: {e}")))?;
         Ok(Self { dec: Some(dec) })
     }
@@ -911,12 +1134,12 @@ impl<R: Read> Read for MultiZstdReader<R> {
             if n > 0 {
                 return Ok(n);
             }
-            // Frame ended: check if another zstd frame follows in the underlying stream.
-            let mut inner = self.dec.take().unwrap().into_inner();
-            if inner.fill_buf()?.is_empty() {
+            // Frame ended: skip any skippable frames and decode the next data frame if present.
+            let mut peek = self.dec.take().unwrap().into_inner();
+            if !skip_zstd_skippable_frames(&mut peek)? {
                 return Ok(0);
             }
-            let next = ruzstd::decoding::StreamingDecoder::new(inner).map_err(|e| {
+            let next = ruzstd::decoding::StreamingDecoder::new(peek).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("zstd next frame: {e}"))
             })?;
             self.dec = Some(next);
@@ -953,27 +1176,14 @@ fn extract_tar_file(
     let is_gzip = media_type.is_some_and(|m| m.ends_with("+gzip") || m.ends_with(".gzip"))
         || (n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b);
     let is_zstd = media_type.is_some_and(|m| m.ends_with("+zstd") || m.ends_with(".zstd"))
-        || (n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd]);
+        || (n >= 4 && (magic == [0x28, 0xb5, 0x2f, 0xfd] || is_zstd_skippable_magic(&magic)));
 
     if is_gzip {
-        let mut dec = flate2::read::MultiGzDecoder::new(io::BufReader::new(f));
+        let mut dec = MultiGzReader::new(f);
         extract_tar_stream(root_fd, &mut dec, path, dir_meta)?;
-        drain_to_eof(&mut dec, path)?;
-        let mut inner = dec.into_inner();
-        if !inner
-            .fill_buf()
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .is_empty()
-        {
-            return Err(format!(
-                "{}: trailing undecoded bytes after gzip stream",
-                path.display()
-            ));
-        }
-        Ok(())
+        drain_to_eof(&mut dec, path)
     } else if is_zstd {
-        let mut dec = MultiZstdReader::new(io::BufReader::new(f))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut dec = MultiZstdReader::new(f).map_err(|e| format!("{}: {e}", path.display()))?;
         extract_tar_stream(root_fd, &mut dec, path, dir_meta)?;
         drain_to_eof(&mut dec, path)
     } else {
@@ -1003,6 +1213,32 @@ fn extract_tar_stream<R: Read>(
             .path()
             .map_err(|e| format!("{}: tar entry path: {e}", source_path.display()))?
             .into_owned();
+        // Reject POSIX/PAX sparse entries (`GNU.sparse.*`): the `tar` crate does not decode PAX
+        // sparse maps, which would otherwise mis-extract `/GNUSparseFile.<pid>/<name>`.
+        if let Some(exts) = entry.pax_extensions().map_err(|e| {
+            format!(
+                "{}: pax extensions {:?}: {e}",
+                source_path.display(),
+                raw_path
+            )
+        })? {
+            for ext in exts {
+                let ext = ext.map_err(|e| {
+                    format!(
+                        "{}: pax extension {:?}: {e}",
+                        source_path.display(),
+                        raw_path
+                    )
+                })?;
+                if ext.key_bytes().starts_with(b"GNU.sparse.") {
+                    return Err(format!(
+                        "{}: unsupported POSIX/PAX sparse tar entry {:?} (GNU.sparse.* PAX extensions are not supported)",
+                        source_path.display(),
+                        raw_path
+                    ));
+                }
+            }
+        }
         let comps = sanitize_tar_path(&raw_path)?;
         let header = entry.header().clone();
         let entry_type = header.entry_type();
@@ -1052,9 +1288,34 @@ fn extract_tar_stream<R: Read>(
                 let target_os = OsStr::from_bytes(target_bytes).to_os_string();
                 let mut full = resolved_parent;
                 full.push(target_os.clone());
+                let cs = cstr(&target_os)?;
                 if !created_in_layer.contains(&full) {
-                    let cs = cstr(&target_os)?;
                     remove_entry_nofollow(pfd.as_raw_fd(), &cs)?;
+                } else if let Some(st) = fstatat_nofollow(pfd.as_raw_fd(), &cs)
+                    .map_err(|e| format!("fstatat {:?}: {e}", raw_path))?
+                {
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                        let cfd = unsafe {
+                            libc::openat(
+                                pfd.as_raw_fd(),
+                                cs.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                                0,
+                            )
+                        };
+                        if cfd < 0 {
+                            return Err(format!(
+                                "openat {:?}: {}",
+                                raw_path,
+                                io::Error::last_os_error()
+                            ));
+                        }
+                        let cfd = unsafe { OwnedFd::from_raw_fd(cfd) };
+                        prune_opaque_dir(cfd.as_raw_fd(), &full, &created_in_layer)?;
+                    }
                 }
             }
             continue;
@@ -1577,6 +1838,30 @@ mod tests {
         assert_eq!(fs::read_to_string(rootfs.join("a.txt")).unwrap(), "alpha");
         assert_eq!(fs::read_to_string(rootfs.join("b.txt")).unwrap(), "beta");
 
+        // GNU-style trailing all-zero padding after a gzip stream is accepted.
+        let mut padded_gz = multi_gz.clone();
+        padded_gz.extend_from_slice(&[0u8; 64]);
+        let padded_path = tmp.join("padded.tar.gz");
+        fs::write(&padded_path, &padded_gz).unwrap();
+        let rootfs_pad = tmp.join("rootfs-pad");
+        fs::create_dir_all(&rootfs_pad).unwrap();
+        let root_fd_pad = open_dir_nofollow(&rootfs_pad).unwrap();
+        extract_tar_file(
+            root_fd_pad.as_raw_fd(),
+            &padded_path,
+            Some("application/vnd.oci.image.layer.v1.tar+gzip"),
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(rootfs_pad.join("a.txt")).unwrap(),
+            "alpha"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs_pad.join("b.txt")).unwrap(),
+            "beta"
+        );
+
         // Trailing non-gzip garbage must be rejected.
         let mut bad_gz = multi_gz;
         bad_gz.extend_from_slice(b"not-a-gzip-member");
@@ -1608,8 +1893,20 @@ mod tests {
             append_file(b, "second.txt", b"two", 0o644);
         });
         let mid = tar_bytes.len() / 2;
-        let mut multi_zst = zstd_raw_frame(&tar_bytes[..mid]);
+        let skip_frame = |variant: u8, payload: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(8 + payload.len());
+            v.extend_from_slice(&[0x50 | (variant & 0x0f), 0x2a, 0x4d, 0x18]);
+            v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        // Skippable frames before, between, and after data frames (e.g. zstd:chunked metadata),
+        // tested with `media_type: None` so magic detection covers leading skippable frames too.
+        let mut multi_zst = skip_frame(0, b"zstd:chunked-head");
+        multi_zst.extend_from_slice(&zstd_raw_frame(&tar_bytes[..mid]));
+        multi_zst.extend_from_slice(&skip_frame(5, b"mid-meta"));
         multi_zst.extend_from_slice(&zstd_raw_frame(&tar_bytes[mid..]));
+        multi_zst.extend_from_slice(&skip_frame(15, b"footer-toc"));
 
         let zst_path = tmp.join("multi.tar.zst");
         fs::write(&zst_path, &multi_zst).unwrap();
@@ -1617,13 +1914,7 @@ mod tests {
         fs::create_dir_all(&rootfs).unwrap();
         let root_fd = open_dir_nofollow(&rootfs).unwrap();
         let mut dir_meta = BTreeMap::new();
-        extract_tar_file(
-            root_fd.as_raw_fd(),
-            &zst_path,
-            Some("application/vnd.oci.image.layer.v1.tar+zstd"),
-            &mut dir_meta,
-        )
-        .unwrap();
+        extract_tar_file(root_fd.as_raw_fd(), &zst_path, None, &mut dir_meta).unwrap();
         assert_eq!(fs::read_to_string(rootfs.join("first.txt")).unwrap(), "one");
         assert_eq!(
             fs::read_to_string(rootfs.join("second.txt")).unwrap(),
@@ -1698,6 +1989,75 @@ mod tests {
         assert!(
             err.contains("unsupported tar entry type"),
             "unexpected error: {err}"
+        );
+
+        // POSIX/PAX sparse entry (`GNU.sparse.*` PAX header) must be rejected instead of
+        // mis-extracting `/GNUSparseFile.<pid>/<name>`.
+        let pax_rec = b"22 GNU.sparse.major=1\n";
+        let mut pax_tar = Vec::new();
+        let pax_hdr = raw_tar_entry("PaxHeaders.0/sparse", b'x', pax_rec);
+        // Strip trailing 2 EOF zero blocks from `pax_hdr` so the following regular entry attaches.
+        pax_tar.extend_from_slice(&pax_hdr[..pax_hdr.len() - 1024]);
+        pax_tar.extend_from_slice(&raw_tar_entry(
+            "GNUSparseFile.1234/sparse",
+            b'0',
+            b"raw-map",
+        ));
+        let pax_path = tmp.join("pax-sparse.tar");
+        fs::write(&pax_path, &pax_tar).unwrap();
+        let err = extract_tar_file(root_fd.as_raw_fd(), &pax_path, None, &mut BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            err.contains("GNU.sparse"),
+            "expected GNU.sparse error, got: {err}"
+        );
+
+        let _ = remove_tree_safe(&tmp);
+    }
+
+    #[test]
+    fn late_explicit_whiteout_prunes_lower_layer_nested_files() {
+        let tmp = make_temp_dir("late-explicit-wh");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let root_fd = open_dir_nofollow(&rootfs).unwrap();
+        let mut dir_meta = BTreeMap::new();
+
+        let l1 = tmp.join("l1.tar");
+        fs::write(
+            &l1,
+            build_tar_bytes(|b| {
+                append_file(b, "a/b/old.txt", b"old-b", 0o644);
+                append_file(b, "a/keep.txt", b"keep-a", 0o644);
+            }),
+        )
+        .unwrap();
+        let l2 = tmp.join("l2.tar");
+        fs::write(
+            &l2,
+            build_tar_bytes(|b| {
+                // `a/b/new.txt` appears BEFORE `a/.wh.b` in the same layer.
+                append_file(b, "a/b/new.txt", b"new-b", 0o644);
+                append_file(b, "a/.wh.b", b"", 0o644);
+            }),
+        )
+        .unwrap();
+
+        extract_tar_file(root_fd.as_raw_fd(), &l1, None, &mut dir_meta).unwrap();
+        extract_tar_file(root_fd.as_raw_fd(), &l2, None, &mut dir_meta).unwrap();
+        apply_dir_meta(root_fd.as_raw_fd(), &dir_meta).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(rootfs.join("a/b/new.txt")).unwrap(),
+            "new-b"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("a/keep.txt")).unwrap(),
+            "keep-a"
+        );
+        assert!(
+            !rootfs.join("a/b/old.txt").exists(),
+            "lower-layer file a/b/old.txt must be pruned by late explicit whiteout a/.wh.b"
         );
 
         let _ = remove_tree_safe(&tmp);

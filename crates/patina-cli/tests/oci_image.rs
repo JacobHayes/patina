@@ -354,10 +354,16 @@ fn oci_layout_whiteouts_replay_and_warm_batch_reuse() {
         "mode=prod:fresh"
     );
 
-    // (b) `patina replay` after cache wipe must NOT abort with `inputs-changed` / `host inode
-    // changed` (image digest + SHA-256 verify the re-extracted rootfs; note that dynamically
-    // linked `/bin/sh` may still observe new host `st_ino` in `fstat`).
-    fs::remove_dir_all(cache.join("patina/images")).expect("clear image cache for replay");
+    // (b) `patina replay` after cache wipe: re-extraction assigns new host inode numbers, so a
+    // guest that stats image files (such as dynamically linked `/bin/sh`) must be classified as
+    // `inputs-changed` (`image was re-extracted`), never falsely blamed as `nondeterministic`.
+    // Move the old cache aside (rather than unlinking) so the host filesystem cannot recycle the
+    // exact same inode numbers onto the re-extracted files.
+    fs::rename(
+        cache.join("patina/images"),
+        cache.join("patina/images-old-replay"),
+    )
+    .expect("move image cache aside for replay");
     let replay2 = tmp.path().join("replay-after-cache-wipe");
     let out = Command::new(patina_bin())
         .env("XDG_CACHE_HOME", &cache)
@@ -373,13 +379,17 @@ fn oci_layout_whiteouts_replay_and_warm_batch_reuse() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !replay2_combined.contains("inputs-changed")
-            && !replay2_combined.contains("host inode changed"),
-        "replay after cache wipe falsely reported inputs-changed:\n{replay2_combined}"
+        !out.status.success(),
+        "replay of /bin/sh after cache wipe should report inputs-changed:\n{replay2_combined}"
     );
     assert!(
-        out.status.success() || replay2_combined.contains("guest: exit 0"),
-        "replay after cache wipe failed to execute guest:\n{replay2_combined}"
+        replay2_combined.contains("inputs-changed")
+            && replay2_combined.contains("image was re-extracted"),
+        "expected inputs-changed (image was re-extracted), got:\n{replay2_combined}"
+    );
+    assert!(
+        !replay2_combined.contains("nondeterministic"),
+        "replay after cache wipe must not blame nondeterminism:\n{replay2_combined}"
     );
 
     // 5. Missing system binary in image must error instead of silently falling back to host.
