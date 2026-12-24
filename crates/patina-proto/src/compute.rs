@@ -14,7 +14,9 @@ use crate::draw::{draw, mix64, Stream};
 /// the thread yields (`REASON_REFILL`). So an instrumented spin-wait hands over by itself in
 /// every gap setting (a spin probe cannot find one: its cell changes every pass), and what one
 /// runtime entry charges stays bounded however the program writes its cell. About 4 ms of
-/// virtual time, and a few ms of CPU time: well before the stall watchdog's first probe.
+/// virtual time; depending on loop-body cost, a segment can still exceed the stall watchdog's
+/// first probe (`PROBE_FIRST_NS`), in which case the probe aborts as soon as it sees the cell
+/// change.
 pub const REFILL: u64 = 1 << 22;
 
 /// `Rec::nr` of a compute point's `Preempt` record (2 is a spin point; 1 is unused): args

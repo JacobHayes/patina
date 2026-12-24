@@ -28,6 +28,13 @@
  *   spinpoints wander MS  the same along a path that never repeats (each pass calls one of two
  *                      functions, picked by a pseudo-random bit): every probe gives up at its
  *                      trace limit (for the cost of such a probe)
+ *   spinpoints prod-loop N  one thread runs N iterations of a heavy register-only loop (runs
+ *                      well past PROBE_FIRST_NS without exhausting REFILL)
+ *   spinpoints dark-after-prod N  producer sets flag=1; main holds the turn through prod-loop N
+ *                      then enters an anonymous RX (dark) flag spin waiting for producer
+ *   spinpoints lone-dark  single thread enters an anonymous RX (dark) endless spin
+ *   spinpoints long-body K N [thread]  N passes of an instrumented loop calling a productive
+ *                      dark (anonymous RX) countdown loop of K iterations (2 insns each)
  * The waiting thread starts spinning before main sets the flag: main waits for it with
  * sched_yield, and once it spins it holds the turn. Prints "done" when the wait ends. */
 #define _GNU_SOURCE
@@ -40,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static volatile int flag, started;
 static volatile unsigned long count;
@@ -163,6 +171,81 @@ static int jit_main(void)
 	return 0;
 }
 
+/* Tiny uninstrumented ("dark") flag spin in anonymous private RX memory:
+ *   void dark_spin(volatile int *p) { while (*p == 0) {} }
+ */
+typedef void (*dark_spin_fn)(volatile int *);
+
+static dark_spin_fn make_dark_spin(void)
+{
+	void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mem == MAP_FAILED) return NULL;
+#if defined(__aarch64__)
+	/* ldr w1, [x0] ; cbz w1, -4 ; ret */
+	static const uint32_t code[] = {0xb9400001u, 0x34ffffe1u, 0xd65f03c0u};
+	memcpy(mem, code, sizeof code);
+	__builtin___clear_cache((char *)mem, (char *)mem + sizeof code);
+#elif defined(__x86_64__)
+	/* mov eax, [rdi] ; test eax, eax ; jz -4 ; ret */
+	static const unsigned char code[] = {0x8b, 0x07, 0x85, 0xc0, 0x74, 0xfa, 0xc3};
+	memcpy(mem, code, sizeof code);
+#else
+#error "unsupported arch"
+#endif
+	if (mprotect(mem, 4096, PROT_READ | PROT_EXEC) != 0) return NULL;
+	return (dark_spin_fn)mem;
+}
+
+/* Productive dark (anonymous private RX) countdown loop of K iterations (2 insns each):
+ *   void dark_count(uint64_t k) { while (--k != 0) {} }
+ */
+typedef void (*dark_count_fn)(uint64_t);
+
+static dark_count_fn make_dark_count(void)
+{
+	void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mem == MAP_FAILED) return NULL;
+#if defined(__aarch64__)
+	/* 1: subs x0, x0, #1 ; b.ne 1b ; ret */
+	static const uint32_t code[] = {0xf1000400u, 0x54ffffe1u, 0xd65f03c0u};
+	memcpy(mem, code, sizeof code);
+	__builtin___clear_cache((char *)mem, (char *)mem + sizeof code);
+#elif defined(__x86_64__)
+	/* 1: sub rdi, 1 ; jne 1b ; ret */
+	static const unsigned char code[] = {0x48, 0x83, 0xef, 0x01, 0x75, 0xfa, 0xc3};
+	memcpy(mem, code, sizeof code);
+#else
+#error "unsupported arch"
+#endif
+	if (mprotect(mem, 4096, PROT_READ | PROT_EXEC) != 0) return NULL;
+	return (dark_count_fn)mem;
+}
+
+static __attribute__((noinline)) uint64_t productive_work(uint64_t iters)
+{
+	uint64_t a = 1, b = 2, c = 3, d = 5;
+	for (uint64_t i = 0; i < iters; i++) {
+#define PROD_STEP \
+		a = a * 6364136223846793005ULL + b; \
+		b = b * 1442695040888963407ULL + c; \
+		c = c ^ (a >> 17) ^ d; \
+		d = d + (b >> 23) + a;
+		PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP
+		PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP
+		PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP
+		PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP PROD_STEP
+#undef PROD_STEP
+	}
+	return a ^ b ^ c ^ d;
+}
+
+static void *set_flag_thread(void *a)
+{
+	(void)a;
+	flag = 1;
+	return NULL;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) return 2;
@@ -205,6 +288,49 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (!strcmp(argv[1], "jit")) return jit_main();
+	if (!strcmp(argv[1], "prod-loop")) {
+		uint64_t iters = argc > 2 ? strtoull(argv[2], NULL, 10) : 1500000ULL;
+		printf("prod-loop %016llx\n", (unsigned long long)productive_work(iters));
+		return 0;
+	}
+	if (!strcmp(argv[1], "dark-after-prod")) {
+		uint64_t iters = argc > 2 ? strtoull(argv[2], NULL, 10) : 2500000ULL;
+		dark_spin_fn spin = make_dark_spin();
+		if (!spin) return 3;
+		flag = 0;
+		pthread_t t;
+		if (pthread_create(&t, NULL, set_flag_thread, NULL) != 0) return 3;
+		uint64_t acc_v = productive_work(iters);
+		spin(&flag);
+		pthread_join(t, NULL);
+		printf("dark-after-prod %016llx\n", (unsigned long long)acc_v);
+		return 0;
+	}
+	if (!strcmp(argv[1], "lone-dark")) {
+		dark_spin_fn spin = make_dark_spin();
+		if (!spin) return 3;
+		struct timespec ts = {0, 995000000};
+		nanosleep(&ts, NULL);
+		flag = 0;
+		spin(&flag);
+		return 0;
+	}
+	if (!strcmp(argv[1], "long-body")) {
+		uint64_t k = argc > 2 ? strtoull(argv[2], NULL, 10) : 12000ULL;
+		uint64_t n = argc > 3 ? strtoull(argv[3], NULL, 10) : 130000ULL;
+		int th_on = argc > 4;
+		dark_count_fn run = make_dark_count();
+		if (!run) return 3;
+		pthread_t t;
+		if (th_on && pthread_create(&t, NULL, set_flag_thread, NULL) != 0) return 3;
+		for (uint64_t i = 0; i < n; i++) {
+			run(k);
+			acc += i;
+		}
+		if (th_on) pthread_join(t, NULL);
+		printf("long-body %lx\n", acc);
+		return 0;
+	}
 	if (!strcmp(argv[1], "count")) mode = 1;
 	else if (!strcmp(argv[1], "memcount")) mode = 2;
 	else if (!strcmp(argv[1], "nested")) mode = 3, inner = argc > 2 ? atoi(argv[2]) : 300;

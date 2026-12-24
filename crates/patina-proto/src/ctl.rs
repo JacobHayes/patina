@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 pub const MAGIC: u64 = 0x7461_705f_6c74_6321; // "!ctl_pat"
 #[cfg(not(feature = "profile"))]
-pub const LAYOUT_VERSION: u64 = 38;
+pub const LAYOUT_VERSION: u64 = 39;
 #[cfg(feature = "profile")]
-pub const LAYOUT_VERSION: u64 = 38 | (1 << 32);
+pub const LAYOUT_VERSION: u64 = 39 | (1 << 32);
 pub const MAX_THREADS: usize = 1024;
 
 /// `Ctl::sup_fast` capability bits published by the supervisor on each `reply`:
@@ -915,6 +915,11 @@ pub struct Slot {
     /// since the supervisor cleared it at the first probe of a stretch of computing): for the
     /// `compute-stall` message only, never in the log.
     pub probe_pc: AtomicU64,
+    /// Monotonic count of spin probes on this slot that aborted because the compute cell
+    /// changed (`patina-rt/src/spin.rs`): read by the stall watchdog so a probe on active
+    /// instrumented code retries after `PROBE_FIRST_NS` instead of backing off 4x. Never in
+    /// the log.
+    pub probe_cell_aborts: AtomicU64,
 }
 
 /// `Slot::clock_flags`: an absolute `CLOCK_REALTIME` deadline, and a timerfd's

@@ -127,7 +127,7 @@ const CTL_FIELDS: &[(usize, usize, &str)] = fields!(Ctl:
     denied, stop_nr, io, faults, insn, timing, sched, compute, debug, settle, sup_fast, io_synced_gen, runnable_pos, futex_bloom, zygote_ready, _zygote_pad,
 );
 
-const SLOT_FIELDS: &[(usize, usize, &str)] = fields!(Slot: go, state, tid, pid, req, rep, vmask, sigpend, siginfo, sched, machine, clock_flags, nofile_hard, probe_pc);
+const SLOT_FIELDS: &[(usize, usize, &str)] = fields!(Slot: go, state, tid, pid, req, rep, vmask, sigpend, siginfo, sched, machine, clock_flags, nofile_hard, probe_pc, probe_cell_aborts);
 
 #[cfg(test)]
 mod tests {
