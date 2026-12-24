@@ -1,0 +1,20 @@
+events:
+  wal.begin:
+    tx: int
+  wal.write:
+    tx: int
+    page: int
+  wal.fsync:
+    tx: int
+  wal.commit:
+    tx: int
+
+rules:
+  - id: commit-requires-fsync
+    always: "wal.commit{@tx:$t} -> once(wal.fsync{@tx:$t})"
+
+  - id: tx-completes-within-deadline
+    always: "wal.begin{@tx:$t} -> within 50ms wal.commit{@tx:$t}"
+
+  - id: saw-commit
+    eventually: "wal.commit{}"

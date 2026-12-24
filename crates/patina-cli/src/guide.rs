@@ -31,6 +31,7 @@ pub const TOPICS: &[Topic] = topics![
     "failures",
     "profiling",
     "sdk",
+    "rules",
     "limits",
     "config",
     "outcomes",

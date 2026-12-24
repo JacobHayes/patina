@@ -327,6 +327,7 @@ fn run_chain_inner(
     let mut net = [0u64; crate::result::NET_FIELDS];
     let mut unix_sockets = 0;
     let mut tmpfs_full = 0;
+    let mut passive_sdk_dropped = 0;
     let mut shadow_bytes = 0;
     let mut sdk = crate::result::SdkReport::default();
     let mut sched = [0u64; proto::ctl::SCHED_FIELDS];
@@ -468,6 +469,7 @@ fn run_chain_inner(
         crate::result::net_add(&mut net, &end.net);
         unix_sockets += end.unix_sockets;
         tmpfs_full += end.tmpfs_full;
+        passive_sdk_dropped += end.passive_sdk_dropped;
         shadow_bytes = shadow_bytes.max(end.shadow_bytes);
         sdk.add(end.sdk);
         // Where the faults began and ended holds for the boots after them.
@@ -582,6 +584,8 @@ fn run_chain_inner(
                         images,
                     },
                     check: None,
+                    rules: None,
+                    passive_sdk_dropped,
                     ok_exit: o.cfg.ok_exit.clone(),
                     rewrite: planner.as_ref().map(|p| crate::result::RewriteReport {
                         images: p.images(),

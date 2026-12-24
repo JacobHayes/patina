@@ -1514,6 +1514,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             if o.cfg.fault_classes.is_empty()
                 && o.cfg.faults.is_empty()
                 && o.cfg.machines.is_empty()
+                && o.cfg.rules.is_none()
             {
                 return crate::launch::LogPolicy::Discard;
             }

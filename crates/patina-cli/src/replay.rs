@@ -86,8 +86,13 @@ pub fn load(rundir: &Path) -> Res<(Config, Program)> {
     }
     let run = read_json(&run_path)?;
     same_build(&run, &run_path)?;
-    let cfg: Config = serde_json::from_value(run["config"].clone())
+    let mut cfg: Config = serde_json::from_value(run["config"].clone())
         .map_err(|e| format!("{}: config: {e}", run_path.display()))?;
+    if cfg.rules.is_some() {
+        if let Some(saved) = crate::rules::snapshotted_manifest(rundir) {
+            cfg.rules = Some(saved);
+        }
+    }
     let program: Program = serde_json::from_value(run["program"].clone())
         .map_err(|e| format!("{}: program: {e}", run_path.display()))?;
     let machines: Vec<Program> = match run.get("machine_programs") {

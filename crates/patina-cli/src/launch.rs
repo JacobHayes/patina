@@ -675,6 +675,9 @@ pub fn run_one_profiled(
         return Err(format!("{} already holds a run", out.display()));
     }
     crate::result::write_json(&out.join("run.json"), &crate::result::run_json(o)?)?;
+    if let Some(rules_path) = &o.cfg.rules {
+        crate::rules::snapshot_manifest(rules_path, out)?;
+    }
     let t_dir1 = crate::profile::stamp();
     if prof {
         pre_spans.push(crate::profile::Span::new(
@@ -700,6 +703,8 @@ pub fn run_one_profiled(
         crate::result::write_json(&out.join("result.json"), &r)?;
         Ok(r)
     };
+    // Evaluate temporal/safety rules (`--rules` or inline guest registrations) over recorded logs.
+    end.rules = crate::rules::evaluate(o.cfg.rules.as_deref(), out, end.passive_sdk_dropped)?;
     // With a checker, an ok run is written pending until it answers.
     let ok = crate::result::classified(&end).outcome == crate::outcome::Outcome::Ok;
     if o.cfg.check.is_some() {
@@ -772,6 +777,9 @@ pub fn run_one_with_batch_worker(
         return Err(format!("{} already holds a run", out.display()));
     }
     crate::result::write_json(&out.join("run.json"), &crate::result::run_json(o)?)?;
+    if let Some(rules_path) = &o.cfg.rules {
+        crate::rules::snapshot_manifest(rules_path, out)?;
+    }
     let mut end = crate::launcher::boots::run_chain_with_batch_worker(
         o,
         Some(out),
@@ -788,6 +796,25 @@ pub fn run_one_with_batch_worker(
         crate::result::write_json(&out.join("result.json"), &r)?;
         Ok(r)
     };
+    // Evaluate temporal/safety rules (`--rules` or inline guest registrations) over recorded logs.
+    if o.cfg.rules.is_some() || !end.sdk.sites.is_empty() || end.passive_sdk_dropped > 0 {
+        let compiled = crate::rules::compile(o.cfg.rules.as_deref())?;
+        if end.boots <= 1
+            && matches!(
+                bw.log_policy(),
+                LogPolicy::MemfdLazy { .. } | LogPolicy::MemfdCut { .. }
+            )
+            && !bw.boundary_log().is_empty()
+        {
+            end.rules = crate::rules::evaluate_compiled_mem(
+                &compiled,
+                &[bw.boundary_log()],
+                end.passive_sdk_dropped,
+            )?;
+        } else {
+            end.rules = crate::rules::evaluate_compiled(&compiled, out, end.passive_sdk_dropped)?;
+        }
+    }
     let ok = crate::result::classified(&end).outcome == crate::outcome::Outcome::Ok;
     if let LogPolicy::MemfdLazy { cut_over, cut_keep } = bw.log_policy() {
         let defect = end.self_check.as_ref().is_some_and(Result::is_err);
@@ -883,6 +910,8 @@ pub struct BootEnd {
     pub unix_sockets: u64,
     /// File calls a full sandbox tmpfs answered `ENOSPC`.
     pub tmpfs_full: u64,
+    /// Passive SDK rule events/registrations dropped when the boundary log reached `LOG_MAX`.
+    pub passive_sdk_dropped: u64,
     /// The most bytes the shadow store held.
     pub shadow_bytes: u64,
     /// The SDK's site table.
@@ -3136,6 +3165,7 @@ fn run_boot_inner(
         net: crate::result::net_read(unsafe { &proto::wire::WireTab::at(ctl_ptr).counters }),
         unix_sockets: ctl.stats.unix_sockets_sent.load(Relaxed),
         tmpfs_full: ctl.stats.tmpfs_full.load(Relaxed),
+        passive_sdk_dropped: ctl.stats.passive_sdk_dropped.load(Relaxed),
         shadow_bytes: unsafe { proto::oplog::Dur::at(ctl_ptr).shadows.peak },
         sdk: crate::result::SdkReport::read(unsafe { proto::sdk::SdkTab::at(ctl_ptr) }),
         fault_after_seq: ctl.faults.cfg.fault_after_seq,
