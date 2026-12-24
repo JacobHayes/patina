@@ -64,7 +64,7 @@ a profile for the paths they run from (`patina doctor` prints it); a copy run fr
   repetitions go in `area` or `release` (or run fuller there: scripts see `CHECK_TIER`). A new
   quick script states its expected time on the arm64 runner in its header.
 - **The gate is `mise run check`**: fmt, release-profile clippy `-D warnings`, `tests/lint.py`,
-  `./check quick`; CI runs it on x86_64 (`check`) and arm64 (`check-arm64`). **Land with
+  `./check quick`; CI runs it on x86_64 (`check-x86_64`) and arm64 (`check-arm64`). **Land with
   `scripts/land BRANCH`** (`--dry-run` first; supports both `jj` and `git`): it rebases, runs the
   gate, pushes BRANCH, needs both jobs green on the first attempt, fast-forwards `main` and
   deletes BRANCH. Never move `main` by hand.

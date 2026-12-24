@@ -1,7 +1,7 @@
 name: CI
 
 # Every push and pull request runs the landing gate: `mise run check` (format, clippy, then
-# `./check quick`), on an x86_64 runner (`check`) and with the same steps on an arm64 runner
+# `./check quick`), on an x86_64 runner (`check-x86_64`) and with the same steps on an arm64 runner
 # (`check-arm64`), where `./check` skips the scripts marked `arch=x86_64` (tests/run.py). Both
 # must be green to land.
 on:
@@ -32,7 +32,7 @@ env:
   PATINA_CHECK_DIR: ${{ github.workspace }}-check
 
 jobs:
-  check:
+  check-x86_64:
     # Pinned: the sandbox setup below is for 24.04, which restricts unprivileged user namespaces
     # (the sysctl lifts that for the job). ubuntu-22.04's kernel is too old.
     runs-on: ubuntu-24.04
@@ -48,7 +48,7 @@ jobs:
       - uses: ./.github/actions/setup-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml') }}
+          shared-key: check-x86_64-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml') }}
           save-if: ${{ github.event_name == 'push' }}
       # The host facts and every requirement, with the fix for any that is missing.
       - name: patina doctor
@@ -82,11 +82,11 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: check-runs
+          name: check-x86_64-runs
           path: ${{ env.PATINA_CHECK_DIR }}/runs
           retention-days: 7
 
-  # The steps of `check`, on arm64.
+  # The steps of `check-x86_64`, on arm64.
   check-arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15

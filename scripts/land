@@ -13,7 +13,7 @@
 # A re-run job is refused: a flaky test is a defect to fix (AGENTS.md). --accept-rerun REASON
 # lands anyway and prints REASON with the result. --dry-run checks and shows the plan only.
 set -euo pipefail; shopt -s inherit_errexit
-REQUIRED="check check-arm64"
+REQUIRED="check-x86_64 check-arm64"
 die() { echo "land: refused: $*" >&2; exit 1; }
 say() { echo "land: $*"; }
 dry=0 accept="" rev=""
