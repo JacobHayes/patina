@@ -181,7 +181,7 @@ framing, plus built-in coverage and comparison feedback:
 | `--ipc unix:PATH` | listen on a Unix domain socket instead of stdio |
 | `--ipc-format ndjson\|bin`, `--binary` | wire format (`--binary` is shorthand for `--ipc-format bin`) |
 | `--coverage=new\|full\|off`, `--no-coverage` | edge coverage per response (default `new`: only edges unseen in the virgin map) |
-| `--shared-virgin` | share one atomic virgin coverage map across all `-j N` workers |
+| `--shared-virgin`, `--no-shared-virgin` | share one atomic virgin coverage map across `-j N` workers (on by default when `-j > 1` and `--coverage=new`) |
 | `--cmplog`, `--no-cmplog` | capture runtime comparison operands in `cmplog_tokens` (on by default) |
 | `--lean-log` | omit path strings in ephemeral runs |
 

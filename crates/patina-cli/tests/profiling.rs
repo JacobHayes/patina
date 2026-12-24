@@ -431,6 +431,87 @@ fn profiling_suite_end_to_end() {
         "batch --coverage must report identical edge_hashes"
     );
 
+    // `patina batch -j 4` defaults `--shared-virgin` to on when `--coverage=new`:
+    // across 12 identical runs, each unique edge hash must be emitted exactly once.
+    let expected_unique = b_val["coverage"]["edge_hashes"].as_array().unwrap().len();
+    let mut batch_sv = Command::new(patina_bin())
+        .args(["batch", "-j", "4", "--", guest_s, "alpha"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parallel batch");
+    {
+        let mut stdin = batch_sv.stdin.take().unwrap();
+        for id in 1..=12 {
+            writeln!(stdin, r#"{{"id": {id}, "seed": 31}}"#).unwrap();
+        }
+    }
+    let bsv_out = batch_sv.wait_with_output().expect("parallel batch output");
+    assert!(
+        bsv_out.status.success(),
+        "batch -j 4 failed: {}",
+        String::from_utf8_lossy(&bsv_out.stderr)
+    );
+    let mut sv_seen = std::collections::HashSet::new();
+    let mut sv_emitted = 0usize;
+    for line in String::from_utf8_lossy(&bsv_out.stdout).lines() {
+        let v: Value = serde_json::from_str(line).expect("parallel batch ndjson");
+        assert_eq!(v["outcome"], "ok");
+        for h in v["coverage"]["edge_hashes"].as_array().unwrap() {
+            sv_emitted += 1;
+            assert!(
+                sv_seen.insert(h.as_u64().unwrap()),
+                "duplicate edge hash emitted with default -j 4 shared virgin"
+            );
+        }
+    }
+    assert_eq!(
+        sv_emitted, expected_unique,
+        "default -j 4 shared virgin must emit each unique edge hash once"
+    );
+
+    // `--no-shared-virgin` opts out to per-worker virgin maps.
+    let mut batch_nosv = Command::new(patina_bin())
+        .args([
+            "batch",
+            "-j",
+            "4",
+            "--no-shared-virgin",
+            "--",
+            guest_s,
+            "alpha",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --no-shared-virgin batch");
+    {
+        let mut stdin = batch_nosv.stdin.take().unwrap();
+        for id in 1..=12 {
+            writeln!(stdin, r#"{{"id": {id}, "seed": 31}}"#).unwrap();
+        }
+    }
+    let bnosv_out = batch_nosv
+        .wait_with_output()
+        .expect("--no-shared-virgin batch output");
+    assert!(
+        bnosv_out.status.success(),
+        "batch -j 4 --no-shared-virgin failed: {}",
+        String::from_utf8_lossy(&bnosv_out.stderr)
+    );
+    let mut nosv_emitted = 0usize;
+    for line in String::from_utf8_lossy(&bnosv_out.stdout).lines() {
+        let v: Value = serde_json::from_str(line).expect("no-shared-virgin batch ndjson");
+        assert_eq!(v["outcome"], "ok");
+        nosv_emitted += v["coverage"]["edge_hashes"].as_array().unwrap().len();
+    }
+    assert!(
+        nosv_emitted >= expected_unique,
+        "--no-shared-virgin must still report at least one copy of all unique edges"
+    );
+
     // ------------------------------------------------------------------------
     // 4. Sweep HTML dashboard & `--serve` local HTTP server
     // ------------------------------------------------------------------------

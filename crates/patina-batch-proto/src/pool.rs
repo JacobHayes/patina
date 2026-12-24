@@ -22,6 +22,7 @@ pub struct BatchPoolConfig {
     /// Optional Unix domain socket path (`--ipc unix:<path>`); when `None`, uses stdio pipes.
     pub unix_socket: Option<PathBuf>,
     /// Share one 1 MiB atomic virgin-map `memfd` across all `-j N` workers (`--shared-virgin`).
+    /// Defaults to `true` (matching `patina batch`'s default when `-j > 1` and `--coverage=new`).
     pub shared_virgin: bool,
     /// Extra flags passed to `patina batch` before `--` (e.g. `--coverage=new`,
     /// `--sdk-always=record`, `--lean-log`, `--faults ...`).
@@ -39,7 +40,7 @@ impl Default for BatchPoolConfig {
             jobs: 1,
             format: WireFormat::Binary,
             unix_socket: None,
-            shared_virgin: false,
+            shared_virgin: true,
             batch_args: Vec::new(),
             cmd: Vec::new(),
             env: Vec::new(),
@@ -125,8 +126,18 @@ impl BatchPool {
             let _ = std::fs::remove_file(sock);
             cmd.arg("--ipc").arg(format!("unix:{}", sock.display()));
         }
-        if cfg.shared_virgin {
-            cmd.arg("--shared-virgin");
+        let has_explicit_sv = cfg
+            .batch_args
+            .iter()
+            .any(|a| a == "--shared-virgin" || a == "--no-shared-virgin");
+        if !has_explicit_sv {
+            if cfg.shared_virgin {
+                if cfg.jobs > 1 {
+                    cmd.arg("--shared-virgin");
+                }
+            } else {
+                cmd.arg("--no-shared-virgin");
+            }
         }
         cmd.args(&cfg.batch_args);
         if !cfg.cmd.is_empty() {
@@ -559,5 +570,12 @@ mod tests {
             us_per_rt < 250.0,
             "binary IPC too slow in debug: {us_per_rt:.2} us/exec"
         );
+    }
+
+    #[test]
+    fn batch_pool_config_defaults_shared_virgin_on() {
+        let cfg = BatchPoolConfig::default();
+        assert!(cfg.shared_virgin);
+        assert_eq!(cfg.jobs, 1);
     }
 }
