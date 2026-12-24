@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 pub const MAGIC: u64 = 0x7461_705f_6c74_6321; // "!ctl_pat"
 #[cfg(not(feature = "profile"))]
-pub const LAYOUT_VERSION: u64 = 40;
+pub const LAYOUT_VERSION: u64 = 41;
 #[cfg(feature = "profile")]
-pub const LAYOUT_VERSION: u64 = 40 | (1 << 32);
+pub const LAYOUT_VERSION: u64 = 41 | (1 << 32);
 pub const MAX_THREADS: usize = 1024;
 
 /// `Ctl::sup_fast` capability bits published by the supervisor on each `reply`:
@@ -491,6 +491,9 @@ pub struct InsnCtl {
     pub reused_mappings: AtomicU64,
     /// Sites that could not be recorded because the side table was full (also rejected).
     pub table_full: AtomicU64,
+    /// `mmap`/`mprotect` events that created or changed an executable mapping with both
+    /// `PROT_WRITE` and `PROT_EXEC` (RWX / JIT).
+    pub rwx_exec_mappings: AtomicU64,
 }
 
 /// Indexes of `InsnCtl::emulated`, and their names in `result.json`.

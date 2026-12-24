@@ -54,8 +54,17 @@ requiring debug information or ELF symbols. Additional starts are reported as
 
 - **Code made at run time** (JIT output: V8, the JVM) and code the rewriter cannot see as code
   get no points: threads switch there only at system calls and spin hints. A thread computing
-  there for 20 ms without either is checked for spinning, and yields if it is. `patina run`
-  prints a `load-time points:` line naming what went without points.
+  there for 20 ms without either is checked for spinning, and yields if it is. `patina run` and
+  `patina sweep` print a `load-time points:` line naming files, mappings or large unreached
+  `.text` regions that went without points, and a `host-dependence:` line when potential
+  host-dependent gaps remain (such as unpatched `cpuid` byte-pattern candidates in dark code,
+  or unscanned/RWX executable `mmap`/`mprotect` mapping events), along with a suggested
+  `patina verify --vary` check. Every run records the full machine-readable breakdown under
+  `result.json`'s `instrumentation` (`scheduling`, `host_dependence`, `verification`), and
+  `report.json` surfaces any gap even if it affected a single seed. Timestamp-counter reads
+  (`rdtsc`/`rdtscp` on x86_64, `cntvct_el0` on arm64) are hardware-trapped everywhere, including
+  in dark and JIT code; `cpuid_unpatched` is an upper bound on byte patterns left in dark or
+  tainted code, not proof that an instruction ran.
 - **Weak memory**: one thread runs at a time, so a store another CPU sees late never happens, and
   a locked read-modify-write is never split.
 - **A seed belongs to its binaries**: the same seed is the same run only with the same program

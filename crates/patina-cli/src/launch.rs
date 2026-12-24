@@ -912,6 +912,7 @@ pub fn run_one_with_batch_worker(
     if let Some(rules_path) = &o.cfg.rules {
         crate::rules::snapshot_manifest(rules_path, out)?;
     }
+    bw.last_used_zygote = false;
     let mut end = crate::launcher::boots::run_chain_with_batch_worker(
         o,
         Some(out),
@@ -1868,6 +1869,7 @@ pub struct BatchWorker {
     restore_fd: Option<OwnedFd>,
     scan_cache: Box<proto::ctl::ScanTab>,
     scan_cache_flags: Option<(u64, u64)>,
+    last_used_zygote: bool,
 }
 
 // SAFETY: `BatchWorker` exclusively owns its `MAP_SHARED` mappings and file descriptors.
@@ -1907,7 +1909,14 @@ impl BatchWorker {
             restore_fd: None,
             scan_cache: alloc_empty_scan_tab(),
             scan_cache_flags: None,
+            last_used_zygote: false,
         }
+    }
+
+    /// Whether the most recent `run_one_with_batch_worker` call actually executed at least one
+    /// boot through the post-loader zygote fast path.
+    pub fn last_used_zygote(&self) -> bool {
+        self.last_used_zygote
     }
 
     /// Slice of the last ephemeral boot's `boundary.log` (`&[u8]` up to `log_len`), mapped
@@ -2600,11 +2609,15 @@ fn run_boot_inner(
         None
     };
 
-    // Split `bw` into independent borrows of `sandbox` and `broker` when present so we can hold
-    // both simultaneously across dispatch and execution.
-    let (worker_slot, broker_slot) = match bw.as_deref_mut() {
-        Some(w) => (Some(&mut w.sandbox), Some(&mut w.broker)),
-        None => (legacy_worker, None),
+    // Split `bw` into independent borrows of `sandbox`, `broker`, and `last_used_zygote` when
+    // present so we can hold them simultaneously across dispatch and execution.
+    let (worker_slot, broker_slot, used_zygote_slot) = match bw.as_deref_mut() {
+        Some(w) => (
+            Some(&mut w.sandbox),
+            Some(&mut w.broker),
+            Some(&mut w.last_used_zygote),
+        ),
+        None => (legacy_worker, None, None),
     };
 
     // Reuse an already-started worker's `copies` list without rebuilding `Layout` (avoids cloning
@@ -2840,13 +2853,18 @@ fn run_boot_inner(
                 .as_ref()
                 .ok_or_else(|| "sandbox worker missing".to_string())
                 .and_then(|w| w.finish());
-            let (code, dirty) = match finish_res {
+            let (code, dirty, used_zygote) = match finish_res {
                 Ok(v) => v,
                 Err(_) => {
                     *slot = None;
-                    (1, true)
+                    (1, true, false)
                 }
             };
+            if used_zygote {
+                if let Some(flag) = used_zygote_slot {
+                    *flag = true;
+                }
+            }
             if dirty || waited == Waited::Terminated {
                 *slot = None;
             }

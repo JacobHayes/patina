@@ -239,11 +239,18 @@ pub fn replay_into(
         Some(c) => {
             result = result_json(&end, &c);
             result["signature"] = crate::signature::of(&result, &out);
-            write_json(&out.join("result.json"), &result)?;
             c
         }
         None => mine,
     };
+    if let Some(ver) = result["instrumentation"]["verification"].as_object_mut() {
+        ver.insert("level".into(), serde_json::json!("replay"));
+        ver.insert(
+            "matched".into(),
+            serde_json::json!(classified.outcome != Outcome::Nondeterministic),
+        );
+    }
+    write_json(&out.join("result.json"), &result)?;
     Ok(Replayed {
         classified,
         own,

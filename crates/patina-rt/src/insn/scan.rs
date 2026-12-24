@@ -259,6 +259,9 @@ pub fn on_mmap(a: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) {
     if prot & PROT_EXEC == 0 {
         return;
     }
+    if prot & PROT_WRITE != 0 {
+        bump(&ctl().insn.rwx_exec_mappings, 1);
+    }
     if flags & MAP_ANONYMOUS != 0 {
         bump(&ctl().insn.unscanned_exec_mappings, 1);
         return;
@@ -286,6 +289,9 @@ pub fn on_mmap(a: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) {
 /// `mprotect` succeeded and made `[a, a + len)` executable: classify the range by the kernel's
 /// own map (anonymous and shared memory are counted, private file mappings are scanned).
 pub fn on_mprotect_exec(a: u64, len: u64, prot: u64) {
+    if prot & PROT_WRITE != 0 {
+        bump(&ctl().insn.rwx_exec_mappings, 1);
+    }
     let mut buf = [0u8; 32768];
     let n = crate::loader::read_file(b"/proc/self/maps\0", &mut buf);
     let end = a.saturating_add(len);
