@@ -626,7 +626,7 @@ pub const FLAGS: &[Flag] = &[
         &[Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary],
     ),
     many(
-        "--rules",
+        "--require",
         "LABEL",
         "SDK label pattern in scope (others may stay unmet)",
         &[Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary],
@@ -635,7 +635,7 @@ pub const FLAGS: &[Flag] = &[
         "--target",
         "NAME",
         "none",
-        "named [sweep.NAME] scope in patina.toml (also --suite)",
+        "named [sweep.NAME] scope in patina.toml",
         &[Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary],
     ),
     flag(
@@ -984,14 +984,9 @@ pub fn parse(cmd: Cmd, args: &[String]) -> Res<Args> {
             out.positional.push(a.clone());
             continue;
         }
-        let (raw_name, inline) = match a.split_once('=') {
+        let (name, inline) = match a.split_once('=') {
             Some((n, v)) => (n, Some(v.to_string())),
             None => (a.as_str(), None),
-        };
-        let name = if raw_name == "--suite" {
-            "--target"
-        } else {
-            raw_name
         };
         let f = match find_flag(name) {
             Some(f) if f.cmds.contains(&cmd) => f,
@@ -1375,22 +1370,19 @@ mod tests {
     }
 
     #[test]
-    fn target_suite_alias_and_rules_flags() {
+    fn target_and_require_flags() {
         for cmd in [Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary] {
             let a = parse(
                 cmd,
-                &v(&["--target", "svc", "--rules", "a-*", "--rules", "b-*"]),
+                &v(&["--target", "svc", "--require", "a-*", "--require", "b-*"]),
             )
             .unwrap();
             assert_eq!(a.last("--target"), Some("svc"));
-            assert_eq!(a.all("--rules"), &["a-*".to_string(), "b-*".to_string()]);
-            let b = parse(cmd, &v(&["--suite", "svc"])).unwrap();
-            assert_eq!(b.last("--target"), Some("svc"));
-            let c = parse(cmd, &v(&["--suite=sandbox"])).unwrap();
-            assert_eq!(c.last("--target"), Some("sandbox"));
+            assert_eq!(a.all("--require"), &["a-*".to_string(), "b-*".to_string()]);
+            let b = parse(cmd, &v(&["--target=sandbox"])).unwrap();
+            assert_eq!(b.last("--target"), Some("sandbox"));
         }
         assert!(parse(Cmd::Run, &v(&["--target", "svc"])).is_err());
-        assert!(parse(Cmd::Run, &v(&["--suite", "svc"])).is_err());
-        assert!(parse(Cmd::Run, &v(&["--rules", "a-*"])).is_err());
+        assert!(parse(Cmd::Run, &v(&["--require", "a-*"])).is_err());
     }
 }

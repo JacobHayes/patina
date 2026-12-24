@@ -48,7 +48,7 @@ const OWN: [&str; 14] = [
     "--max-findings",
     "--budget",
     "--allow-unmet",
-    "--rules",
+    "--require",
     "--target",
     "--known",
     "--out",
@@ -118,7 +118,6 @@ fn identity(
     let mut c = cfg.clone();
     c.seed = 0;
     c.allow_unmet.clear();
-    c.rules.clear();
     c.check = None;
     c.case = None;
     Ok(serde_json::json!({
@@ -888,7 +887,7 @@ pub const KEEP_PER_GROUP: usize = 3;
 /// Prune every run of a group but its first `KEEP_PER_GROUP` (a run whose self-check failed
 /// keeps its logs: they show Patina's defect).
 fn thin(runs: &[report::Run], known: Option<&report::Known>) {
-    let (v, _) = report::build(runs, &[], known, None, "");
+    let (v, _) = report::build(runs, &crate::config::SweepScope::default(), known, None, "");
     let by_dir: std::collections::HashMap<&Path, &report::Run> =
         runs.iter().map(|r| (r.dir.as_path(), r)).collect();
     for g in v["groups"].as_array().into_iter().flatten() {
@@ -1087,6 +1086,20 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         .map(report::Known::read)
         .transpose()
         .map_err(error)?;
+    let mut allow_unmet = cfg.allow_unmet.clone();
+    allow_unmet.extend(a.all("--allow-unmet").iter().cloned());
+    let sweep_scope = crate::config::SweepScope {
+        target: cfg.sweep_target.clone(),
+        allow_unmet,
+        require: if cfg.require_set {
+            Some(cfg.require.clone())
+        } else {
+            None
+        },
+        known: known_file
+            .as_ref()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())),
+    };
     let budget = a.num::<u64>("--budget").map_err(error)?;
     let cmd_of = |case: Option<usize>| -> Vec<String> {
         match (case, &cases) {
@@ -1226,14 +1239,17 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     // to the children run): recorded for the report.
     let mut recorded = ident.clone();
     recorded["crash_points_max"] = serde_json::json!(branch_max);
-    if let Some(t) = &cfg.sweep_target {
+    if let Some(t) = &sweep_scope.target {
         recorded["target"] = serde_json::json!(t);
     }
-    if !cfg.allow_unmet.is_empty() {
-        recorded["allow_unmet"] = serde_json::json!(&cfg.allow_unmet);
+    if !sweep_scope.allow_unmet.is_empty() {
+        recorded["allow_unmet"] = serde_json::json!(&sweep_scope.allow_unmet);
     }
-    if cfg.rules_set {
-        recorded["rules"] = serde_json::json!(&cfg.rules);
+    if let Some(req) = &sweep_scope.require {
+        recorded["require"] = serde_json::json!(req);
+    }
+    if let Some(k) = &sweep_scope.known {
+        recorded["known"] = serde_json::json!(k.display().to_string());
     }
     write_json(&out.join(SWEEP_FILE), &recorded).map_err(error)?;
 
@@ -1907,7 +1923,13 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     // Replay the first seed of each finding once.
     let runs = report::collect(std::slice::from_ref(&out)).map_err(error)?;
     if !interrupted {
-        let (v, _) = report::build(&runs, &[], known.as_ref(), None, "");
+        let (v, _) = report::build(
+            &runs,
+            &crate::config::SweepScope::default(),
+            known.as_ref(),
+            None,
+            "",
+        );
         let mut replays = vec![];
         for g in v["groups"].as_array().unwrap() {
             let finding = Outcome::ALL
@@ -1961,33 +1983,14 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         lowered_to: Some(st.width).filter(|w| *w != width),
         stopped: st.stopped.clone(),
     };
-    let mut again = "patina inspect summary --group N".to_string();
-    if let Some(c) = a.last("--config") {
-        again.push_str(&format!(" --config {}", report::quote(c)));
-    }
-    if let Some(t) = &cfg.sweep_target {
-        again.push_str(&format!(" --target {}", report::quote(t)));
-    }
-    if let Some(k) = &known_file {
-        again.push_str(&format!(
-            " --known {}",
-            report::quote(&k.display().to_string())
-        ));
-    }
-    again.push_str(&format!(" {}", report::quote(&out.display().to_string())));
-    let mut allow_unmet = cfg.allow_unmet.clone();
-    allow_unmet.extend(a.all("--allow-unmet").iter().cloned());
-    let sweep_scope = crate::config::SweepScope {
-        target: cfg.sweep_target.clone(),
-        allow_unmet,
-        rules: if cfg.rules_set {
-            Some(cfg.rules.clone())
-        } else {
-            None
-        },
-        known: known_file.clone(),
-    };
-    let (v, text) = report::build_scoped(&runs, &sweep_scope, known.as_ref(), Some(head), &again);
+    let again = report::again_cmd(
+        a.last("--config"),
+        &sweep_scope,
+        a.all("--allow-unmet"),
+        a.all("--require"),
+        &[out.display().to_string()],
+    );
+    let (v, text) = report::build(&runs, &sweep_scope, known.as_ref(), Some(head), &again);
     write_json(&out.join("report.json"), &v).map_err(error)?;
     if a.json() {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());

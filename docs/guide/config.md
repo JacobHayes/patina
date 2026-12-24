@@ -50,14 +50,14 @@ fsync-error-permille = 0
 |---|---|---|---|
 | `known` | `"FILE"` | none | as `--known` |
 | `allow-unmet` | `["LABEL", ...]` | none | as `--allow-unmet` |
-| `rules` | `["LABEL", ...]` | all | as `--rules`: SDK label patterns in scope; unmet labels outside them are not vacuous |
+| `require` | `["LABEL", ...]` | all | as `--require`: SDK label patterns in scope; unmet labels outside them are not vacuous |
 | `crash-pairs` | `K` | off | with `--crash-points` and machines: crash a second machine at each of its next K points after a first crash |
 
 | `[sweep.NAME]` | Value | Default | Sets |
 |---|---|---|---|
 | `known` | `"FILE"` | the sweep's | known findings file for `--target NAME` |
 | `allow-unmet` | `["LABEL", ...]` | none | added to `[sweep] allow-unmet` for `--target NAME` |
-| `rules` | `["LABEL", ...]` | the sweep's | SDK label patterns in scope for `--target NAME` (replaces `[sweep] rules`) |
+| `require` | `["LABEL", ...]` | the sweep's | SDK label patterns in scope for `--target NAME` (replaces `[sweep] require`) |
 
 | `[machine.NAME]` | Value | Default | Sets |
 |---|---|---|---|
@@ -75,7 +75,10 @@ fsync-error-permille = 0
 
 `[sweep.NAME]` scopes `[sweep]` for a named target or suite selected with `--target NAME` on
 `patina sweep`, `patina inspect summary`, or `patina recheck`. Its `allow-unmet` extends `[sweep]
-allow-unmet`; its `rules` and `known` override `[sweep]`'s.
+allow-unmet`; its `require` and `known` override `[sweep]`'s. `require` covers SDK labels only
+(fault classes and checks are still enforced unless in `allow-unmet`), and any `require` pattern
+that matches no declared SDK label makes the sweep vacuous. Passing `--config` without `--target`
+to `patina inspect summary` or `patina recheck` ignores any target recorded in `sweep.json`.
 
 `[machine.main]` takes every `[machine.NAME]` key but `count`; its `restart` is `crash` only, and
 its `ok-exit` is `[run] ok-exit` (give one of the two). The seed's faults act on every machine,

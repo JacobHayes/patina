@@ -1,25 +1,33 @@
-# 15. Per-target / per-suite rule scoping ([sweep.<target>], --target / --suite, --rules):
+# 15. Per-target / per-suite rule scoping ([sweep.<target>], --target, --require):
 #     multi-binary repos enforce 100% reachability for each target's own rule subset without
 #     globally suppressing assertions exercised by another binary.
-#@ tier=quick budget=15
+#@ tier=quick budget=20
 . "$(dirname "$0")/lib.inc"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 d=$RUNS/targets
 mkdir -p "$d"
+
+cat >"$d/known.txt" <<'EOF'
+known-exit failure exit: exit 7
+EOF
 
 cat >"$d/patina.toml" <<'EOF'
 [sweep]
 allow-unmet = ["lib-*"]
 
 [sweep.service]
-rules = ["service-*", "shared-*"]
+require = ["service-*", "shared-*"]
 
 [sweep.sandbox]
 allow-unmet = ["service-*"]
+
+[sweep.known-fail]
+require = ["shared-*"]
+known = "known.txt"
 EOF
 
-# Helper script simulating a shared ruleset across two binaries (`service` and `sandbox`) plus a
-# regressed `service-broken` binary that drops `service-sync`.
+# Helper script simulating a shared ruleset across two binaries (`service` and `sandbox`), a
+# regressed `broken` binary that drops `service-sync`, and a `fail` binary with a known exit.
 cat >"$d/sim.py" <<'PY'
 import sys
 sys.path.insert(0, "/sdk")
@@ -30,6 +38,8 @@ patina.Sometimes("lib-rare").check(False)
 patina.Sometimes("shared-codec").check(True)
 patina.Sometimes("service-sync").check(mode == "service")
 patina.Sometimes("sandbox-seccomp").check(mode == "sandbox")
+if mode == "fail":
+    sys.exit(7)
 PY
 
 # 1. `service` target: passes with 100% reachability for service-* and shared-* while
@@ -45,18 +55,18 @@ import json, sys
 r = json.load(open(sys.argv[1]))
 assert r["vacuous"] is False, r
 assert r["sdk"]["sometimes_never_held"] == [], r["sdk"]
-assert r["out_of_scope_unmet"] == ["sandbox-seccomp", "lib-rare"] or set(r["out_of_scope_unmet"]) == {"sandbox-seccomp", "lib-rare"}, r
+assert set(r["out_of_scope_unmet"]) == {"sandbox-seccomp", "lib-rare"}, r
 PY
 
-# 2. `sandbox` target via `--suite` alias: uses per-target allow-unmet merged with global [sweep].
+# 2. `sandbox` target: uses per-target allow-unmet merged with global [sweep].
 st=0
-timeout 60 "$PATINA" sweep --config "$d/patina.toml" --suite sandbox --seeds 1..2 -j 2 \
+timeout 60 "$PATINA" sweep --config "$d/patina.toml" --target sandbox --seeds 1..2 -j 2 \
     --mount "$root/sdk/python:/sdk" --mount "$d:/app" --out "$d/out-sandbox" \
     -- /usr/bin/python3 -I /app/sim.py sandbox >"$d/sandbox.txt" 2>&1 || st=$?
 [ "$st" = 0 ] || die "sandbox sweep: exit $st: $(tail -5 "$d/sandbox.txt")"
 [ "$(field "$d/out-sandbox/report.json" target)" = "sandbox" ] || die "sandbox target missing in report.json"
 
-# 3. Regression in `service` (`service-sync` unmet): caught as vacuous (exit 2)!
+# 3. Regression in `service` (`service-sync` unmet): caught as vacuous (exit 2).
 st=0
 timeout 60 "$PATINA" sweep --config "$d/patina.toml" --target service --seeds 1..2 -j 2 \
     --mount "$root/sdk/python:/sdk" --mount "$d:/app" --out "$d/out-broken" \
@@ -69,13 +79,56 @@ assert r["vacuous"] is True, r
 assert r["sdk"]["sometimes_never_held"] == ["service-sync"], r["sdk"]
 PY
 
-# 4. `patina inspect summary` without --target inherits recorded scope from sweep.json.
+# 4. Unmatched `--require` pattern (typo) MUST fail as vacuous, even alongside a met pattern.
 st=0
-"$PATINA" inspect summary --format json "$d/out-service" >"$d/sum-inherited.json" 2>&1 || st=$?
-[ "$st" = 0 ] || die "inspect summary inherited scope: exit $st"
-[ "$(field "$d/sum-inherited.json" target)" = "service" ] || die "inherited target missing"
+"$PATINA" inspect summary --require 'shared-*' --require 'servce-*' --format json "$d/out-broken" >"$d/sum-typo.json" 2>&1 || st=$?
+[ "$st" = "$(exit_of vacuous)" ] || die "unmatched --require: expected vacuous, got exit $st"
+python3 -I - "$d/sum-typo.json" <<'PY' || die "unmatched --require report mismatch"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["vacuous"] is True, r
+assert r["require_unmatched"] == ["servce-*"], r
+PY
 
-# 5. `patina inspect summary` with another target catches sandbox-seccomp unmet in service runs.
+# 5. Scope inheritance via owning sweep.json: single dir, seed-1 subdir, and two dirs of one target.
+cp -a "$d/out-service" "$d/out-service-copy"
+for args in "$d/out-service" "$d/out-service/seed-1"; do
+    st=0
+    "$PATINA" inspect summary --format json "$args" >"$d/sum-inh.json" 2>&1 || st=$?
+    [ "$st" = 0 ] || die "inspect summary inherited ($args): exit $st"
+    [ "$(field "$d/sum-inh.json" target)" = "service" ] || die "inherited target missing ($args)"
+done
+st=0
+"$PATINA" inspect summary --format json "$d/out-service" "$d/out-service-copy" >"$d/sum-two.json" 2>&1 || st=$?
+[ "$st" = 0 ] || die "inspect summary two dirs of same target: exit $st"
+
+# 6. Two dirs with differing recorded scopes error and ask for --target.
+st=0
+"$PATINA" inspect summary "$d/out-service" "$d/out-sandbox" >"$d/sum-diff.txt" 2>&1 || st=$?
+[ "$st" = "$(exit_of error)" ] || die "differing scopes: expected error, got exit $st"
+grep -q -- '--target' "$d/sum-diff.txt" || die "differing scopes did not mention --target: $(cat "$d/sum-diff.txt")"
+
+# 7. CLI `--allow-unmet` passed to `patina sweep` is recorded in sweep.json and inherited by summary.
+st=0
+timeout 60 "$PATINA" sweep --seeds 1..2 -j 2 --allow-unmet 'lib-*' --allow-unmet 'sandbox-*' \
+    --mount "$root/sdk/python:/sdk" --mount "$d:/app" --out "$d/out-cli-allow" \
+    -- /usr/bin/python3 -I /app/sim.py service >"$d/cli-allow.txt" 2>&1 || st=$?
+[ "$st" = 0 ] || die "sweep with CLI --allow-unmet: exit $st"
+st=0
+"$PATINA" inspect summary --format json "$d/out-cli-allow" >"$d/sum-cli-allow.json" 2>&1 || st=$?
+[ "$st" = 0 ] || die "inspect summary inheriting CLI --allow-unmet: exit $st"
+
+# 8. Target `known` file is recorded as an absolute path in sweep.json and inherited by summary.
+st=0
+timeout 60 "$PATINA" sweep --config "$d/patina.toml" --target known-fail --seeds 1..2 -j 2 \
+    --mount "$root/sdk/python:/sdk" --mount "$d:/app" --out "$d/out-known" \
+    -- /usr/bin/python3 -I /app/sim.py fail >"$d/known-sweep.txt" 2>&1 || st=$?
+[ "$st" = 0 ] || die "sweep with target known: exit $st: $(tail -5 "$d/known-sweep.txt")"
+st=0
+(cd / && "$PATINA" inspect summary --format json "$d/out-known") >"$d/sum-known.json" 2>&1 || st=$?
+[ "$st" = 0 ] || die "inspect summary inheriting target known: exit $st"
+
+# 9. Cross-target `inspect summary` overrides scope and catches sandbox-seccomp unmet.
 st=0
 "$PATINA" inspect summary --config "$d/patina.toml" --target sandbox --format json "$d/out-service" >"$d/sum-cross.json" 2>&1 || st=$?
 [ "$st" = "$(exit_of vacuous)" ] || die "cross-target summary: expected vacuous, got exit $st"
@@ -85,15 +138,15 @@ r = json.load(open(sys.argv[1]))
 assert r["sdk"]["sometimes_never_held"] == ["sandbox-seccomp"], r["sdk"]
 PY
 
-# 6. CLI `--rules` directly on `inspect summary` without patina.toml.
+# 10. CLI `--require` directly on `inspect summary` without patina.toml.
 st=0
-"$PATINA" inspect summary --rules 'shared-*' --format json "$d/out-broken" >"$d/sum-cli-rules.json" 2>&1 || st=$?
-[ "$st" = 0 ] || die "inspect summary --rules 'shared-*': exit $st"
+"$PATINA" inspect summary --require 'shared-*' --format json "$d/out-broken" >"$d/sum-cli-req.json" 2>&1 || st=$?
+[ "$st" = 0 ] || die "inspect summary --require 'shared-*': exit $st"
 
-# 7. Unknown target errors clearly and names available targets.
+# 11. Unknown target errors clearly and names available targets.
 st=0
 "$PATINA" sweep --config "$d/patina.toml" --target bogus --seeds 1 -- /bin/true >"$d/bad-target.txt" 2>&1 || st=$?
 [ "$st" = "$(exit_of error)" ] || die "unknown target: expected error, got exit $st"
 grep -q 'service' "$d/bad-target.txt" || die "unknown target did not list available targets: $(cat "$d/bad-target.txt")"
 
-echo "sweep targets: service ok, sandbox (--suite) ok, broken service caught, summary inherited & overridden ok"
+echo "sweep targets: require/allow-unmet/known scoping, unmatched-require vacuous, and sweep.json inheritance ok"

@@ -199,6 +199,37 @@ pub struct SweepHead {
     pub stopped: Option<String>,
 }
 
+/// Format the `patina inspect summary --group N ...` command shown in report hints, preserving
+/// active scope flags (`--config`, `--target`, `--require`, `--allow-unmet`, `--known`).
+pub fn again_cmd(
+    config_flag: Option<&str>,
+    scope: &crate::config::SweepScope,
+    cli_allow: &[String],
+    cli_require: &[String],
+    dirs: &[String],
+) -> String {
+    let mut again = "patina inspect summary --group N".to_string();
+    if let Some(c) = config_flag {
+        again.push_str(&format!(" --config {}", quote(c)));
+    }
+    if let Some(t) = &scope.target {
+        again.push_str(&format!(" --target {}", quote(t)));
+    }
+    for r in cli_require {
+        again.push_str(&format!(" --require {}", quote(r)));
+    }
+    for u in cli_allow {
+        again.push_str(&format!(" --allow-unmet {}", quote(u)));
+    }
+    if let Some(k) = &scope.known {
+        again.push_str(&format!(" --known {}", quote(&k.display().to_string())));
+    }
+    for d in dirs {
+        again.push_str(&format!(" {}", quote(d)));
+    }
+    again
+}
+
 pub fn main(a: &Args) -> Res<ExitCode> {
     if a.positional.is_empty() {
         return Err("usage: patina inspect summary DIR...".into());
@@ -207,20 +238,14 @@ pub fn main(a: &Args) -> Res<ExitCode> {
     let scope = crate::config::resolve_sweep_scope(a, &dirs)?;
     let runs = collect(&dirs)?;
     let known = scope.known.as_deref().map(Known::read).transpose()?;
-    let mut again = "patina inspect summary --group N".to_string();
-    if let Some(c) = a.last("--config") {
-        again.push_str(&format!(" --config {}", quote(c)));
-    }
-    if let Some(t) = &scope.target {
-        again.push_str(&format!(" --target {}", quote(t)));
-    }
-    if let Some(k) = &scope.known {
-        again.push_str(&format!(" --known {}", quote(&k.display().to_string())));
-    }
-    for d in &a.positional {
-        again.push_str(&format!(" {}", quote(d)));
-    }
-    let (v, text) = build_scoped(&runs, &scope, known.as_ref(), None, &again);
+    let again = again_cmd(
+        a.last("--config"),
+        &scope,
+        a.all("--allow-unmet"),
+        a.all("--require"),
+        &a.positional,
+    );
+    let (v, text) = build(&runs, &scope, known.as_ref(), None, &again);
     if let Some(n) = a.num::<usize>("--group")? {
         print!("{}", group(&v, n, a.json())?);
     } else if a.json() {
@@ -917,24 +942,8 @@ struct Group<'a> {
 }
 
 /// The report over `runs`: its JSON (with `exit`) and its text. `again` is the command that
-/// prints one group in full (`patina report --group N ...`).
+/// prints one group in full (`patina inspect summary --group N ...`).
 pub fn build(
-    runs: &[Run],
-    allow: &[String],
-    known: Option<&Known>,
-    head: Option<SweepHead>,
-    again: &str,
-) -> (Value, String) {
-    let scope = crate::config::SweepScope {
-        allow_unmet: allow.to_vec(),
-        ..Default::default()
-    };
-    build_scoped(runs, &scope, known, head, again)
-}
-
-/// Like [`build`], applying a resolved [`crate::config::SweepScope`] (`--target`, `--rules`,
-/// `--allow-unmet`).
-pub fn build_scoped(
     runs: &[Run],
     scope: &crate::config::SweepScope,
     known: Option<&Known>,
@@ -954,20 +963,13 @@ pub fn build_scoped(
             }
         }
     }
-    let rules: BTreeSet<String> = match &scope.rules {
-        Some(pats) => pats.iter().map(|l| free(l)).collect(),
-        None => {
-            let mut out = BTreeSet::new();
-            for r in runs {
-                for l in r.run["config"]["rules"].as_array().into_iter().flatten() {
-                    if let Some(l) = l.as_str() {
-                        out.insert(free(l));
-                    }
-                }
-            }
-            out
-        }
-    };
+    let require: BTreeSet<String> = scope
+        .require
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|l| free(l))
+        .collect();
     // Outcomes by class.
     let mut by_class: BTreeMap<Outcome, usize> = BTreeMap::new();
     for r in runs {
@@ -1075,9 +1077,9 @@ pub fn build_scoped(
             e.1 += s["held"].as_u64().unwrap_or(0);
         }
     }
-    // Unmet labels outside `rules` (when `rules` is non-empty) or matched by `allow-unmet` do not
-    // make the result vacuous; they are listed apart.
-    let in_scope = |l: &str| rules.is_empty() || allowed(&rules, l);
+    // Unmet labels outside `require` (when `require` is non-empty) or matched by `allow-unmet` do
+    // not make the result vacuous; they are listed apart.
+    let in_scope = |l: &str| require.is_empty() || allowed(&require, l);
     let mut allowed_unmet: BTreeSet<String> = BTreeSet::new();
     let mut out_of_scope_unmet: BTreeSet<String> = BTreeSet::new();
     let mut unmet = |kind: &str, f: &dyn Fn(u64, u64) -> bool| -> Vec<String> {
@@ -1127,7 +1129,7 @@ pub fn build_scoped(
                 && !configured.iter().chain(eligible.keys()).any(|c| glob(p, c))
         })
         .collect();
-    let unmatched_rules: Vec<&String> = rules
+    let unmatched_require: Vec<&String> = require
         .iter()
         .filter(|p| !declared.iter().any(|l| glob(p, l)))
         .collect();
@@ -1319,6 +1321,7 @@ pub fn build_scoped(
         || !never_held.is_empty()
         || !never_hit.is_empty()
         || !never_fired.is_empty()
+        || !unmatched_require.is_empty()
         || !idle.is_empty()
         || judged_none
         || !missing_required.is_empty();
@@ -1448,10 +1451,10 @@ pub fn build_scoped(
     if let Some(t) = &scope.target {
         v["target"] = json!(t);
     }
-    if !rules.is_empty() {
-        v["rules"] = json!(rules);
+    if !require.is_empty() {
+        v["require"] = json!(require);
         v["out_of_scope_unmet"] = json!(out_of_scope_unmet);
-        v["rules_unmatched"] = json!(unmatched_rules);
+        v["require_unmatched"] = json!(unmatched_require);
     }
     if let Some(b) = branch {
         v["crash_points"] = b;
@@ -2253,21 +2256,21 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
     let out_of_scope_unmet = v.get("out_of_scope_unmet").map(names).unwrap_or_default();
     if !out_of_scope_unmet.is_empty() {
         let pats: Vec<String> = v
-            .get("rules")
+            .get("require")
             .map(names)
             .unwrap_or_default()
             .iter()
             .map(|p| quote(p))
             .collect();
         tail.push(format!(
-            "sdk: {} unmet, out of scope for --rules ({}; {full}: out_of_scope_unmet)",
+            "sdk: {} unmet, out of scope for --require ({}; {full}: out_of_scope_unmet)",
             count(out_of_scope_unmet.len(), "site"),
             pats.join(", ")
         ));
     }
-    for p in v.get("rules_unmatched").map(names).unwrap_or_default() {
+    for p in v.get("require_unmatched").map(names).unwrap_or_default() {
         tail.push(format!(
-            "rules: {} matches no SDK label of these runs (an unquoted * the shell expanded?)",
+            "vacuous: require {} matches no SDK label of these runs (typo, or an unquoted * the shell expanded?)",
             quote(&p)
         ));
     }
@@ -2543,7 +2546,7 @@ mod tests {
     #[test]
     fn a_failed_self_check_is_reported_beside_the_outcomes() {
         let failed = json!({"self_check": {"verdict": "fail", "detail": "d"}});
-        let report = |r: &[Run]| build(r, &[], None, None, "").0;
+        let report = |r: &[Run]| build(r, &crate::config::SweepScope::default(), None, None, "").0;
         // An ok run whose self-check failed stays ok, and the report is not clean.
         let v = report(&[
             run(1, Value::Null, json!({})),
@@ -2583,7 +2586,7 @@ mod tests {
                 "net-chunk": {"eligible": chunk, "injected": 0},
             }}})
         };
-        let faults = |r: &[Run]| build(r, &[], None, None, "").0;
+        let faults = |r: &[Run]| build(r, &crate::config::SweepScope::default(), None, None, "").0;
         let class = json!({"fault-classes": ["net"], "faults": []});
         // TCP only: the datagram class is not applicable, and the sweep is not vacuous.
         let v = faults(&[run(1, class.clone(), counts(0, 9))]);
@@ -2626,7 +2629,7 @@ mod tests {
                     r
                 })
                 .collect();
-            let v = build(&runs, &[], None, None, "").0;
+            let v = build(&runs, &crate::config::SweepScope::default(), None, None, "").0;
             (
                 v["exit"].clone(),
                 v["sdk"]["buggify_unfired_noted"].as_array().unwrap().len(),
@@ -2651,7 +2654,7 @@ mod tests {
                     r
                 })
                 .collect();
-            build(&runs, &[], None, None, "").0["exit"].clone()
+            build(&runs, &crate::config::SweepScope::default(), None, None, "").0["exit"].clone()
         };
         assert_eq!(machines(json!({"buggify@a": "all"})), json!(0));
         assert_eq!(
@@ -2673,7 +2676,12 @@ mod tests {
         let runs: Vec<Run> = (1..=5)
             .map(|s| run(s, json!({}), site((s % 2 == 1) as u64)))
             .collect();
-        let allow = ["resume", "transfer-*", "Cargo.toml", "check"].map(String::from);
+        let allow = crate::config::SweepScope {
+            allow_unmet: ["resume", "transfer-*", "Cargo.toml", "check"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
         let v = build(&runs, &allow, None, None, "").0;
         let met: Vec<(String, u64, u64)> = v["sdk"]["sites"]
             .as_array()
@@ -2719,7 +2727,7 @@ mod tests {
         // The summary counts a known finding apart from the findings.
         let v = build(
             &runs,
-            &[],
+            &crate::config::SweepScope::default(),
             Some(&known("x failure exit: exit 5\n")),
             None,
             "",
@@ -2746,7 +2754,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_rules_enforce_in_scope_and_ignore_out_of_scope_unmet() {
+    fn scoped_require_enforces_in_scope_and_makes_unmatched_vacuous() {
         let mut r = run(1, json!({}), json!({}));
         r.result = json!({
             "outcome": "ok",
@@ -2765,10 +2773,10 @@ mod tests {
         let scope_svc = crate::config::SweepScope {
             target: Some("service".into()),
             allow_unmet: vec![],
-            rules: Some(vec!["service-*".into(), "typo-*".into()]),
+            require: Some(vec!["service-*".into()]),
             known: None,
         };
-        let (v, text) = build_scoped(&runs, &scope_svc, None, None, "");
+        let (v, text) = build(&runs, &scope_svc, None, None, "");
         assert_eq!(v["target"], json!("service"));
         assert_eq!(v["vacuous"], json!(true));
         assert_eq!(v["exit"], json!(2));
@@ -2779,21 +2787,17 @@ mod tests {
             v["out_of_scope_unmet"],
             json!(["sandbox-invariant", "sandbox-seccomp"])
         );
-        assert_eq!(v["rules_unmatched"], json!(["typo-*"]));
-        assert!(text.contains("out of scope for --rules"), "{text}");
-        assert!(
-            text.contains("rules: 'typo-*' matches no SDK label"),
-            "{text}"
-        );
+        assert_eq!(v["require_unmatched"], json!([]));
+        assert!(text.contains("out of scope for --require"), "{text}");
 
         // Adding `service-leader` to allow-unmet (still scoped to `service-*`) passes cleanly.
         let scope_svc_ok = crate::config::SweepScope {
             target: Some("service".into()),
             allow_unmet: vec!["service-leader".into()],
-            rules: Some(vec!["service-*".into()]),
+            require: Some(vec!["service-*".into()]),
             known: None,
         };
-        let (v2, _) = build_scoped(&runs, &scope_svc_ok, None, None, "");
+        let (v2, _) = build(&runs, &scope_svc_ok, None, None, "");
         assert_eq!(v2["vacuous"], json!(false));
         assert_eq!(v2["exit"], json!(0));
         assert_eq!(v2["allowed_unmet"], json!(["service-leader"]));
@@ -2802,15 +2806,32 @@ mod tests {
             json!(["sandbox-invariant", "sandbox-seccomp"])
         );
 
+        // An unmatched `--require` pattern (e.g. a typo) MUST make the sweep vacuous even when
+        // every other in-scope label is met!
+        let scope_typo = crate::config::SweepScope {
+            target: Some("service".into()),
+            allow_unmet: vec![],
+            require: Some(vec!["service-wal-sync".into(), "servce-*".into()]),
+            known: None,
+        };
+        let (v_typo, text_typo) = build(&runs, &scope_typo, None, None, "");
+        assert_eq!(v_typo["vacuous"], json!(true));
+        assert_eq!(v_typo["exit"], json!(2));
+        assert_eq!(v_typo["require_unmatched"], json!(["servce-*"]));
+        assert!(
+            text_typo.contains("vacuous: require 'servce-*' matches no SDK label"),
+            "{text_typo}"
+        );
+
         // Target `sandbox` scopes to `sandbox-*`: `service-leader` is out of scope, while
         // `sandbox-seccomp` is enforced and makes the sweep vacuous.
         let scope_sb = crate::config::SweepScope {
             target: Some("sandbox".into()),
             allow_unmet: vec![],
-            rules: Some(vec!["sandbox-*".into()]),
+            require: Some(vec!["sandbox-*".into()]),
             known: None,
         };
-        let (v3, _) = build_scoped(&runs, &scope_sb, None, None, "");
+        let (v3, _) = build(&runs, &scope_sb, None, None, "");
         assert_eq!(v3["vacuous"], json!(true));
         assert_eq!(v3["exit"], json!(2));
         assert_eq!(v3["sdk"]["sometimes_never_held"], json!([]));
