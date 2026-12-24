@@ -18,8 +18,9 @@ jj = "0.47.1"
 
 # The landing gate, locally and in CI.
 # Release-profile clippy shares proc-macros, dependencies and patina-rt with `./check` instead
-# of compiling a separate target/debug tree; patina-dst/compute is additive so one workspace
-# clippy pass covers all targets and features, and patina-rt lints both bare targets in one call.
+# of compiling a separate target/debug tree; patina-dst/compute and patina-dst/enforce are additive
+# so one workspace clippy pass covers all targets and features, and patina-rt lints both bare targets
+# in one call.
 # Locally (when CI is unset), CARGO_INCREMENTAL=1 cuts single-file edit rebuilds by ~8x while
 # leaving CI's release caches compact.
 [tasks.check]
@@ -27,7 +28,7 @@ description = "The landing gate: format, clippy, lint, then ./check quick"
 run = [
   "mise lock --check --platform linux-x64,linux-arm64",
   "cargo fmt --all -- --check && (cd crates/patina-rt && cargo fmt -- --check)",
-  "[ -n \"${CI:-}\" ] || export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-1}\"; cargo clippy --release --workspace --all-targets --features patina-dst/compute --locked -- -D warnings",
+  "[ -n \"${CI:-}\" ] || export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-1}\"; cargo clippy --release --workspace --all-targets --features patina-dst/compute,patina-dst/enforce --locked -- -D warnings",
   "cd crates/patina-rt && cargo clippy --release --locked --target x86_64-unknown-none --target aarch64-unknown-none-softfloat -- -D warnings",
   "python3 -I tests/lint.py",
   "./check quick",
@@ -39,7 +40,7 @@ run = [
 description = "Fast local check: format, clippy, lint, then ./check changed"
 run = [
   "cargo fmt --all -- --check && (cd crates/patina-rt && cargo fmt -- --check)",
-  "[ -n \"${CI:-}\" ] || export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-1}\"; cargo clippy --release --workspace --all-targets --features patina-dst/compute --locked -- -D warnings",
+  "[ -n \"${CI:-}\" ] || export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-1}\"; cargo clippy --release --workspace --all-targets --features patina-dst/compute,patina-dst/enforce --locked -- -D warnings",
   "cd crates/patina-rt && cargo clippy --release --locked --target x86_64-unknown-none --target aarch64-unknown-none-softfloat -- -D warnings",
   "python3 -I tests/lint.py",
   "./check changed",

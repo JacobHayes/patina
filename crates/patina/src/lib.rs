@@ -123,7 +123,9 @@ macro_rules! __site {
 }
 
 /// Assert an invariant: `always!(cond, "label")` or `always!(cond, "label", "fmt", args..)`.
-/// Under Patina a false `cond` ends the run as `violation` with `label: detail`.
+/// Under Patina a false `cond` ends the run as `violation` with `label: detail`. With feature
+/// `enforce`, a false `cond` outside Patina panics with `patina invariant violated: label` (or
+/// `label: detail`).
 ///
 /// ```
 /// let balance = 10;
@@ -145,7 +147,8 @@ macro_rules! always {
 
 /// This point must not be reached: reaching it ends the run as `violation` with
 /// `label: detail`, as a failed [`always!`] does. Unlike an `always` that no run evaluates, an
-/// `unreachable` that no run reaches is not reported as unmet.
+/// `unreachable` that no run reaches is not reported as unmet. With feature `enforce`, reaching
+/// it outside Patina panics with `patina invariant violated: label` (or `label: detail`).
 ///
 /// ```
 /// fn parse(b: u8) -> u8 {
@@ -280,7 +283,8 @@ impl AlwaysFamily {
             site: sys::Site::new(),
         }
     }
-    /// Assert `cond` for one instance; `detail` names it and is formatted only on failure.
+    /// Assert `cond` for one instance; `detail` names it and is formatted only on failure. With
+    /// feature `enforce`, a false `cond` outside Patina panics.
     #[track_caller]
     pub fn check(&self, cond: bool, detail: impl core::fmt::Display) {
         self.site.always(cond, self.label, |w| {

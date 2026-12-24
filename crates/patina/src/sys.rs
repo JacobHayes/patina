@@ -227,7 +227,8 @@ impl Text {
     }
     #[cfg(feature = "enforce")]
     fn as_str(&self) -> &str {
-        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+        core::str::from_utf8(self.as_bytes())
+            .expect("Text::write_str only writes UTF-8 sliced at char boundaries")
     }
 }
 

@@ -49,7 +49,8 @@ if patina_dst::buggify!("batch-commit") && !ledger.is_empty() { /* the rare path
   would cascade). In Rust, enabling `patina-dst`'s optional `enforce` Cargo feature makes failing
   `always!`, `AlwaysFamily::check`, `unreachable!`, and `violation` calls panic outside Patina
   (for production assertion enforcement) while continuing to record into Patina's ledger without
-  panicking under simulation.
+  panicking under simulation. Because Cargo unifies features across the dependency graph, enable
+  `enforce` only from the final binary crate, not from a library.
 - **`sometimes`** and **`reachable`** must hold or be reached in at least one run of a sweep,
   or the sweep ends `vacuous`. Put one where the interesting state is (a retry taken, a
   recovery run, a leader changed): a sweep that never got there found nothing there.
