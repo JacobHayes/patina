@@ -1464,7 +1464,18 @@ pub fn ephemeral_eligible(o: &Opts) -> bool {
         && o.cfg.debug_at.is_none()
 }
 
-fn recv_plan_req(fd: RawFd) -> std::io::Result<Option<(u64, String, Option<File>)>> {
+/// Control messages sent by `sandbox::worker_main` over `FD_PLAN` (`SOCK_SEQPACKET`) so
+/// `PersistentBroker` knows the exact warmed zygote base image set without any `known` fallback.
+pub(crate) const PLAN_ZYGOTE_MARK: [u8; 8] = *b"PTNZMARK";
+pub(crate) const PLAN_ZYGOTE_USE: [u8; 8] = *b"PTNZUSE\0";
+
+enum PlanMsg {
+    Request(u64, String, Option<File>),
+    ZygoteMark,
+    ZygoteUse,
+}
+
+fn recv_plan_req(fd: RawFd) -> std::io::Result<Option<PlanMsg>> {
     let mut buf = [0u8; 16 + 4096];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut _,
@@ -1501,12 +1512,18 @@ fn recv_plan_req(fd: RawFd) -> std::io::Result<Option<(u64, String, Option<File>
         }
     }
     let r = r as usize;
+    if r == 8 && buf[..8] == PLAN_ZYGOTE_MARK {
+        return Ok(Some(PlanMsg::ZygoteMark));
+    }
+    if r == 8 && buf[..8] == PLAN_ZYGOTE_USE {
+        return Ok(Some(PlanMsg::ZygoteUse));
+    }
     if r < 16 || buf[..8] != proto::plan::REQUEST {
-        return Ok(Some((0, String::new(), None)));
+        return Ok(Some(PlanMsg::Request(0, String::new(), None)));
     }
     let off = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let path = String::from_utf8_lossy(&buf[16..r]).to_string();
-    Ok(Some((off, path, got)))
+    Ok(Some(PlanMsg::Request(off, path, got)))
 }
 
 fn reply_plan(fd: RawFd, w: &[u64; proto::plan::REPLY_WORDS], plan: Option<&File>) {
@@ -1540,6 +1557,10 @@ struct BrokerPhase {
     planner: Option<Arc<crate::launcher::plans::Planner>>,
     planning: *const std::sync::atomic::AtomicU64,
     busy: bool,
+    /// Warmed coverage-instrumented images belonging to the worker's live zygote.
+    zygote_base: Vec<crate::rewrite::cache::CoverageImage>,
+    /// Whether the active job ran through the live zygote (so `zygote_base` applies).
+    used_zygote: bool,
 }
 
 // SAFETY: `planning` points into the worker's `MAP_SHARED` `Ctl` mapping (`AtomicU64`),
@@ -1569,6 +1590,8 @@ impl PersistentBroker {
                 planner: None,
                 planning: std::ptr::null(),
                 busy: false,
+                zygote_base: Vec::new(),
+                used_zygote: false,
             }),
             idle: Condvar::new(),
         });
@@ -1583,59 +1606,81 @@ impl PersistentBroker {
                 }
                 let mut token = 0u64;
                 loop {
-                    let (off, path, file) = match recv_plan_req(fd) {
+                    let msg = match recv_plan_req(fd) {
                         Ok(Some(r)) => r,
                         Ok(None) => return,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => return,
                     };
-                    let (planner, planning) = {
-                        let mut p = st.phase.lock().unwrap();
-                        p.busy = true;
-                        (p.planner.clone(), p.planning)
-                    };
                     let mut w = [0u64; proto::plan::REPLY_WORDS];
-                    let reply_data = match (file, planner) {
-                        (Some(file), Some(planner)) => {
-                            token += 1;
-                            let size = file.metadata().map_or(0, |m| m.len());
-                            let budget = crate::rewrite::cache::planning_budget(size).as_secs();
-                            if !planning.is_null() {
-                                unsafe {
-                                    (*planning).store(
-                                        crate::sup::stall::planning_word(token, budget),
-                                        Relaxed,
-                                    );
+                    match msg {
+                        PlanMsg::ZygoteMark => {
+                            let mut p = st.phase.lock().unwrap();
+                            if let Some(planner) = p.planner.as_ref() {
+                                p.zygote_base = planner.take_cov_reported();
+                                p.used_zygote = true;
+                                reply_plan(fd, &w, None);
+                            }
+                            continue;
+                        }
+                        PlanMsg::ZygoteUse => {
+                            let mut p = st.phase.lock().unwrap();
+                            if p.planner.is_some() {
+                                p.used_zygote = true;
+                                reply_plan(fd, &w, None);
+                            }
+                            continue;
+                        }
+                        PlanMsg::Request(off, path, file) => {
+                            let (planner, planning) = {
+                                let mut p = st.phase.lock().unwrap();
+                                p.busy = true;
+                                (p.planner.clone(), p.planning)
+                            };
+                            let reply_data = match (file, planner) {
+                                (Some(file), Some(planner)) => {
+                                    token += 1;
+                                    let size = file.metadata().map_or(0, |m| m.len());
+                                    let budget =
+                                        crate::rewrite::cache::planning_budget(size).as_secs();
+                                    if !planning.is_null() {
+                                        unsafe {
+                                            (*planning).store(
+                                                crate::sup::stall::planning_word(token, budget),
+                                                Relaxed,
+                                            );
+                                        }
+                                    }
+                                    let answer = planner.answer(&file, off, &path);
+                                    if !planning.is_null() {
+                                        unsafe { (*planning).store(0, Relaxed) };
+                                    }
+                                    match answer {
+                                        Ok((words, plan)) => (words, plan),
+                                        Err(e) => {
+                                            eprintln!("patina: plan of {path}: {e}");
+                                            w[proto::plan::R_STATUS] = (-(libc::EIO as i64)) as u64;
+                                            (w, None)
+                                        }
+                                    }
                                 }
-                            }
-                            let answer = planner.answer(&file, off, &path);
-                            if !planning.is_null() {
-                                unsafe { (*planning).store(0, Relaxed) };
-                            }
-                            match answer {
-                                Ok((words, plan)) => (words, plan),
-                                Err(e) => {
-                                    eprintln!("patina: plan of {path}: {e}");
+                                (None, _) => {
+                                    w[proto::plan::R_STATUS] = (-(libc::EINVAL as i64)) as u64;
+                                    (w, None)
+                                }
+                                (_, None) => {
                                     w[proto::plan::R_STATUS] = (-(libc::EIO as i64)) as u64;
                                     (w, None)
                                 }
+                            };
+                            let mut p = st.phase.lock().unwrap();
+                            if p.planner.is_some() {
+                                reply_plan(fd, &reply_data.0, reply_data.1.as_deref());
                             }
+                            p.busy = false;
+                            st.idle.notify_all();
                         }
-                        (None, _) => {
-                            w[proto::plan::R_STATUS] = (-(libc::EINVAL as i64)) as u64;
-                            (w, None)
-                        }
-                        (_, None) => {
-                            w[proto::plan::R_STATUS] = (-(libc::EIO as i64)) as u64;
-                            (w, None)
-                        }
-                    };
-                    let mut p = st.phase.lock().unwrap();
-                    if p.planner.is_some() {
-                        reply_plan(fd, &reply_data.0, reply_data.1.as_deref());
                     }
-                    p.busy = false;
-                    st.idle.notify_all();
                 }
             })
             .map_err(|e| format!("plan broker thread: {e}"))?;
@@ -1660,6 +1705,7 @@ impl PersistentBroker {
         let mut p = self.state.phase.lock().unwrap();
         p.planner = Some(planner);
         p.planning = planning;
+        p.used_zygote = false;
     }
 
     /// End the active job and wait for any in-flight `planner.answer` to finish.
@@ -1934,6 +1980,38 @@ impl BatchWorker {
     /// a sweep worker switches between `--cases` that carry different `--disk`/`--mount` settings).
     pub fn reset_sandbox(&mut self) {
         self.sandbox = None;
+        if let Some(b) = self.broker.as_ref() {
+            let mut p = b.state.phase.lock().unwrap();
+            p.zygote_base.clear();
+            p.used_zygote = false;
+        }
+    }
+
+    /// Exact coverage-instrumented images for the just-finished run: unions the worker's warmed
+    /// zygote base images (when the run used the zygote) with any dynamically mapped images
+    /// reported to `planner` during the child's execution.
+    pub fn coverage_images(
+        &self,
+        planner: &crate::launcher::plans::Planner,
+    ) -> Vec<crate::rewrite::cache::CoverageImage> {
+        let child = planner.cov_reported();
+        let Some(b) = self.broker.as_ref() else {
+            return child;
+        };
+        let p = b.state.phase.lock().unwrap();
+        if !p.used_zygote || p.zygote_base.is_empty() {
+            return child;
+        }
+        let mut out = p.zygote_base.clone();
+        for img in child {
+            if !out
+                .iter()
+                .any(|e| e.sha256 == img.sha256 && e.path == img.path)
+            {
+                out.push(img);
+            }
+        }
+        out
     }
 
     /// Slice of the worker's persistently mmapped coverage bitmap (`COVERAGE_SIZE` bytes).

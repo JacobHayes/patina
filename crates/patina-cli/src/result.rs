@@ -99,6 +99,7 @@ pub struct CoverageReport {
     pub instrumented_sites: u64,
     pub sites_hit: u64,
     pub instrumented_edges: u64,
+    pub slot_collisions: u64,
     pub images: Vec<ImageCoverageReport>,
 }
 
@@ -701,6 +702,7 @@ pub fn result_json(e: &RunEnd, c: &Classified) -> Value {
             "instrumented_sites": cov.instrumented_sites,
             "sites_hit": cov.sites_hit,
             "instrumented_edges": cov.instrumented_edges,
+            "slot_collisions": cov.slot_collisions,
             "site_coverage_pct": pct(cov.sites_hit, cov.instrumented_sites),
         });
         if !cov.images.is_empty() {

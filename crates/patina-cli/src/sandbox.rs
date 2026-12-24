@@ -3401,6 +3401,19 @@ fn spawn_zygote(
     }
 }
 
+/// Synchronously notify `PersistentBroker` on `FD_PLAN` of zygote warmup / reuse so it can
+/// track the exact warmed base image set for relative coverage.
+fn notify_plan_zygote(plan_fd: Option<RawFd>, magic: &[u8; 8]) {
+    let Some(fd) = plan_fd else {
+        return;
+    };
+    let sent = unsafe { libc::send(fd, magic.as_ptr().cast(), magic.len(), libc::MSG_NOSIGNAL) };
+    if sent == magic.len() as isize {
+        let mut ack = [0u8; 8 * proto::plan::REPLY_WORDS];
+        let _ = unsafe { libc::recv(fd, ack.as_mut_ptr().cast(), ack.len(), 0) };
+    }
+}
+
 /// Drain `Z`'s `ZygoteJobReply` after `P1` (and therefore its PID namespace including `G`) has
 /// exited. Returns `true` if `Z` is healthy and ready for the next job; kills `Z` otherwise.
 fn drain_zygote_reply(z: &mut ZygoteChild) -> bool {
@@ -3538,16 +3551,16 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
                         reset_shadow_pool();
                         shadows_dirty = false;
                     }
+                    let plan_idx = WORKER_FD_TARGETS.len() + 1 + usize::from(req.has_export);
+                    let plan_fd = req
+                        .has_plan
+                        .then(|| job_fds.get(plan_idx).map(|f| f.as_raw_fd()))
+                        .flatten();
                     if !zygote
                         .as_ref()
                         .is_some_and(|z| z.matches(&meta.exe, &static_cfg))
                     {
                         zygote = None;
-                        let plan_idx = WORKER_FD_TARGETS.len() + 1 + usize::from(req.has_export);
-                        let plan_fd = req
-                            .has_plan
-                            .then(|| job_fds.get(plan_idx).map(|f| f.as_raw_fd()))
-                            .flatten();
                         match spawn_zygote(
                             newroot_fd.as_raw_fd(),
                             guests_userns.as_raw_fd(),
@@ -3556,7 +3569,10 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
                             &meta.exe,
                             static_cfg,
                         ) {
-                            WarmupRes::Ready(z) => zygote = Some(z),
+                            WarmupRes::Ready(z) => {
+                                notify_plan_zygote(plan_fd, &crate::launch::PLAN_ZYGOTE_MARK);
+                                zygote = Some(z);
+                            }
                             WarmupRes::Fallback => {
                                 failed_zygote = Some((meta.exe.clone(), static_cfg));
                             }
@@ -3578,6 +3594,8 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
                             }
                             WarmupRes::Disconnected => return Ok(ExitCode::SUCCESS),
                         }
+                    } else {
+                        notify_plan_zygote(plan_fd, &crate::launch::PLAN_ZYGOTE_USE);
                     }
 
                     if let (Some(z), Ok((ready_r, ready_w)), Ok((st_r, st_w))) =

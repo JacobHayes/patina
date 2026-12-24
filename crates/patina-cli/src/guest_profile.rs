@@ -363,6 +363,7 @@ pub struct CoverageSummary {
     pub instrumented_sites: u64,
     pub sites_hit: u64,
     pub site_coverage_pct: f64,
+    pub slot_collisions: u64,
     pub unique_hashes: usize,
     pub sample_hashes: Vec<String>,
 }
@@ -1373,6 +1374,10 @@ pub fn profile_run(dir: &Path) -> Res<RunProfile> {
                     (sites_hit as f64 / instrumented_sites as f64) * 100.0
                 }
             });
+        let slot_collisions = cov
+            .get("slot_collisions")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         CoverageSummary {
             edges_hit,
             total_hits,
@@ -1381,6 +1386,7 @@ pub fn profile_run(dir: &Path) -> Res<RunProfile> {
             instrumented_sites,
             sites_hit,
             site_coverage_pct,
+            slot_collisions,
             unique_hashes,
             sample_hashes,
         }
@@ -2365,6 +2371,12 @@ pub fn format_run_summary(r: &RunProfile) -> String {
                 "   sites hit: {} / {} ({:.2}%)\n",
                 cov.sites_hit, cov.instrumented_sites, cov.site_coverage_pct
             ));
+            if cov.slot_collisions > 0 {
+                s.push_str(&format!(
+                    "   warning: {} bitmap slots shared across edges (counts may include cross-edge collisions)\n",
+                    cov.slot_collisions
+                ));
+            }
         }
     }
 

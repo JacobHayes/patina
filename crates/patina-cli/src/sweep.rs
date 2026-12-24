@@ -879,6 +879,7 @@ fn prune(dir: &Path) {
         }
     }
     let _ = std::fs::remove_file(dir.join(crate::check::OUTPUT));
+    let _ = std::fs::remove_file(dir.join(crate::coverage::COVERAGE_BIN_NAME));
 }
 
 /// The runs of one group `--keep fail` keeps whole: those of its lowest seeds (then crash points
@@ -1552,6 +1553,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         bases: Default::default(),
         branch: kind.is_some(),
         pairs,
+        cov_union: crate::coverage::SweepCoverageUnion::load_existing(&out),
     };
     if todo < total {
         st.say(&format!(
@@ -2024,6 +2026,7 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     if keep == Keep::Fail && !interrupted && cfg.check.is_none() {
         thin(&runs, known.as_ref());
     }
+    let _ = st.cov_union.write_to(&out);
     let runs = report::collect(std::slice::from_ref(&out)).map_err(error)?;
     st.say(&format!(
         "sweep: {} kept in {}{}",
@@ -2363,6 +2366,8 @@ struct State<'k> {
     /// `[sweep] crash-pairs = K`: each first crash's child that ended ok writes the next K points of
     /// each other machine after its crash (`branch::window`).
     pairs: Option<usize>,
+    /// Union of per-run `coverage.bin` site hits across the sweep, persisted once to `out/coverage.bin`.
+    cov_union: crate::coverage::SweepCoverageUnion,
 }
 
 /// A `--crash-points` base: its crash points per machine (`""`: the one machine) and its directory.
@@ -2610,6 +2615,7 @@ impl State<'_> {
         dir: &Path,
         r: &serde_json::Value,
     ) {
+        self.cov_union.merge_dir(dir);
         let case = case_index.map(|i| case_shown(&self.cases[i]));
         let outcome = r["outcome"].as_str().unwrap_or("internal");
         // A run the checker ran on keeps its logs under --keep fail, for the checker to read

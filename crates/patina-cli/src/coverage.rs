@@ -1,68 +1,281 @@
-//! Relative coverage computation, `coverage.bin` sidecar persistence, DWARF `.debug_line`
-//! decoding, and `patina inspect coverage` reporting (per-image, per-symbol, per-source-file,
-//! and diff-targeted coverage across single runs or sweeps).
+//! Relative coverage computation, compact `coverage.bin` persistence, `gimli` DWARF `.debug_line`
+//! decoding (with `DW_AT_comp_dir` join and compressed section support), and
+//! `patina inspect coverage` reporting (per-image, per-symbol, per-source-file, and diff-targeted
+//! coverage across single runs or sweeps).
 
 use crate::cli::{Args, Res};
 use crate::result::ImageCoverageReport;
-use crate::rewrite::cache::CoverageImage;
+use crate::rewrite::cache::{glob_match, CoverageImage};
 use crate::rewrite::elf::Elf;
 use crate::rewrite::NO_ALT_SLOT;
+use gimli::{EndianSlice, LittleEndian};
 use serde::Serialize;
-use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// Sidecar filename written to a run directory when `--coverage` is active.
+/// Sidecar filename written to a run or sweep directory when `--coverage` is active.
 pub const COVERAGE_BIN_NAME: &str = "coverage.bin";
-const COVERAGE_BIN_MAGIC: &[u8; 8] = b"PATCOV\0\x01";
+const COVERAGE_BIN_MAGIC: &[u8; 8] = b"PATCOV\0\x02";
 
-/// Persisted per-image site hit counts from `coverage.bin`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImageSiteHits {
-    pub path: String,
-    pub sha256: String,
-    /// `(link_vaddr, saturating_hits)` sorted by `link_vaddr`.
-    pub sites: Vec<(u64, u8)>,
+/// Precomputed compact slot-kind table for O(non-zero words) bitmap scanning on a single image.
+///
+/// Built once when a plan is cached. Every image whose slots occupy a non-self-overlapping
+/// contiguous span of length `<= COVERAGE_SIZE` with adjacent dual-edge slots (`|a - b| == 1`)
+/// uses this table to scan the 1 MiB bitmap in `u64` chunks (~10 µs for a 200k-site binary)
+/// instead of walking every `CovSite` struct per execution.
+#[derive(Clone, Debug)]
+pub struct FastSlotMap {
+    base: u32,
+    /// Per-offset slot kind relative to `base` (mod `COVERAGE_SIZE`):
+    /// `0` = unused, `1` = single-edge site, `2` = dual-edge first slot (`partner = slot + 1`),
+    /// `3` = dual-edge second slot (`partner = slot - 1`).
+    kind: Vec<u8>,
+    instrumented_edges: u64,
+}
+
+impl FastSlotMap {
+    /// Build a `FastSlotMap` if `sites` has no self-collisions and every dual-edge site uses
+    /// adjacent slots modulo `COVERAGE_SIZE`. Returns `None` otherwise (falling back to the
+    /// general `sites.iter()` scan).
+    pub fn build(sites: &[crate::rewrite::CovSite]) -> Option<Self> {
+        let cap = proto::plan::COVERAGE_SIZE as usize;
+        let mask = proto::plan::COVERAGE_MASK;
+        if sites.is_empty() {
+            return None;
+        }
+        // Choose `base` as the earliest slot of the first site (sites are sorted by addr and
+        // ordinals are assigned sequentially, so `rel = (slot - base) & mask` is compact).
+        let s0 = &sites[0];
+        let base = if s0.alt_slot != NO_ALT_SLOT && s0.alt_slot.wrapping_add(1) & mask == s0.slot {
+            s0.alt_slot
+        } else {
+            s0.slot
+        };
+        let mut max_rel = 0usize;
+        let mut edges = 0u64;
+        for s in sites {
+            let r0 = (s.slot.wrapping_sub(base) & mask) as usize;
+            max_rel = max_rel.max(r0);
+            edges += 1;
+            if s.alt_slot != NO_ALT_SLOT {
+                let r1 = (s.alt_slot.wrapping_sub(base) & mask) as usize;
+                max_rel = max_rel.max(r1);
+                edges += 1;
+                if r0.abs_diff(r1) != 1 {
+                    return None;
+                }
+            }
+        }
+        let span = max_rel + 1;
+        if span > cap {
+            return None;
+        }
+        let mut kind = vec![0u8; span];
+        for s in sites {
+            let r0 = (s.slot.wrapping_sub(base) & mask) as usize;
+            if s.alt_slot == NO_ALT_SLOT {
+                if kind[r0] != 0 {
+                    return None;
+                }
+                kind[r0] = 1;
+            } else {
+                let r1 = (s.alt_slot.wrapping_sub(base) & mask) as usize;
+                let (lo, hi) = if r0 < r1 { (r0, r1) } else { (r1, r0) };
+                if kind[lo] != 0 || kind[hi] != 0 {
+                    return None;
+                }
+                kind[lo] = 2;
+                kind[hi] = 3;
+            }
+        }
+        Some(Self {
+            base,
+            kind,
+            instrumented_edges: edges,
+        })
+    }
+
+    /// Count `(sites_hit, edges_hit)` by scanning `buf` in `u64` chunks over `[base, base + span)`.
+    pub fn count_hits(&self, buf: &[u8]) -> (u64, u64) {
+        let cap = proto::plan::COVERAGE_SIZE as usize;
+        if buf.len() < cap {
+            return (0, 0);
+        }
+        let mask = proto::plan::COVERAGE_MASK as usize;
+        let base = self.base as usize;
+        let span = self.kind.len();
+        let first_len = span.min(cap - base);
+        let second_len = span - first_len;
+
+        let mut sites_hit = 0u64;
+        let mut edges_hit = 0u64;
+
+        let mut scan_seg = |buf_start: usize, rel_start: usize, len: usize| {
+            let slice = &buf[buf_start..buf_start + len];
+            let (chunks, rem) = slice.as_chunks::<8>();
+            for (ci, chunk) in chunks.iter().enumerate() {
+                if u64::from_ne_bytes(*chunk) == 0 {
+                    continue;
+                }
+                let off = ci * 8;
+                for (bi, &v) in chunk.iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    let rel = rel_start + off + bi;
+                    match self.kind[rel] {
+                        1 | 2 => {
+                            edges_hit += 1;
+                            sites_hit += 1;
+                        }
+                        3 => {
+                            edges_hit += 1;
+                            let prev_slot = (buf_start + off + bi).wrapping_sub(1) & mask;
+                            if buf[prev_slot] == 0 {
+                                sites_hit += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let tail_off = chunks.len() * 8;
+            for (bi, &v) in rem.iter().enumerate() {
+                if v == 0 {
+                    continue;
+                }
+                let rel = rel_start + tail_off + bi;
+                match self.kind[rel] {
+                    1 | 2 => {
+                        edges_hit += 1;
+                        sites_hit += 1;
+                    }
+                    3 => {
+                        edges_hit += 1;
+                        let prev_slot = (buf_start + tail_off + bi).wrapping_sub(1) & mask;
+                        if buf[prev_slot] == 0 {
+                            sites_hit += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        scan_seg(base, 0, first_len);
+        if second_len > 0 {
+            scan_seg(0, first_len, second_len);
+        }
+        (sites_hit, edges_hit)
+    }
+}
+
+/// Aggregate and per-image relative coverage statistics for one run.
+#[derive(Clone, Debug, Default)]
+pub struct CoverageStats {
+    pub total_sites: u64,
+    pub total_sites_hit: u64,
+    pub total_edges: u64,
+    /// Exact count of 1 MiB bitmap slots shared by more than one instrumented edge across all
+    /// images in the run (including intra-image wrap-around if an image exceeds 1,048,576 edges).
+    pub slot_collisions: u64,
+    pub images: Vec<ImageCoverageReport>,
+}
+
+/// Compute exact count of bitmap slots occupied by >1 edge across `images`.
+pub fn count_slot_collisions(images: &[CoverageImage]) -> u64 {
+    // Fast O(1) path: a single image with a validated `FastSlotMap` has 0 self-collisions.
+    if images.len() == 1 && images[0].fast_slots.is_some() {
+        return 0;
+    }
+    if images.is_empty() {
+        return 0;
+    }
+    // Fast interval check when all images have `FastSlotMap` and their ranges are disjoint.
+    if images.iter().all(|i| i.fast_slots.is_some()) {
+        let cap = proto::plan::COVERAGE_SIZE as usize;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(images.len() * 2);
+        for img in images {
+            let fs = img.fast_slots.as_ref().unwrap();
+            let base = fs.base as usize;
+            let span = fs.kind.len();
+            if base + span <= cap {
+                ranges.push((base, base + span));
+            } else {
+                ranges.push((base, cap));
+                ranges.push((0, (base + span) - cap));
+            }
+        }
+        ranges.sort_unstable();
+        let disjoint = ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+        if disjoint {
+            return 0;
+        }
+    }
+    let cap = proto::plan::COVERAGE_SIZE as usize;
+    let mut seen = vec![0u8; cap];
+    let mut collisions = 0u64;
+    for img in images {
+        for s in img.sites.iter() {
+            let i0 = (s.slot as usize) & (cap - 1);
+            if seen[i0] == 1 {
+                collisions += 1;
+            }
+            seen[i0] = seen[i0].saturating_add(1);
+            if s.alt_slot != NO_ALT_SLOT {
+                let i1 = (s.alt_slot as usize) & (cap - 1);
+                if seen[i1] == 1 {
+                    collisions += 1;
+                }
+                seen[i1] = seen[i1].saturating_add(1);
+            }
+        }
+    }
+    collisions
 }
 
 /// Compute per-image and aggregate relative coverage (`sites_hit / instrumented_sites`) directly
 /// from the raw 1 MiB coverage bitmap and the `Planner`'s coverage-instrumented image list.
-pub fn compute_image_coverage(
-    buf: &[u8],
-    images: &[CoverageImage],
-) -> (u64, u64, u64, Vec<ImageCoverageReport>) {
+pub fn compute_image_coverage(buf: &[u8], images: &[CoverageImage]) -> CoverageStats {
     let mut total_sites = 0u64;
     let mut total_sites_hit = 0u64;
     let mut total_edges = 0u64;
     let mut out = Vec::with_capacity(images.len());
     for img in images {
         let instrumented_sites = img.sites.len() as u64;
-        let mut sites_hit = 0u64;
-        let mut instrumented_edges = 0u64;
-        let mut edges_hit = 0u64;
-        for s in img.sites.iter() {
-            let h0 = buf.get(s.slot as usize).copied().unwrap_or(0);
-            instrumented_edges += 1;
-            if h0 != 0 {
-                edges_hit += 1;
-            }
-            let h1 = if s.alt_slot != NO_ALT_SLOT {
-                instrumented_edges += 1;
-                let h = buf.get(s.alt_slot as usize).copied().unwrap_or(0);
-                if h != 0 {
-                    edges_hit += 1;
+        let (sites_hit, edges_hit, instrumented_edges) = if let Some(fs) = img.fast_slots.as_ref() {
+            let (sh, eh) = fs.count_hits(buf);
+            (sh, eh, fs.instrumented_edges)
+        } else {
+            let mut sh = 0u64;
+            let mut eh = 0u64;
+            let mut ie = 0u64;
+            for s in img.sites.iter() {
+                let h0 = buf.get(s.slot as usize).copied().unwrap_or(0);
+                ie += 1;
+                if h0 != 0 {
+                    eh += 1;
                 }
-                h
-            } else {
-                0
-            };
-            if h0 != 0 || h1 != 0 {
-                sites_hit += 1;
+                let h1 = if s.alt_slot != NO_ALT_SLOT {
+                    ie += 1;
+                    let h = buf.get(s.alt_slot as usize).copied().unwrap_or(0);
+                    if h != 0 {
+                        eh += 1;
+                    }
+                    h
+                } else {
+                    0
+                };
+                if h0 != 0 || h1 != 0 {
+                    sh += 1;
+                }
             }
-        }
+            (sh, eh, ie)
+        };
         total_sites += instrumented_sites;
         total_sites_hit += sites_hit;
         total_edges += instrumented_edges;
@@ -75,18 +288,70 @@ pub fn compute_image_coverage(
             edges_hit,
         });
     }
-    (total_sites, total_sites_hit, total_edges, out)
+    let slot_collisions = count_slot_collisions(images);
+    CoverageStats {
+        total_sites,
+        total_sites_hit,
+        total_edges,
+        slot_collisions,
+        images: out,
+    }
 }
 
-/// Write `RUNDIR/coverage.bin` with exact per-image `(vaddr, hits)` site records for offline
-/// `patina inspect coverage` resolution (independent of the plan cache).
-pub fn write_coverage_bin(dir: &Path, buf: &[u8], images: &[CoverageImage]) -> Res<()> {
-    if images.is_empty() {
-        return Ok(());
+/// Persisted per-image site hit counts from `coverage.bin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageSiteHits {
+    pub path: String,
+    pub sha256: String,
+    /// `(link_vaddr, saturating_hits)` sorted by `link_vaddr`.
+    pub sites: Vec<(u64, u8)>,
+}
+
+/// Parsed contents of a `coverage.bin` file (either a single run or a sweep union).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageBin {
+    pub runs: u32,
+    pub images: Vec<ImageSiteHits>,
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
     }
+}
+
+fn read_uleb128(data: &[u8], pos: &mut usize) -> Res<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let &b = data
+            .get(*pos)
+            .ok_or_else(|| "coverage.bin: truncated uleb128".to_string())?;
+        *pos += 1;
+        if shift >= 64 {
+            return Err("coverage.bin: uleb128 overflow".into());
+        }
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+fn encode_coverage_bin(runs: u32, images: &[ImageSiteHits]) -> Vec<u8> {
     let total_sites: usize = images.iter().map(|i| i.sites.len()).sum();
-    let mut out = Vec::with_capacity(12 + images.len() * 80 + total_sites * 9);
+    let mut out = Vec::with_capacity(16 + images.len() * 88 + total_sites * 3);
     out.extend_from_slice(COVERAGE_BIN_MAGIC);
+    out.extend_from_slice(&runs.to_le_bytes());
     out.extend_from_slice(&(images.len() as u32).to_le_bytes());
     for img in images {
         let pb = img.path.as_bytes();
@@ -96,1187 +361,1003 @@ pub fn write_coverage_bin(dir: &Path, buf: &[u8], images: &[CoverageImage]) -> R
         out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
         out.extend_from_slice(sb);
         out.extend_from_slice(&(img.sites.len() as u32).to_le_bytes());
-        for s in img.sites.iter() {
-            let h0 = buf.get(s.slot as usize).copied().unwrap_or(0);
-            let h1 = if s.alt_slot != NO_ALT_SLOT {
-                buf.get(s.alt_slot as usize).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            let hits = h0.saturating_add(h1);
-            out.extend_from_slice(&s.addr.to_le_bytes());
-            out.push(hits);
-        }
-    }
-    fs::write(dir.join(COVERAGE_BIN_NAME), &out)
-        .map_err(|e| format!("write {COVERAGE_BIN_NAME}: {e}"))
-}
-
-/// Read `coverage.bin` back into per-image site hit lists.
-pub fn read_coverage_bin(path: &Path) -> Res<Vec<ImageSiteHits>> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    decode_coverage_bin(&data)
-}
-
-fn decode_coverage_bin(data: &[u8]) -> Res<Vec<ImageSiteHits>> {
-    let mut pos = 0usize;
-    let take = |pos: &mut usize, n: usize| -> Res<&[u8]> {
-        let end = pos
-            .checked_add(n)
-            .ok_or_else(|| "coverage.bin: length overflow".to_string())?;
-        let slice = data
-            .get(*pos..end)
-            .ok_or_else(|| "coverage.bin: truncated".to_string())?;
-        *pos = end;
-        Ok(slice)
-    };
-    if take(&mut pos, 8)? != COVERAGE_BIN_MAGIC {
-        return Err("coverage.bin: bad magic or version".into());
-    }
-    let n_images = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-    let mut out = Vec::with_capacity(n_images.min(256));
-    for _ in 0..n_images {
-        let plen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-        let path = String::from_utf8_lossy(take(&mut pos, plen)?).into_owned();
-        let slen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-        let sha256 = String::from_utf8_lossy(take(&mut pos, slen)?).into_owned();
-        let n_sites = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-        let raw = take(&mut pos, n_sites.saturating_mul(9))?;
-        let mut sites = Vec::with_capacity(n_sites);
-        for chunk in raw.as_chunks::<9>().0 {
-            let addr = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let hits = chunk[8];
-            sites.push((addr, hits));
-        }
-        out.push(ImageSiteHits {
-            path,
-            sha256,
-            sites,
-        });
-    }
-    Ok(out)
-}
-
-// ============================================================================
-// Pure-Rust DWARF `.debug_line` decoder (v2, v3, v4, v5)
-// ============================================================================
-
-/// Address-to-source-file map decoded from an ELF's `.debug_line` section.
-#[derive(Default)]
-pub struct LineTable {
-    files: Vec<String>,
-    /// Sorted by `start` asc: `(start_vaddr, end_vaddr_exclusive, file_idx)`.
-    ranges: Vec<(u64, u64, u32)>,
-}
-
-impl LineTable {
-    /// Decode `.debug_line` (plus `.debug_line_str` / `.debug_str` for DWARF v5) from `elf`.
-    /// Returns an empty `LineTable` if the binary is stripped or has no uncompressed `.debug_line`.
-    pub fn from_elf(elf: &Elf<'_>) -> Self {
-        let Some(debug_line) = elf.section_data(".debug_line") else {
-            return Self::default();
-        };
-        let debug_line_str = elf.section_data(".debug_line_str").unwrap_or(&[]);
-        let debug_str = elf.section_data(".debug_str").unwrap_or(&[]);
-        Self::parse(debug_line, debug_line_str, debug_str)
-    }
-
-    pub fn parse(debug_line: &[u8], debug_line_str: &[u8], debug_str: &[u8]) -> Self {
-        let mut table = Self::default();
-        let mut file_intern: HashMap<String, u32> = HashMap::new();
-        let mut pos = 0usize;
-        while pos + 4 <= debug_line.len() {
-            let initial = u32::from_le_bytes(debug_line[pos..pos + 4].try_into().unwrap());
-            pos += 4;
-            let (is_64, unit_len) = if initial == 0xffff_ffff {
-                if pos + 8 > debug_line.len() {
-                    break;
-                }
-                let l = u64::from_le_bytes(debug_line[pos..pos + 8].try_into().unwrap()) as usize;
-                pos += 8;
-                (true, l)
-            } else {
-                (false, initial as usize)
-            };
-            if unit_len == 0
-                || pos
-                    .checked_add(unit_len)
-                    .is_none_or(|e| e > debug_line.len())
-            {
-                break;
+        if let Some(&(first_addr, _)) = img.sites.first() {
+            out.extend_from_slice(&first_addr.to_le_bytes());
+            let mut prev = first_addr;
+            for &(addr, hits) in &img.sites {
+                let delta = addr.saturating_sub(prev);
+                push_uleb128(&mut out, delta);
+                out.push(hits);
+                prev = addr;
             }
-            let unit = &debug_line[pos..pos + unit_len];
-            pos += unit_len;
-            let _ = decode_line_unit(
-                unit,
-                is_64,
-                debug_line_str,
-                debug_str,
-                &mut table.files,
-                &mut file_intern,
-                &mut table.ranges,
-            );
-        }
-        table.ranges.sort_unstable_by_key(|r| (r.0, r.1));
-        table
-    }
-
-    /// Look up the source file path covering link-time virtual address `vaddr`.
-    pub fn lookup(&self, vaddr: u64) -> Option<&str> {
-        let idx = self.ranges.partition_point(|r| r.0 <= vaddr);
-        if idx == 0 {
-            return None;
-        }
-        let (start, end, fidx) = self.ranges[idx - 1];
-        if vaddr >= start && vaddr < end {
-            self.files.get(fidx as usize).map(String::as_str)
-        } else {
-            None
-        }
-    }
-}
-
-struct DwarfCursor<'a> {
-    d: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> DwarfCursor<'a> {
-    fn new(d: &'a [u8]) -> Self {
-        Self { d, pos: 0 }
-    }
-    fn rem(&self) -> usize {
-        self.d.len().saturating_sub(self.pos)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        let b = *self.d.get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-    fn i8(&mut self) -> Option<i8> {
-        self.u8().map(|b| b as i8)
-    }
-    fn u16(&mut self) -> Option<u16> {
-        let s = self.take(2)?;
-        Some(u16::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Option<u32> {
-        let s = self.take(4)?;
-        Some(u32::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Option<u64> {
-        let s = self.take(8)?;
-        Some(u64::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        let s = self.d.get(self.pos..end)?;
-        self.pos = end;
-        Some(s)
-    }
-    fn cstr(&mut self) -> Option<&'a str> {
-        let rest = self.d.get(self.pos..)?;
-        let nul = rest.iter().position(|&b| b == 0)?;
-        let s = std::str::from_utf8(&rest[..nul]).ok()?;
-        self.pos += nul + 1;
-        Some(s)
-    }
-    fn uleb128(&mut self) -> Option<u64> {
-        let mut val = 0u64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
-            let b = self.u8()?;
-            val |= ((b & 0x7f) as u64) << shift;
-            if b & 0x80 == 0 {
-                return Some(val);
-            }
-            shift += 7;
-        }
-        None
-    }
-    fn sleb128(&mut self) -> Option<i64> {
-        let mut val = 0i64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
-            let b = self.u8()?;
-            val |= ((b & 0x7f) as i64) << shift;
-            shift += 7;
-            if b & 0x80 == 0 {
-                if shift < 64 && (b & 0x40) != 0 {
-                    val |= !0i64 << shift;
-                }
-                return Some(val);
-            }
-        }
-        None
-    }
-    fn offset(&mut self, is_64: bool) -> Option<u64> {
-        if is_64 {
-            self.u64()
-        } else {
-            self.u32().map(u64::from)
-        }
-    }
-}
-
-fn cstr_at(sec: &[u8], off: u64) -> Option<String> {
-    let rest = sec.get(off as usize..)?;
-    let nul = rest.iter().position(|&b| b == 0)?;
-    Some(String::from_utf8_lossy(&rest[..nul]).into_owned())
-}
-
-fn join_dwarf_path(dir: Option<&str>, file: &str) -> String {
-    if file.starts_with('/') {
-        return file.to_string();
-    }
-    match dir {
-        Some(d) if !d.is_empty() && d != "." => {
-            if d.ends_with('/') {
-                format!("{d}{file}")
-            } else {
-                format!("{d}/{file}")
-            }
-        }
-        _ => file.to_string(),
-    }
-}
-
-fn decode_v5_form_str_or_u64(
-    r: &mut DwarfCursor<'_>,
-    form: u64,
-    is_64: bool,
-    debug_line_str: &[u8],
-    debug_str: &[u8],
-) -> Option<(Option<String>, Option<u64>)> {
-    match form {
-        0x08 => Some((Some(r.cstr()?.to_string()), None)), // DW_FORM_string
-        0x0e => {
-            // DW_FORM_strp
-            let off = r.offset(is_64)?;
-            Some((cstr_at(debug_str, off), None))
-        }
-        0x1f => {
-            // DW_FORM_line_strp
-            let off = r.offset(is_64)?;
-            Some((cstr_at(debug_line_str, off), None))
-        }
-        0x0b => Some((None, Some(r.u8()? as u64))), // DW_FORM_data1
-        0x05 => Some((None, Some(r.u16()? as u64))), // DW_FORM_data2
-        0x06 => Some((None, Some(r.u32()? as u64))), // DW_FORM_data4
-        0x07 => Some((None, Some(r.u64()?))),       // DW_FORM_data8
-        0x1e => {
-            // DW_FORM_data16 (MD5)
-            r.take(16)?;
-            Some((None, None))
-        }
-        0x0f => Some((None, Some(r.uleb128()?))), // DW_FORM_udata
-        0x0d => Some((None, Some(r.sleb128()? as u64))), // DW_FORM_sdata
-        0x1d => {
-            // DW_FORM_strp_sup
-            r.offset(is_64)?;
-            Some((None, None))
-        }
-        0x09 => {
-            // DW_FORM_block
-            let n = r.uleb128()? as usize;
-            r.take(n)?;
-            Some((None, None))
-        }
-        _ => None,
-    }
-}
-
-fn decode_line_unit(
-    unit: &[u8],
-    is_64: bool,
-    debug_line_str: &[u8],
-    debug_str: &[u8],
-    all_files: &mut Vec<String>,
-    file_intern: &mut HashMap<String, u32>,
-    ranges: &mut Vec<(u64, u64, u32)>,
-) -> Option<()> {
-    let mut r = DwarfCursor::new(unit);
-    let version = r.u16()?;
-    if !(2..=5).contains(&version) {
-        return None;
-    }
-    let addr_size = if version >= 5 {
-        let a = r.u8()?;
-        let _seg_sel_size = r.u8()?;
-        a
-    } else {
-        8
-    };
-    let header_len = r.offset(is_64)? as usize;
-    let header_end = r.pos.checked_add(header_len)?;
-    if header_end > unit.len() {
-        return None;
-    }
-    let min_insn_len = r.u8()? as u64;
-    let max_ops_per_insn = if version >= 4 { r.u8()? as u64 } else { 1 };
-    if min_insn_len == 0 || max_ops_per_insn == 0 {
-        return None;
-    }
-    let default_is_stmt = r.u8()? != 0;
-    let line_base = r.i8()? as i64;
-    let line_range = r.u8()? as u64;
-    let opcode_base = r.u8()?;
-    let mut std_opcode_lens = Vec::with_capacity(opcode_base as usize);
-    std_opcode_lens.push(0u8);
-    for _ in 1..opcode_base {
-        std_opcode_lens.push(r.u8()?);
-    }
-
-    let mut dirs: Vec<String> = Vec::new();
-    let mut cu_files: Vec<String> = Vec::new();
-    if version >= 5 {
-        let dir_fmt_cnt = r.u8()? as usize;
-        let mut dir_fmts = Vec::with_capacity(dir_fmt_cnt);
-        for _ in 0..dir_fmt_cnt {
-            dir_fmts.push((r.uleb128()?, r.uleb128()?));
-        }
-        let dir_cnt = r.uleb128()? as usize;
-        for _ in 0..dir_cnt {
-            let mut path = String::new();
-            for &(content, form) in &dir_fmts {
-                let (s, _) =
-                    decode_v5_form_str_or_u64(&mut r, form, is_64, debug_line_str, debug_str)?;
-                if content == 1 {
-                    if let Some(p) = s {
-                        path = p;
-                    }
-                }
-            }
-            dirs.push(path);
-        }
-        let file_fmt_cnt = r.u8()? as usize;
-        let mut file_fmts = Vec::with_capacity(file_fmt_cnt);
-        for _ in 0..file_fmt_cnt {
-            file_fmts.push((r.uleb128()?, r.uleb128()?));
-        }
-        let file_cnt = r.uleb128()? as usize;
-        for _ in 0..file_cnt {
-            let mut name = String::new();
-            let mut dir_idx = 0usize;
-            for &(content, form) in &file_fmts {
-                let (s, u) =
-                    decode_v5_form_str_or_u64(&mut r, form, is_64, debug_line_str, debug_str)?;
-                match content {
-                    1 => {
-                        if let Some(p) = s {
-                            name = p;
-                        }
-                    }
-                    2 => {
-                        if let Some(idx) = u {
-                            dir_idx = idx as usize;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let full = join_dwarf_path(dirs.get(dir_idx).map(String::as_str), &name);
-            cu_files.push(full);
-        }
-    } else {
-        // DWARF v2-v4: directory index 0 is compilation dir (implicit), 1.. are listed.
-        dirs.push(String::new());
-        while r.pos < header_end {
-            let d = r.cstr()?;
-            if d.is_empty() {
-                break;
-            }
-            dirs.push(d.to_string());
-        }
-        // DWARF v2-v4: file index is 1-based; index 0 unused.
-        cu_files.push(String::new());
-        while r.pos < header_end {
-            let name = r.cstr()?;
-            if name.is_empty() {
-                break;
-            }
-            let dir_idx = r.uleb128()? as usize;
-            let _mtime = r.uleb128()?;
-            let _size = r.uleb128()?;
-            let full = join_dwarf_path(dirs.get(dir_idx).map(String::as_str), name);
-            cu_files.push(full);
-        }
-    }
-
-    r.pos = header_end;
-    let mut address = 0u64;
-    let mut op_index = 0u64;
-    let mut file_id = 1u64;
-    let mut _line = 1i64;
-    let mut _is_stmt = default_is_stmt;
-    let mut prev: Option<(u64, u64)> = None; // (addr, file_id)
-
-    let mut intern_file = |fid: u64, cu_files: &[String]| -> Option<u32> {
-        let path = cu_files.get(fid as usize)?;
-        if path.is_empty() {
-            return None;
-        }
-        if let Some(&idx) = file_intern.get(path) {
-            return Some(idx);
-        }
-        let idx = all_files.len() as u32;
-        all_files.push(path.clone());
-        file_intern.insert(path.clone(), idx);
-        Some(idx)
-    };
-
-    let mut emit_row =
-        |prev: &mut Option<(u64, u64)>, addr: u64, fid: u64, end_seq: bool, cu_files: &[String]| {
-            if let Some((pa, pf)) = *prev {
-                if addr > pa {
-                    if let Some(fidx) = intern_file(pf, cu_files) {
-                        ranges.push((pa, addr, fidx));
-                    }
-                }
-            }
-            *prev = if end_seq { None } else { Some((addr, fid)) };
-        };
-
-    let advance_pc = |address: &mut u64, op_index: &mut u64, op_adv: u64| {
-        if max_ops_per_insn == 1 {
-            *address = address.wrapping_add(op_adv.wrapping_mul(min_insn_len));
-        } else {
-            let sum = op_index.wrapping_add(op_adv);
-            *address = address.wrapping_add((sum / max_ops_per_insn).wrapping_mul(min_insn_len));
-            *op_index = sum % max_ops_per_insn;
-        }
-    };
-
-    while r.rem() > 0 {
-        let op = r.u8()?;
-        if op == 0 {
-            let ext_len = r.uleb128()? as usize;
-            let ext_end = r.pos.checked_add(ext_len)?;
-            if ext_end > unit.len() || ext_len == 0 {
-                break;
-            }
-            let sub = r.u8()?;
-            match sub {
-                1 => {
-                    // DW_LNE_end_sequence
-                    emit_row(&mut prev, address, file_id, true, &cu_files);
-                    address = 0;
-                    op_index = 0;
-                    file_id = 1;
-                    _line = 1;
-                    _is_stmt = default_is_stmt;
-                }
-                2 => {
-                    // DW_LNE_set_address
-                    address = match addr_size {
-                        8 => r.u64()?,
-                        4 => r.u32()? as u64,
-                        _ => break,
-                    };
-                    op_index = 0;
-                }
-                3 => {
-                    // DW_LNE_define_file
-                    let name = r.cstr()?;
-                    let dir_idx = r.uleb128()? as usize;
-                    let _mtime = r.uleb128()?;
-                    let _size = r.uleb128()?;
-                    let full = join_dwarf_path(dirs.get(dir_idx).map(String::as_str), name);
-                    cu_files.push(full);
-                }
-                _ => {}
-            }
-            r.pos = ext_end;
-        } else if op < opcode_base {
-            match op {
-                1 => emit_row(&mut prev, address, file_id, false, &cu_files), // DW_LNS_copy
-                2 => {
-                    let adv = r.uleb128()?;
-                    advance_pc(&mut address, &mut op_index, adv);
-                }
-                3 => {
-                    _line = _line.wrapping_add(r.sleb128()?);
-                }
-                4 => {
-                    file_id = r.uleb128()?;
-                }
-                5 => {
-                    let _col = r.uleb128()?;
-                }
-                6 => {
-                    _is_stmt = !_is_stmt;
-                }
-                7 => {} // DW_LNS_set_basic_block
-                8 => {
-                    // DW_LNS_const_add_pc
-                    if let Some(adv) =
-                        (255u64.saturating_sub(opcode_base as u64)).checked_div(line_range)
-                    {
-                        advance_pc(&mut address, &mut op_index, adv);
-                    }
-                }
-                9 => {
-                    // DW_LNS_fixed_advance_pc
-                    let adv = r.u16()? as u64;
-                    address = address.wrapping_add(adv);
-                    op_index = 0;
-                }
-                10 | 11 => {} // set_prologue_end / set_epilogue_begin
-                12 => {
-                    let _isa = r.uleb128()?;
-                }
-                other => {
-                    let nargs = std_opcode_lens.get(other as usize).copied().unwrap_or(0);
-                    for _ in 0..nargs {
-                        let _ = r.uleb128()?;
-                    }
-                }
-            }
-        } else if let Some(op_adv) = ((op - opcode_base) as u64).checked_div(line_range) {
-            let adj = (op - opcode_base) as u64;
-            let line_inc = line_base + (adj % line_range) as i64;
-            advance_pc(&mut address, &mut op_index, op_adv);
-            _line = _line.wrapping_add(line_inc);
-            emit_row(&mut prev, address, file_id, false, &cu_files);
-        }
-    }
-    Some(())
-}
-
-// ============================================================================
-// Unified diff & pattern filtering helpers
-// ============================================================================
-
-/// Extract changed target file paths from a unified diff (`+++ b/<path>` or `+++ <path>`).
-pub fn parse_diff_files(diff_text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for line in diff_text.lines() {
-        let Some(rest) = line.strip_prefix("+++ ") else {
-            continue;
-        };
-        let path_part = rest.split('\t').next().unwrap_or(rest).trim();
-        if path_part.is_empty() || path_part == "/dev/null" {
-            continue;
-        }
-        let cleaned = path_part
-            .strip_prefix("b/")
-            .or_else(|| path_part.strip_prefix("./"))
-            .unwrap_or(path_part)
-            .to_string();
-        if seen.insert(cleaned.clone()) {
-            out.push(cleaned);
         }
     }
     out
 }
 
-fn wildcard_match(pat: &str, text: &str) -> bool {
-    let (p, t) = (pat.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut match_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            match_ti = ti;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
+/// Write `RUNDIR/coverage.bin` with compact delta-encoded per-image `(vaddr, hits)` records.
+pub fn write_coverage_bin(dir: &Path, buf: &[u8], images: &[CoverageImage]) -> Res<()> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    let records: Vec<ImageSiteHits> = images
+        .iter()
+        .map(|img| {
+            let sites = img
+                .sites
+                .iter()
+                .map(|s| {
+                    let h0 = buf.get(s.slot as usize).copied().unwrap_or(0);
+                    let h1 = if s.alt_slot != NO_ALT_SLOT {
+                        buf.get(s.alt_slot as usize).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (s.addr, h0.saturating_add(h1))
+                })
+                .collect();
+            ImageSiteHits {
+                path: img.path.clone(),
+                sha256: img.sha256.clone(),
+                sites,
+            }
+        })
+        .collect();
+    let bytes = encode_coverage_bin(1, &records);
+    fs::write(dir.join(COVERAGE_BIN_NAME), bytes)
+        .map_err(|e| format!("write {}: {e}", dir.join(COVERAGE_BIN_NAME).display()))
+}
+
+/// Read `coverage.bin` back into a `CoverageBin`.
+pub fn read_coverage_bin(path: &Path) -> Res<CoverageBin> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Res<&[u8]> {
+        let end = pos
+            .checked_add(n)
+            .ok_or_else(|| "coverage.bin: length overflow".to_string())?;
+        let s = data
+            .get(*pos..end)
+            .ok_or_else(|| "coverage.bin: truncated".to_string())?;
+        *pos = end;
+        Ok(s)
+    };
+    if take(&mut pos, 8)? != COVERAGE_BIN_MAGIC {
+        return Err("coverage.bin: bad magic or version".into());
+    }
+    let runs = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
+    let n_img = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+    let mut images = Vec::with_capacity(n_img.min(256));
+    for _ in 0..n_img {
+        let plen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let path = String::from_utf8(take(&mut pos, plen)?.to_vec())
+            .map_err(|e| format!("coverage.bin: bad image path utf8: {e}"))?;
+        let slen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let sha256 = String::from_utf8(take(&mut pos, slen)?.to_vec())
+            .map_err(|e| format!("coverage.bin: bad sha256 utf8: {e}"))?;
+        let ns = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let mut sites = Vec::with_capacity(ns.min(1 << 20));
+        if ns > 0 {
+            let mut addr = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+            for _ in 0..ns {
+                let delta = read_uleb128(&data, &mut pos)?;
+                addr = addr.saturating_add(delta);
+                let hits = take(&mut pos, 1)?[0];
+                sites.push((addr, hits));
+            }
+        }
+        images.push(ImageSiteHits {
+            path,
+            sha256,
+            sites,
+        });
+    }
+    Ok(CoverageBin { runs, images })
+}
+
+type ImageKey = (String, String);
+type MergedImageMap = HashMap<ImageKey, (String, String, BTreeMap<u64, u8>)>;
+type SymAggEntry = (String, String, Option<String>, u64, u64);
+
+/// Incremental union of per-run `coverage.bin` files accumulated during a `patina sweep`, written
+/// once to `SWEEP_DIR/coverage.bin` so `--keep fail` / `--keep none` can prune per-run sidecars
+/// without losing sweep-wide coverage.
+#[derive(Default)]
+pub struct SweepCoverageUnion {
+    runs: u32,
+    images: MergedImageMap,
+    order: Vec<ImageKey>,
+}
+
+impl SweepCoverageUnion {
+    /// Load any existing `SWEEP_DIR/coverage.bin` when resuming a sweep.
+    pub fn load_existing(dir: &Path) -> Self {
+        let mut u = Self::default();
+        u.merge_dir(dir);
+        u
+    }
+
+    /// Merge `dir/coverage.bin` (if present) into the sweep union.
+    pub fn merge_dir(&mut self, dir: &Path) {
+        let p = dir.join(COVERAGE_BIN_NAME);
+        let Ok(bin) = read_coverage_bin(&p) else {
+            return;
+        };
+        self.runs = self.runs.saturating_add(bin.runs);
+        for img in bin.images {
+            let key = (img.sha256.clone(), img.path.clone());
+            if !self.images.contains_key(&key) {
+                self.order.push(key.clone());
+            }
+            let entry = self
+                .images
+                .entry(key)
+                .or_insert_with(|| (img.path, img.sha256, BTreeMap::new()));
+            for (addr, hits) in img.sites {
+                let slot = entry.2.entry(addr).or_insert(0);
+                *slot = slot.saturating_add(hits);
+            }
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
+
+    /// Persist the unioned sweep coverage to `dir/coverage.bin` (no-op if empty).
+    pub fn write_to(&self, dir: &Path) -> Res<()> {
+        if self.runs == 0 || self.order.is_empty() {
+            return Ok(());
+        }
+        let images: Vec<ImageSiteHits> = self
+            .order
+            .iter()
+            .filter_map(|k| self.images.get(k))
+            .map(|(path, sha256, map)| ImageSiteHits {
+                path: path.clone(),
+                sha256: sha256.clone(),
+                sites: map.iter().map(|(&a, &h)| (a, h)).collect(),
+            })
+            .collect();
+        let bytes = encode_coverage_bin(self.runs, &images);
+        fs::write(dir.join(COVERAGE_BIN_NAME), bytes)
+            .map_err(|e| format!("write {}: {e}", dir.join(COVERAGE_BIN_NAME).display()))
     }
-    pi == p.len()
 }
 
-fn matches_file_pattern(pat: &str, file_path: &str) -> bool {
-    if pat.contains('*') {
-        let base = Path::new(file_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(file_path);
-        wildcard_match(pat, file_path) || wildcard_match(pat, base)
+// ---------------------------------------------------------------------------
+// DWARF `.debug_line` + `DW_AT_comp_dir` decoder via `gimli`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct LineRange {
+    lo: u64,
+    hi: u64,
+    file: String,
+    line: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LineTable {
+    ranges: Vec<LineRange>,
+}
+
+/// Status of DWARF line information for an ELF image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LineInfoStatus {
+    Ok,
+    Missing,
+    Error(String),
+}
+
+impl LineTable {
+    /// Load and decode `.debug_line` (joined with CU `DW_AT_comp_dir` from `.debug_info` when
+    /// available) from an ELF binary using `gimli`. Transparently handles compressed sections
+    /// (`-gz=zlib` / `-gz=zstd`) and surfaces decode errors instead of swallowing them.
+    fn from_elf(elf: &Elf<'_>) -> (Self, LineInfoStatus) {
+        let load = |name: &str| -> Result<Option<Cow<'_, [u8]>>, String> { elf.section_data(name) };
+        let debug_line_bytes = match load(".debug_line") {
+            Ok(Some(b)) => b,
+            Ok(None) => return (Self::default(), LineInfoStatus::Missing),
+            Err(e) => return (Self::default(), LineInfoStatus::Error(e)),
+        };
+        let debug_line_str_bytes = match load(".debug_line_str") {
+            Ok(Some(b)) => b,
+            Ok(None) => Cow::Borrowed(&[][..]),
+            Err(e) => return (Self::default(), LineInfoStatus::Error(e)),
+        };
+        let debug_str_bytes = match load(".debug_str") {
+            Ok(Some(b)) => b,
+            Ok(None) => Cow::Borrowed(&[][..]),
+            Err(e) => return (Self::default(), LineInfoStatus::Error(e)),
+        };
+        let debug_info_bytes = load(".debug_info").ok().flatten();
+        let debug_abbrev_bytes = load(".debug_abbrev").ok().flatten();
+
+        let debug_line = gimli::DebugLine::new(&debug_line_bytes, LittleEndian);
+        let debug_line_str = gimli::DebugLineStr::new(&debug_line_str_bytes, LittleEndian);
+        let debug_str = gimli::DebugStr::new(&debug_str_bytes, LittleEndian);
+
+        // Map `stmt_list` offset -> `DW_AT_comp_dir` from `.debug_info` so relative DWARF file
+        // paths join cleanly against the compilation directory.
+        let mut comp_dirs: HashMap<usize, String> = HashMap::new();
+        if let (Some(info_b), Some(abbrev_b)) = (&debug_info_bytes, &debug_abbrev_bytes) {
+            let debug_info = gimli::DebugInfo::new(info_b, LittleEndian);
+            let debug_abbrev = gimli::DebugAbbrev::new(abbrev_b, LittleEndian);
+            let mut units = debug_info.units();
+            while let Ok(Some(hdr)) = units.next() {
+                let Ok(abbrevs) = hdr.abbreviations(&debug_abbrev) else {
+                    continue;
+                };
+                let mut entries = hdr.entries(&abbrevs);
+                let Ok(Some((_, root))) = entries.next_dfs() else {
+                    continue;
+                };
+                let stmt_list = root
+                    .attr_value(gimli::DW_AT_stmt_list)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| match v {
+                        gimli::AttributeValue::DebugLineRef(off) => Some(off.0),
+                        gimli::AttributeValue::Udata(u) => Some(u as usize),
+                        _ => None,
+                    });
+                let comp_dir = root
+                    .attr_value(gimli::DW_AT_comp_dir)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| attr_to_string(v, &debug_str, &debug_line_str));
+                if let (Some(off), Some(dir)) = (stmt_list, comp_dir) {
+                    comp_dirs.insert(off, dir);
+                }
+            }
+        }
+
+        match Self::parse_gimli(
+            &debug_line_bytes,
+            debug_line,
+            &debug_str,
+            &debug_line_str,
+            &comp_dirs,
+        ) {
+            Ok(tbl) if tbl.ranges.is_empty() => (tbl, LineInfoStatus::Missing),
+            Ok(tbl) => (tbl, LineInfoStatus::Ok),
+            Err(e) => (Self::default(), LineInfoStatus::Error(e)),
+        }
+    }
+
+    fn parse_gimli(
+        debug_line_bytes: &[u8],
+        debug_line: gimli::DebugLine<EndianSlice<'_, LittleEndian>>,
+        debug_str: &gimli::DebugStr<EndianSlice<'_, LittleEndian>>,
+        debug_line_str: &gimli::DebugLineStr<EndianSlice<'_, LittleEndian>>,
+        comp_dirs: &HashMap<usize, String>,
+    ) -> Result<Self, String> {
+        let mut ranges = Vec::new();
+        let mut offset = 0usize;
+        let section_len = debug_line_bytes.len();
+        let base_ptr = debug_line_bytes.as_ptr() as usize;
+        while offset < section_len {
+            let comp_dir = comp_dirs.get(&offset).map(|s| s.as_str());
+            let comp_dir_slice = comp_dir.map(|s| EndianSlice::new(s.as_bytes(), LittleEndian));
+            let program = debug_line
+                .program(gimli::DebugLineOffset(offset), 8, comp_dir_slice, None)
+                .map_err(|e| format!("DWARF .debug_line at offset {offset:#x}: {e}"))?;
+            let unit_end = program.header().raw_program_buf().slice().as_ptr() as usize
+                + program.header().raw_program_buf().len()
+                - base_ptr;
+
+            let mut rows = program.rows();
+            let mut prev: Option<(u64, String, u32)> = None;
+            while let Some((header, row)) = rows
+                .next_row()
+                .map_err(|e| format!("DWARF .debug_line row decode at {offset:#x}: {e}"))?
+            {
+                let addr = row.address();
+                if let Some((pa, pf, pl)) = prev.take() {
+                    if addr > pa && !pf.is_empty() {
+                        ranges.push(LineRange {
+                            lo: pa,
+                            hi: addr,
+                            file: pf,
+                            line: pl,
+                        });
+                    }
+                }
+                if !row.end_sequence() {
+                    let file = row
+                        .file(header)
+                        .and_then(|fe| {
+                            format_dwarf_path(header, fe, comp_dir, debug_str, debug_line_str)
+                        })
+                        .unwrap_or_default();
+                    let line = row.line().map_or(0, |l| l.get() as u32);
+                    prev = Some((addr, file, line));
+                }
+            }
+            if unit_end <= offset {
+                break;
+            }
+            offset = unit_end;
+        }
+        ranges.sort_by_key(|r| (r.lo, r.hi));
+        Ok(Self { ranges })
+    }
+
+    pub fn lookup(&self, addr: u64) -> Option<(&str, u32)> {
+        let i = self.ranges.partition_point(|r| r.lo <= addr);
+        if i == 0 {
+            return None;
+        }
+        let r = &self.ranges[i - 1];
+        (addr < r.hi).then_some((r.file.as_str(), r.line))
+    }
+}
+
+fn attr_to_string(
+    val: gimli::AttributeValue<EndianSlice<'_, LittleEndian>>,
+    debug_str: &gimli::DebugStr<EndianSlice<'_, LittleEndian>>,
+    debug_line_str: &gimli::DebugLineStr<EndianSlice<'_, LittleEndian>>,
+) -> Option<String> {
+    let slice = match val {
+        gimli::AttributeValue::String(s) => s,
+        gimli::AttributeValue::DebugStrRef(off) => debug_str.get_str(off).ok()?,
+        gimli::AttributeValue::DebugLineStrRef(off) => debug_line_str.get_str(off).ok()?,
+        _ => return None,
+    };
+    Some(String::from_utf8_lossy(slice.slice()).into_owned())
+}
+
+fn format_dwarf_path(
+    header: &gimli::LineProgramHeader<EndianSlice<'_, LittleEndian>>,
+    fe: &gimli::FileEntry<EndianSlice<'_, LittleEndian>>,
+    comp_dir: Option<&str>,
+    debug_str: &gimli::DebugStr<EndianSlice<'_, LittleEndian>>,
+    debug_line_str: &gimli::DebugLineStr<EndianSlice<'_, LittleEndian>>,
+) -> Option<String> {
+    let name = attr_to_string(fe.path_name(), debug_str, debug_line_str)?;
+    if name.starts_with('/') {
+        return Some(clean_path(&name));
+    }
+    let dir = fe
+        .directory(header)
+        .and_then(|d| attr_to_string(d, debug_str, debug_line_str));
+    let combined = match (comp_dir, dir.as_deref()) {
+        (_, Some(d)) if d.starts_with('/') => format!("{d}/{name}"),
+        (Some(cd), Some(d)) if !d.is_empty() && d != "." => format!("{cd}/{d}/{name}"),
+        (Some(cd), _) if !cd.is_empty() => format!("{cd}/{name}"),
+        (None, Some(d)) if !d.is_empty() && d != "." => format!("{d}/{name}"),
+        _ => name,
+    };
+    Some(clean_path(&combined))
+}
+
+/// Normalize `.` and `..` path components without touching the filesystem.
+fn clean_path(p: &str) -> String {
+    let abs = p.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|&last| last != "..") {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if abs {
+        format!("/{}", parts.join("/"))
     } else {
-        let norm_pat = pat.strip_prefix("./").unwrap_or(pat);
-        file_path == norm_pat
-            || file_path.ends_with(&format!("/{norm_pat}"))
-            || file_path.contains(norm_pat)
+        parts.join("/")
     }
 }
 
-fn matches_symbol_pattern(pat: &str, sym: &str) -> bool {
+// ---------------------------------------------------------------------------
+// Unified diff parsing & path/symbol matching
+// ---------------------------------------------------------------------------
+
+/// Extract changed target file paths (`+++ b/<path>`) from a unified diff (`git diff`).
+pub fn parse_diff_files(diff_text: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for line in diff_text.lines() {
+        let Some(rest) = line.strip_prefix("+++ ") else {
+            continue;
+        };
+        let path = rest.split('\t').next().unwrap_or(rest).trim();
+        if path == "/dev/null" || path.is_empty() {
+            continue;
+        }
+        let cleaned = path
+            .strip_prefix("b/")
+            .or_else(|| path.strip_prefix("a/"))
+            .unwrap_or(path)
+            .trim_start_matches("./");
+        let cleaned = clean_path(cleaned);
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            files.push(cleaned);
+        }
+    }
+    files
+}
+
+/// Match a source file path against a pattern on whole path components (or glob via `glob_match`).
+///
+/// For example:
+/// - `main.c` matches `main.c`, `src/main.c`, `/repo/src/main.c`, and does NOT match `domain.c`.
+/// - `src/main.c` matches `src/main.c` and `/repo/src/main.c`, and does NOT match `other/main.c`.
+/// - `*.c` / `src/*.rs` use glob matching against both the full path and any component suffix.
+fn file_matches(file: &str, pat: &str) -> bool {
+    let norm_file = clean_path(file);
+    let norm_pat = clean_path(pat);
+    if norm_pat.is_empty() {
+        return false;
+    }
+    if norm_pat.contains('*') {
+        if glob_match(&norm_pat, &norm_file) {
+            return true;
+        }
+        // Also allow globbing against trailing path component suffixes (e.g. `src/*.c` on `/repo/src/a.c`).
+        for (idx, _) in norm_file.match_indices('/') {
+            if glob_match(&norm_pat, &norm_file[idx + 1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if norm_file == norm_pat {
+        return true;
+    }
+    // Whole-component suffix match: `norm_file` ends with `/<norm_pat>`.
+    norm_file
+        .strip_suffix(norm_pat.as_str())
+        .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+fn symbol_matches(sym: &str, pat: &str) -> bool {
     if pat.contains('*') {
-        wildcard_match(pat, sym)
+        glob_match(pat, sym)
     } else {
-        sym.contains(pat)
+        sym == pat || sym.contains(pat)
     }
 }
 
-// ============================================================================
-// `patina inspect coverage` report types & entry point
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Offline ELF symbol + DWARF resolution & `patina inspect coverage`
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize)]
-pub struct ImageCoverageEntry {
+pub struct ImageRow {
     pub path: String,
     pub sha256: String,
     pub instrumented_sites: u64,
     pub sites_hit: u64,
-    pub site_coverage_pct: f64,
-    pub host_elf_resolved: bool,
-    pub has_symbols: bool,
-    pub has_dwarf_lines: bool,
+    pub site_coverage_pct: Option<f64>,
+    pub line_info: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct SymbolCoverageEntry {
+pub struct SymbolRow {
     pub image: String,
     pub symbol: String,
+    pub addr: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     pub instrumented_sites: u64,
     pub sites_hit: u64,
-    pub site_coverage_pct: f64,
+    pub site_coverage_pct: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct FileCoverageEntry {
+pub struct FileRow {
     pub file: String,
     pub instrumented_sites: u64,
     pub sites_hit: u64,
-    pub site_coverage_pct: f64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct TargetedCoverageSummary {
-    pub file_patterns: Vec<String>,
-    pub symbol_patterns: Vec<String>,
-    pub instrumented_sites: u64,
-    pub sites_hit: u64,
-    pub site_coverage_pct: f64,
+    pub site_coverage_pct: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CoverageInspectReport {
-    pub path: String,
     pub runs: usize,
     pub map_size: u64,
     pub instrumented_sites: u64,
     pub sites_hit: u64,
-    pub site_coverage_pct: f64,
+    pub site_coverage_pct: Option<f64>,
+    pub images: Vec<ImageRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<SymbolRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub targeted: Option<TargetedCoverageSummary>,
-    pub images: Vec<ImageCoverageEntry>,
-    pub symbols: Vec<SymbolCoverageEntry>,
-    pub files: Vec<FileCoverageEntry>,
+    pub diff_files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targeted_sites: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targeted_sites_hit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targeted_coverage_pct: Option<Option<f64>>,
 }
 
-fn pct(hit: u64, total: u64) -> f64 {
+fn pct_opt(hit: u64, total: u64) -> Option<f64> {
     if total == 0 {
-        0.0
-    } else {
-        ((hit as f64 / total as f64) * 10_000.0).round() / 100.0
-    }
-}
-
-/// Host path resolver from a run's `run.json` (mirrors `guest_profile::SymbolCache`).
-struct HostPathResolver {
-    program_guest: Option<String>,
-    program_host: Option<PathBuf>,
-    machine_progs: Vec<(String, PathBuf)>,
-    mounts: Vec<(String, PathBuf)>,
-}
-
-impl HostPathResolver {
-    fn from_run_json(run_json: &Value) -> Self {
-        let program_guest = run_json["program"]["guest"].as_str().map(str::to_string);
-        let program_host = run_json["program"]["host"].as_str().map(PathBuf::from);
-        let mut machine_progs = Vec::new();
-        if let Some(arr) = run_json["machine_programs"].as_array() {
-            for m in arr {
-                if let (Some(g), Some(h)) = (m["guest"].as_str(), m["host"].as_str()) {
-                    machine_progs.push((g.to_string(), PathBuf::from(h)));
-                }
-            }
-        }
-        let mut mounts = Vec::new();
-        if let Some(arr) = run_json["config"]["mounts"].as_array() {
-            for m in arr {
-                if let (Some(src), Some(dst)) = (m["src"].as_str(), m["dst"].as_str()) {
-                    mounts.push((dst.to_string(), PathBuf::from(src)));
-                }
-            }
-        }
-        Self {
-            program_guest,
-            program_host,
-            machine_progs,
-            mounts,
-        }
-    }
-
-    fn resolve(&self, guest_path: &str) -> Option<PathBuf> {
-        if self.program_guest.as_deref() == Some(guest_path) {
-            if let Some(h) = &self.program_host {
-                if h.is_file() {
-                    return Some(h.clone());
-                }
-            }
-        }
-        for (g, h) in &self.machine_progs {
-            if g == guest_path && h.is_file() {
-                return Some(h.clone());
-            }
-        }
-        for (dst, src) in &self.mounts {
-            if let Some(rest) = guest_path.strip_prefix(&format!("{dst}/")) {
-                let c = src.join(rest);
-                if c.is_file() {
-                    return Some(c);
-                }
-            }
-        }
-        let direct = Path::new(guest_path);
-        if direct.is_file() {
-            return Some(direct.to_path_buf());
-        }
-        for (prefix, repl) in [("/lib/", "/usr/lib/"), ("/lib64/", "/usr/lib64/")] {
-            if let Some(rest) = guest_path.strip_prefix(prefix) {
-                let c = Path::new(repl).join(rest);
-                if c.is_file() {
-                    return Some(c);
-                }
-            }
-        }
         None
+    } else {
+        Some(((hit as f64 / total as f64) * 10000.0).round() / 100.0)
     }
 }
 
-fn discover_run_dirs(path: &Path) -> Res<Vec<PathBuf>> {
-    if !path.is_dir() {
-        return Err(format!("{}: not a directory", path.display()));
+fn fmt_pct(p: Option<f64>) -> String {
+    match p {
+        Some(v) => format!("{v:.2}%"),
+        None => "n/a".to_string(),
     }
-    if path.join("result.json").is_file() || path.join(COVERAGE_BIN_NAME).is_file() {
-        return Ok(vec![path.to_path_buf()]);
-    }
-    let mut out = Vec::new();
-    let search_roots = if path.join("runs").is_dir() {
-        vec![path.join("runs"), path.to_path_buf()]
-    } else {
-        vec![path.to_path_buf()]
-    };
-    for root in search_roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p.is_dir()
-                && (p.join("result.json").is_file() || p.join(COVERAGE_BIN_NAME).is_file())
-            {
-                out.push(p);
-            }
-        }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out.sort();
-    if out.is_empty() {
-        return Err(format!(
-            "{}: no run directories with result.json or {COVERAGE_BIN_NAME} found",
-            path.display()
-        ));
-    }
-    Ok(out)
 }
 
-fn lookup_symbol(symbols: &[(u64, u64, String)], vaddr: u64) -> Option<&str> {
-    if symbols.is_empty() {
-        return None;
-    }
-    let idx = symbols.partition_point(|(addr, _, _)| *addr <= vaddr);
-    if idx == 0 {
-        return None;
-    }
-    let (saddr, ssize, ref sname) = symbols[idx - 1];
-    let within = if ssize > 0 {
-        vaddr < saddr.saturating_add(ssize)
-    } else {
-        vaddr.saturating_sub(saddr) < 64 * 1024
-    };
-    within.then_some(sname.as_str())
+struct ResolvedImage {
+    syms: Vec<(u64, u64, String)>, // (lo, hi, name) sorted by lo
+    lines: LineTable,
+    line_status: LineInfoStatus,
 }
 
-/// Entry point for `patina inspect coverage PATH [options]`.
-pub fn inspect_coverage(args: &Args) -> Res<ExitCode> {
-    let usage = "usage: patina inspect coverage PATH [--format text|json] [--out FILE] [--by image|symbol|file] [--filter-file PAT]... [--filter-symbol PAT]... [--diff FILE]";
-    if args.positional.len() != 1 {
-        return Err(usage.into());
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
     }
-    let path = PathBuf::from(&args.positional[0]);
-    let format = args.last("--format").unwrap_or("text");
-    if !matches!(format, "text" | "json") {
-        return Err(format!("--format: expected text or json, got {format}"));
-    }
-    let by = args.last("--by");
-    if let Some(b) = by {
-        if !matches!(b, "image" | "symbol" | "file") {
-            return Err(format!("--by: expected image, symbol, or file, got {b}"));
-        }
-    }
-    let out_path = args.last("--out");
-
-    let mut file_patterns: Vec<String> = Vec::new();
-    for raw in args.all("--filter-file") {
-        for part in raw.split(',') {
-            let s = part.trim();
-            if !s.is_empty() {
-                file_patterns.push(s.to_string());
-            }
-        }
-    }
-    if let Some(diff_path) = args.last("--diff") {
-        let diff_text = if diff_path == "-" {
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .map_err(|e| format!("read stdin diff: {e}"))?;
-            s
-        } else {
-            fs::read_to_string(diff_path).map_err(|e| format!("read --diff {diff_path}: {e}"))?
-        };
-        for f in parse_diff_files(&diff_text) {
-            if !file_patterns.contains(&f) {
-                file_patterns.push(f);
-            }
-        }
-    }
-    let mut symbol_patterns: Vec<String> = Vec::new();
-    for raw in args.all("--filter-symbol") {
-        for part in raw.split(',') {
-            let s = part.trim();
-            if !s.is_empty() {
-                symbol_patterns.push(s.to_string());
-            }
-        }
-    }
-
-    let report = build_coverage_report(&path, &file_patterns, &symbol_patterns)?;
-    let rendered = if format == "json" {
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n"
-    } else {
-        format_text_report(&report, by)
-    };
-    if let Some(dst) = out_path {
-        fs::write(dst, rendered).map_err(|e| format!("write {dst}: {e}"))?;
-    } else {
-        print!("{rendered}");
-    }
-    Ok(ExitCode::SUCCESS)
+    s
 }
 
-pub fn build_coverage_report(
-    path: &Path,
-    file_patterns: &[String],
-    symbol_patterns: &[String],
-) -> Res<CoverageInspectReport> {
-    let run_dirs = discover_run_dirs(path)?;
-    // Merge site hits per (path, sha256) across all runs in the campaign.
-    // Value: (path, sha256, BTreeMap<vaddr, hits>, Option<HostPathResolver>)
-    type MergedImageSites = (BTreeMap<u64, u8>, Option<PathBuf>);
-    let mut merged: BTreeMap<(String, String), MergedImageSites> = BTreeMap::new();
-    let mut fallback_images: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
-    let mut runs_with_cov = 0usize;
-
-    for rdir in &run_dirs {
-        let run_json: Value = fs::read_to_string(rdir.join("run.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Value::Null);
-        let resolver = HostPathResolver::from_run_json(&run_json);
-
-        let bin_path = rdir.join(COVERAGE_BIN_NAME);
-        if bin_path.is_file() {
-            let imgs = read_coverage_bin(&bin_path)?;
-            if !imgs.is_empty() {
-                runs_with_cov += 1;
-            }
-            for img in imgs {
-                let host = resolver.resolve(&img.path);
-                let img_path = img.path.clone();
-                let entry = merged
-                    .entry((img.path, img.sha256))
-                    .or_insert_with(|| (BTreeMap::new(), host));
-                if entry.1.is_none() {
-                    entry.1 = resolver.resolve(&img_path);
-                }
-                for (addr, hits) in img.sites {
-                    let slot = entry.0.entry(addr).or_insert(0);
-                    *slot = (*slot).max(hits);
-                }
-            }
-        } else if let Ok(s) = fs::read_to_string(rdir.join("result.json")) {
-            if let Ok(v) = serde_json::from_str::<Value>(&s) {
-                if let Some(arr) = v["coverage"]["images"].as_array() {
-                    if !arr.is_empty() {
-                        runs_with_cov += 1;
-                    }
-                    for item in arr {
-                        let p = item["path"].as_str().unwrap_or("").to_string();
-                        let sha = item["sha256"].as_str().unwrap_or("").to_string();
-                        let inst = item["instrumented_sites"].as_u64().unwrap_or(0);
-                        let hit = item["sites_hit"].as_u64().unwrap_or(0);
-                        let e = fallback_images.entry((p, sha)).or_insert((inst, 0));
-                        e.0 = e.0.max(inst);
-                        e.1 = e.1.max(hit);
-                    }
-                }
-            }
+fn resolve_elf(path: &str, expected_sha256: &str) -> Result<ResolvedImage, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{path}: cannot read binary: {e}"))?;
+    if !expected_sha256.is_empty() {
+        let actual = sha256_hex(&bytes);
+        if actual != expected_sha256 {
+            return Err(format!(
+                "{path}: sha256 mismatch (coverage was captured for {expected_sha256}, binary on disk is {actual}); refusing symbol/file attribution for rebuilt or modified binary"
+            ));
         }
     }
-
-    let has_filters = !file_patterns.is_empty() || !symbol_patterns.is_empty();
-    let mut total_sites = 0u64;
-    let mut total_hits = 0u64;
-    let mut targeted_sites = 0u64;
-    let mut targeted_hits = 0u64;
-    let mut images_out = Vec::new();
-    let mut sym_agg: BTreeMap<(String, String), (Option<String>, u64, u64)> = BTreeMap::new();
-    let mut file_agg: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-
-    if merged.is_empty() && !fallback_images.is_empty() {
-        for ((img_path, sha), (inst, hit)) in fallback_images {
-            total_sites += inst;
-            total_hits += hit;
-            images_out.push(ImageCoverageEntry {
-                path: img_path,
-                sha256: sha,
-                instrumented_sites: inst,
-                sites_hit: hit,
-                site_coverage_pct: pct(hit, inst),
-                host_elf_resolved: false,
-                has_symbols: false,
-                has_dwarf_lines: false,
-            });
-        }
-    } else {
-        for ((img_path, sha), (sites_map, host_opt)) in &merged {
-            let elf_bytes = host_opt.as_ref().and_then(|h| fs::read(h).ok());
-            let elf = elf_bytes.as_deref().and_then(|b| Elf::parse(b).ok());
-            let symbols = elf.as_ref().map(|e| e.symbols()).unwrap_or_default();
-            let lines = elf.as_ref().map(LineTable::from_elf).unwrap_or_default();
-            let has_symbols = !symbols.is_empty();
-            let has_dwarf_lines = !lines.ranges.is_empty();
-            let mod_name = Path::new(img_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(img_path)
-                .to_string();
-
-            let inst = sites_map.len() as u64;
-            let mut hit = 0u64;
-            for (&addr, &h) in sites_map {
-                let is_hit = h > 0;
-                if is_hit {
-                    hit += 1;
-                }
-                let sym_name = lookup_symbol(&symbols, addr)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{mod_name}+{addr:#x}"));
-                let file_name = lines.lookup(addr).map(str::to_string);
-
-                let file_ok = file_patterns.is_empty()
-                    || file_name
-                        .as_deref()
-                        .is_some_and(|f| file_patterns.iter().any(|p| matches_file_pattern(p, f)));
-                let sym_ok = symbol_patterns.is_empty()
-                    || symbol_patterns
-                        .iter()
-                        .any(|p| matches_symbol_pattern(p, &sym_name));
-                let matched = file_ok && sym_ok;
-
-                if has_filters && matched {
-                    targeted_sites += 1;
-                    if is_hit {
-                        targeted_hits += 1;
-                    }
-                }
-                if !has_filters || matched {
-                    let se = sym_agg
-                        .entry((mod_name.clone(), sym_name))
-                        .or_insert_with(|| (file_name.clone(), 0, 0));
-                    if se.0.is_none() {
-                        se.0 = file_name.clone();
-                    }
-                    se.1 += 1;
-                    if is_hit {
-                        se.2 += 1;
-                    }
-                    if let Some(f) = file_name {
-                        let fe = file_agg.entry(f).or_insert((0, 0));
-                        fe.0 += 1;
-                        if is_hit {
-                            fe.1 += 1;
-                        }
-                    }
-                }
-            }
-            total_sites += inst;
-            total_hits += hit;
-            images_out.push(ImageCoverageEntry {
-                path: img_path.clone(),
-                sha256: sha.clone(),
-                instrumented_sites: inst,
-                sites_hit: hit,
-                site_coverage_pct: pct(hit, inst),
-                host_elf_resolved: elf.is_some(),
-                has_symbols,
-                has_dwarf_lines,
-            });
-        }
-    }
-
-    let mut symbols_out: Vec<SymbolCoverageEntry> = sym_agg
+    let elf = Elf::parse(&bytes).map_err(|e| format!("{path}: invalid ELF: {e}"))?;
+    let mut syms: Vec<(u64, u64, String)> = elf
+        .symbols()
         .into_iter()
-        .map(|((image, symbol), (file, inst, hit))| SymbolCoverageEntry {
-            image,
-            symbol,
-            file,
-            instrumented_sites: inst,
-            sites_hit: hit,
-            site_coverage_pct: pct(hit, inst),
-        })
+        .filter(|(_, size, name)| *size > 0 && !name.is_empty())
+        .map(|(vaddr, size, name)| (vaddr, vaddr.saturating_add(size), name))
         .collect();
-    symbols_out.sort_by(|a, b| {
-        b.instrumented_sites
-            .cmp(&a.instrumented_sites)
-            .then_with(|| a.symbol.cmp(&b.symbol))
-    });
-
-    let mut files_out: Vec<FileCoverageEntry> = file_agg
-        .into_iter()
-        .map(|(file, (inst, hit))| FileCoverageEntry {
-            file,
-            instrumented_sites: inst,
-            sites_hit: hit,
-            site_coverage_pct: pct(hit, inst),
-        })
-        .collect();
-    files_out.sort_by(|a, b| {
-        b.instrumented_sites
-            .cmp(&a.instrumented_sites)
-            .then_with(|| a.file.cmp(&b.file))
-    });
-
-    let targeted = has_filters.then(|| TargetedCoverageSummary {
-        file_patterns: file_patterns.to_vec(),
-        symbol_patterns: symbol_patterns.to_vec(),
-        instrumented_sites: targeted_sites,
-        sites_hit: targeted_hits,
-        site_coverage_pct: pct(targeted_hits, targeted_sites),
-    });
-
-    Ok(CoverageInspectReport {
-        path: path.display().to_string(),
-        runs: runs_with_cov.max(run_dirs.len()),
-        map_size: proto::plan::COVERAGE_SIZE,
-        instrumented_sites: total_sites,
-        sites_hit: total_hits,
-        site_coverage_pct: pct(total_hits, total_sites),
-        targeted,
-        images: images_out,
-        symbols: symbols_out,
-        files: files_out,
+    syms.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+    let (lines, line_status) = LineTable::from_elf(&elf);
+    Ok(ResolvedImage {
+        syms,
+        lines,
+        line_status,
     })
 }
 
-fn format_text_report(r: &CoverageInspectReport, by: Option<&str>) -> String {
-    let mut s = String::new();
-    s.push_str(&format!("Patina Relative Coverage ({})\n", r.path));
-    s.push_str(&format!(
-        "  runs: {}   sites hit: {} / {} ({:.2}%)   bitmap: {} slots\n",
-        r.runs, r.sites_hit, r.instrumented_sites, r.site_coverage_pct, r.map_size
-    ));
-    if let Some(t) = &r.targeted {
-        s.push_str(&format!(
-            "  targeted: {} / {} ({:.2}%)",
-            t.sites_hit, t.instrumented_sites, t.site_coverage_pct
-        ));
-        if !t.file_patterns.is_empty() {
-            s.push_str(&format!("   files=[{}]", t.file_patterns.join(", ")));
+fn lookup_sym(syms: &[(u64, u64, String)], addr: u64) -> Option<(u64, &str)> {
+    let i = syms.partition_point(|s| s.0 <= addr);
+    for s in syms[..i].iter().rev() {
+        if addr < s.1 {
+            return Some((s.0, s.2.as_str()));
         }
-        if !t.symbol_patterns.is_empty() {
-            s.push_str(&format!("   symbols=[{}]", t.symbol_patterns.join(", ")));
-        }
-        s.push('\n');
-    }
-
-    let show_images = by.is_none() || by == Some("image");
-    let show_files = by.is_none() || by == Some("file");
-    let show_symbols = by.is_none() || by == Some("symbol");
-
-    if show_images && !r.images.is_empty() {
-        s.push_str("\nImages\n");
-        for img in &r.images {
-            s.push_str(&format!(
-                "  {:>6.2}%  {:>6} / {:<6}  {}\n",
-                img.site_coverage_pct, img.sites_hit, img.instrumented_sites, img.path
-            ));
+        if addr.saturating_sub(s.0) > (1 << 20) {
+            break;
         }
     }
+    None
+}
 
-    if show_files && !r.files.is_empty() {
-        let limit = if by == Some("file") {
-            r.files.len()
-        } else {
-            25.min(r.files.len())
-        };
-        s.push_str(&format!(
-            "\nSource Files (showing {limit} of {})\n",
-            r.files.len()
-        ));
-        for f in &r.files[..limit] {
-            s.push_str(&format!(
-                "  {:>6.2}%  {:>6} / {:<6}  {}\n",
-                f.site_coverage_pct, f.sites_hit, f.instrumented_sites, f.file
-            ));
+/// Discover `coverage.bin` files under `roots`.
+///
+/// - If a root itself holds `coverage.bin` (single run dir or sweep dir with unioned
+///   `SWEEP_DIR/coverage.bin`), use it directly.
+/// - Otherwise use `crate::report::collect` to find nested run directories (`seed-N`,
+///   `seed-N/CASE`, etc.) and report any run directories that lacked `coverage.bin`.
+fn collect_coverage_bins(roots: &[PathBuf]) -> Res<(Vec<PathBuf>, usize)> {
+    let mut bins = Vec::new();
+    let mut missing = 0usize;
+    for root in roots {
+        let direct = root.join(COVERAGE_BIN_NAME);
+        if direct.is_file() {
+            bins.push(direct);
+            continue;
         }
-    }
-
-    if show_symbols && !r.symbols.is_empty() {
-        let limit = if by == Some("symbol") {
-            r.symbols.len()
-        } else {
-            25.min(r.symbols.len())
-        };
-        s.push_str(&format!(
-            "\nSymbols (showing {limit} of {})\n",
-            r.symbols.len()
-        ));
-        for sym in &r.symbols[..limit] {
-            if let Some(ref f) = sym.file {
-                s.push_str(&format!(
-                    "  {:>6.2}%  {:>6} / {:<6}  {} ({})\n",
-                    sym.site_coverage_pct, sym.sites_hit, sym.instrumented_sites, sym.symbol, f
-                ));
+        if root.join("result.json").is_file() {
+            missing += 1;
+            continue;
+        }
+        let runs = crate::report::collect(std::slice::from_ref(root))?;
+        for r in runs {
+            let p = r.dir.join(COVERAGE_BIN_NAME);
+            if p.is_file() {
+                bins.push(p);
             } else {
+                missing += 1;
+            }
+        }
+    }
+    bins.sort();
+    bins.dedup();
+    Ok((bins, missing))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GroupBy {
+    Image,
+    Symbol,
+    File,
+}
+
+pub struct InspectOptions {
+    pub dirs: Vec<PathBuf>,
+    pub by: GroupBy,
+    pub filter_files: Vec<String>,
+    pub filter_symbols: Vec<String>,
+    pub diff_files: Option<Vec<String>>,
+}
+
+pub fn build_coverage_report(opts: &InspectOptions) -> Res<CoverageInspectReport> {
+    let (bin_paths, missing_bins) = collect_coverage_bins(&opts.dirs)?;
+    if bin_paths.is_empty() {
+        return Err(
+            "no coverage.bin found in the given path(s); run with --coverage enabled".into(),
+        );
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    if missing_bins > 0 {
+        warnings.push(format!(
+            "{missing_bins} run director{} lacked coverage.bin and {} excluded from the union",
+            if missing_bins == 1 { "y" } else { "ies" },
+            if missing_bins == 1 { "was" } else { "were" }
+        ));
+    }
+
+    let mut total_runs = 0usize;
+    // Keyed by `(sha256, path)` -> `(path, sha256, BTreeMap<addr, saturating_hits>)`.
+    let mut merged: MergedImageMap = HashMap::new();
+    let mut order: Vec<ImageKey> = Vec::new();
+
+    for p in &bin_paths {
+        let bin = read_coverage_bin(p)?;
+        total_runs += bin.runs as usize;
+        for img in bin.images {
+            let key = (img.sha256.clone(), img.path.clone());
+            if !merged.contains_key(&key) {
+                order.push(key.clone());
+            }
+            let entry = merged
+                .entry(key)
+                .or_insert_with(|| (img.path, img.sha256, BTreeMap::new()));
+            for (addr, hits) in img.sites {
+                let slot = entry.2.entry(addr).or_insert(0);
+                *slot = slot.saturating_add(hits);
+            }
+        }
+    }
+
+    let needs_elf = opts.by != GroupBy::Image
+        || !opts.filter_files.is_empty()
+        || !opts.filter_symbols.is_empty()
+        || opts.diff_files.is_some();
+
+    let mut image_rows = Vec::new();
+    // Key symbols by `(image_idx, sym_addr)` so same-named `static` functions in different TUs
+    // stay distinct rows.
+    let mut sym_agg: HashMap<(usize, u64), SymAggEntry> = HashMap::new();
+    let mut file_agg: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut total_sites = 0u64;
+    let mut total_sites_hit = 0u64;
+    let mut targeted_sites = 0u64;
+    let mut targeted_sites_hit = 0u64;
+
+    for (img_idx, key) in order.iter().enumerate() {
+        let (path, sha256, site_map) = &merged[key];
+        let img_sites = site_map.len() as u64;
+        let img_hit = site_map.values().filter(|&&h| h > 0).count() as u64;
+        total_sites += img_sites;
+        total_sites_hit += img_hit;
+
+        let resolved = if needs_elf {
+            Some(resolve_elf(path, sha256)?)
+        } else {
+            None
+        };
+
+        let line_info_str = match resolved.as_ref().map(|r| &r.line_status) {
+            Some(LineInfoStatus::Ok) => "ok".to_string(),
+            Some(LineInfoStatus::Missing) => {
+                if opts.by == GroupBy::File
+                    || !opts.filter_files.is_empty()
+                    || opts.diff_files.is_some()
+                {
+                    warnings.push(format!(
+                        "{path}: no DWARF .debug_line info found (compile with -g for source-file attribution)"
+                    ));
+                }
+                "missing".to_string()
+            }
+            Some(LineInfoStatus::Error(e)) => {
+                warnings.push(format!("{path}: DWARF line info unreadable ({e})"));
+                format!("error: {e}")
+            }
+            None => "unchecked".to_string(),
+        };
+
+        image_rows.push(ImageRow {
+            path: path.clone(),
+            sha256: sha256.clone(),
+            instrumented_sites: img_sites,
+            sites_hit: img_hit,
+            site_coverage_pct: pct_opt(img_hit, img_sites),
+            line_info: line_info_str,
+        });
+
+        let Some(res) = resolved else {
+            continue;
+        };
+
+        for (&addr, &hits) in site_map {
+            let hit = u64::from(hits > 0);
+            let sym_opt = lookup_sym(&res.syms, addr);
+            let file_opt = res.lines.lookup(addr).map(|(f, _)| f);
+
+            let matches_diff = match &opts.diff_files {
+                Some(df) => file_opt.is_some_and(|f| df.iter().any(|p| file_matches(f, p))),
+                None => true,
+            };
+            let matches_file_filter = if opts.filter_files.is_empty() {
+                true
+            } else {
+                file_opt.is_some_and(|f| opts.filter_files.iter().any(|p| file_matches(f, p)))
+            };
+            let matches_sym_filter = if opts.filter_symbols.is_empty() {
+                true
+            } else {
+                sym_opt
+                    .is_some_and(|(_, s)| opts.filter_symbols.iter().any(|p| symbol_matches(s, p)))
+            };
+
+            if !(matches_diff && matches_file_filter && matches_sym_filter) {
+                continue;
+            }
+            targeted_sites += 1;
+            targeted_sites_hit += hit;
+
+            let (sym_addr, sym_name) = match sym_opt {
+                Some((sa, sn)) => (sa, sn),
+                None => (0, "<unknown>"),
+            };
+            let s_entry = sym_agg.entry((img_idx, sym_addr)).or_insert_with(|| {
+                (
+                    path.clone(),
+                    sym_name.to_string(),
+                    file_opt.map(|f| f.to_string()),
+                    0,
+                    0,
+                )
+            });
+            if s_entry.2.is_none() {
+                s_entry.2 = file_opt.map(|f| f.to_string());
+            }
+            s_entry.3 += 1;
+            s_entry.4 += hit;
+
+            if let Some(f) = file_opt {
+                let f_entry = file_agg.entry(f.to_string()).or_insert((0, 0));
+                f_entry.0 += 1;
+                f_entry.1 += hit;
+            }
+        }
+    }
+
+    let mut symbols: Vec<SymbolRow> = sym_agg
+        .into_iter()
+        .map(
+            |((_, addr), (image, symbol, file, instrumented_sites, sites_hit))| SymbolRow {
+                image,
+                symbol,
+                addr,
+                file,
+                instrumented_sites,
+                sites_hit,
+                site_coverage_pct: pct_opt(sites_hit, instrumented_sites),
+            },
+        )
+        .collect();
+    symbols.sort_by(|a, b| {
+        b.sites_hit
+            .cmp(&a.sites_hit)
+            .then_with(|| b.instrumented_sites.cmp(&a.instrumented_sites))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.addr.cmp(&b.addr))
+    });
+
+    let mut files: Vec<FileRow> = file_agg
+        .into_iter()
+        .map(|(file, (instrumented_sites, sites_hit))| FileRow {
+            file,
+            instrumented_sites,
+            sites_hit,
+            site_coverage_pct: pct_opt(sites_hit, instrumented_sites),
+        })
+        .collect();
+    files.sort_by(|a, b| {
+        b.sites_hit
+            .cmp(&a.sites_hit)
+            .then_with(|| b.instrumented_sites.cmp(&a.instrumented_sites))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+
+    let has_filter = opts.diff_files.is_some()
+        || !opts.filter_files.is_empty()
+        || !opts.filter_symbols.is_empty();
+
+    Ok(CoverageInspectReport {
+        runs: total_runs,
+        map_size: proto::plan::COVERAGE_SIZE,
+        instrumented_sites: total_sites,
+        sites_hit: total_sites_hit,
+        site_coverage_pct: pct_opt(total_sites_hit, total_sites),
+        images: image_rows,
+        symbols: if opts.by == GroupBy::Symbol || !opts.filter_symbols.is_empty() {
+            symbols
+        } else {
+            Vec::new()
+        },
+        files: if opts.by == GroupBy::File
+            || opts.diff_files.is_some()
+            || !opts.filter_files.is_empty()
+        {
+            files
+        } else {
+            Vec::new()
+        },
+        warnings,
+        diff_files: opts.diff_files.clone(),
+        targeted_sites: has_filter.then_some(targeted_sites),
+        targeted_sites_hit: has_filter.then_some(targeted_sites_hit),
+        targeted_coverage_pct: has_filter.then(|| pct_opt(targeted_sites_hit, targeted_sites)),
+    })
+}
+
+fn format_text(rep: &CoverageInspectReport, by: GroupBy) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "Relative Coverage ({} run{}, {} bitmap slots)\n",
+        rep.runs,
+        if rep.runs == 1 { "" } else { "s" },
+        rep.map_size
+    ));
+    s.push_str(&format!(
+        "  total: {} / {} sites hit ({})\n",
+        rep.sites_hit,
+        rep.instrumented_sites,
+        fmt_pct(rep.site_coverage_pct)
+    ));
+    if let (Some(th), Some(ts), Some(tp)) = (
+        rep.targeted_sites_hit,
+        rep.targeted_sites,
+        rep.targeted_coverage_pct,
+    ) {
+        s.push_str(&format!(
+            "  targeted: {th} / {ts} sites hit ({})\n",
+            fmt_pct(tp)
+        ));
+    }
+    for w in &rep.warnings {
+        s.push_str(&format!("  warning: {w}\n"));
+    }
+
+    match by {
+        GroupBy::Image => {
+            s.push_str("\nImages\n");
+            for img in &rep.images {
                 s.push_str(&format!(
-                    "  {:>6.2}%  {:>6} / {:<6}  {}\n",
-                    sym.site_coverage_pct, sym.sites_hit, sym.instrumented_sites, sym.symbol
+                    "  {:>6} / {:<6} ({:>7})  {}\n",
+                    img.sites_hit,
+                    img.instrumented_sites,
+                    fmt_pct(img.site_coverage_pct),
+                    img.path
+                ));
+            }
+        }
+        GroupBy::Symbol => {
+            s.push_str("\nSymbols\n");
+            for sym in &rep.symbols {
+                let loc = sym
+                    .file
+                    .as_deref()
+                    .map(|f| format!("  [{f}]"))
+                    .unwrap_or_default();
+                s.push_str(&format!(
+                    "  {:>6} / {:<6} ({:>7})  {}{loc}\n",
+                    sym.sites_hit,
+                    sym.instrumented_sites,
+                    fmt_pct(sym.site_coverage_pct),
+                    sym.symbol
+                ));
+            }
+        }
+        GroupBy::File => {
+            s.push_str("\nSource Files\n");
+            for f in &rep.files {
+                s.push_str(&format!(
+                    "  {:>6} / {:<6} ({:>7})  {}\n",
+                    f.sites_hit,
+                    f.instrumented_sites,
+                    fmt_pct(f.site_coverage_pct),
+                    f.file
                 ));
             }
         }
     }
     s
+}
+
+/// CLI entrypoint for `patina inspect coverage`.
+pub fn inspect_coverage(args: &Args) -> Res<ExitCode> {
+    let dirs: Vec<PathBuf> = if args.positional.is_empty() {
+        vec![PathBuf::from("patina-out/run")]
+    } else {
+        args.positional.iter().map(PathBuf::from).collect()
+    };
+    let format = args.last("--format").unwrap_or("text");
+    if !matches!(format, "text" | "json") {
+        return Err(format!(
+            "unknown --format {format:?} (expected text or json)"
+        ));
+    }
+    let diff_files = match args.last("--diff") {
+        Some(path) => {
+            let text = fs::read_to_string(path).map_err(|e| format!("read --diff {path}: {e}"))?;
+            Some(parse_diff_files(&text))
+        }
+        None => None,
+    };
+    let default_by = if diff_files.is_some() || !args.all("--filter-file").is_empty() {
+        GroupBy::File
+    } else if !args.all("--filter-symbol").is_empty() {
+        GroupBy::Symbol
+    } else {
+        GroupBy::Image
+    };
+    let by = match args.last("--by") {
+        Some("image") => GroupBy::Image,
+        Some("symbol") => GroupBy::Symbol,
+        Some("file") => GroupBy::File,
+        Some(other) => {
+            return Err(format!(
+                "unknown --by {other:?} (expected image, symbol, or file)"
+            ))
+        }
+        None => default_by,
+    };
+    let opts = InspectOptions {
+        dirs,
+        by,
+        filter_files: args.all("--filter-file").to_vec(),
+        filter_symbols: args.all("--filter-symbol").to_vec(),
+        diff_files,
+    };
+    let rep = build_coverage_report(&opts)?;
+    let rendered = match format {
+        "json" => {
+            serde_json::to_string_pretty(&rep)
+                .map_err(|e| format!("serialize coverage report: {e}"))?
+                + "\n"
+        }
+        _ => format_text(&rep, by),
+    };
+    if let Some(out) = args.last("--out") {
+        fs::write(out, rendered).map_err(|e| format!("write {out}: {e}"))?;
+    } else {
+        print!("{rendered}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -1286,134 +1367,175 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn compute_image_coverage_counts_single_and_dual_edge_sites() {
+    fn compute_image_coverage_fast_and_general_match() {
         let mut buf = vec![0u8; proto::plan::COVERAGE_SIZE as usize];
-        buf[10] = 3;
-        buf[21] = 1; // alt_slot hit on dual-edge arm64 site
-        let img = CoverageImage {
-            path: "/bin/app".into(),
-            sha256: "ab".repeat(32),
-            sites: Arc::new(vec![
-                CovSite {
-                    addr: 0x1000,
-                    slot: 10,
-                    alt_slot: NO_ALT_SLOT,
-                },
-                CovSite {
-                    addr: 0x1010,
-                    slot: 11,
-                    alt_slot: NO_ALT_SLOT,
-                },
-                CovSite {
-                    addr: 0x1020,
-                    slot: 20,
-                    alt_slot: 21,
-                },
-            ]),
-        };
-        let (ts, th, te, imgs) = compute_image_coverage(&buf, &[img]);
-        assert_eq!((ts, th, te), (3, 2, 4));
-        assert_eq!(imgs.len(), 1);
-        assert_eq!(imgs[0].instrumented_sites, 3);
-        assert_eq!(imgs[0].sites_hit, 2);
-        assert_eq!(imgs[0].instrumented_edges, 4);
-        assert_eq!(imgs[0].edges_hit, 2);
-    }
-
-    #[test]
-    fn coverage_bin_round_trips() {
-        let mut buf = vec![0u8; 64];
-        buf[5] = 7;
-        buf[6] = 2;
-        let img = CoverageImage {
-            path: "/bin/demo".into(),
-            sha256: "deadbeef".into(),
-            sites: Arc::new(vec![
-                CovSite {
-                    addr: 0x401000,
-                    slot: 5,
-                    alt_slot: 6,
-                },
-                CovSite {
-                    addr: 0x401020,
-                    slot: 9,
-                    alt_slot: NO_ALT_SLOT,
-                },
-            ]),
-        };
-        let dir = std::env::temp_dir().join(format!("patina-cov-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        write_coverage_bin(&dir, &buf, &[img]).unwrap();
-        let read = read_coverage_bin(&dir.join(COVERAGE_BIN_NAME)).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].path, "/bin/demo");
-        assert_eq!(read[0].sha256, "deadbeef");
-        assert_eq!(read[0].sites, vec![(0x401000, 9), (0x401020, 0)]);
-    }
-
-    #[test]
-    fn dwarf_v4_debug_line_decodes_ranges() {
-        // Minimal DWARF v4 .debug_line unit:
-        // dir[1] = "src", file[1] = ("main.c", dir=1)
-        // program: set_address(0x1000), copy, advance_pc(0x20), copy, advance_pc(0x10), end_sequence
-        let mut hdr = vec![
-            1,            // min_insn_len
-            1,            // max_ops_per_insn
-            1,            // default_is_stmt
-            (-5i8) as u8, // line_base
-            14,           // line_range
-            13,           // opcode_base
+        buf[100] = 3;
+        buf[101] = 0;
+        buf[102] = 0;
+        buf[103] = 5;
+        buf[104] = 1;
+        let sites = vec![
+            CovSite {
+                addr: 0x1000,
+                slot: 100,
+                alt_slot: NO_ALT_SLOT,
+            },
+            CovSite {
+                addr: 0x1010,
+                slot: 101,
+                alt_slot: NO_ALT_SLOT,
+            },
+            CovSite {
+                addr: 0x1020,
+                slot: 102,
+                alt_slot: 103,
+            },
+            CovSite {
+                addr: 0x1030,
+                slot: 104,
+                alt_slot: NO_ALT_SLOT,
+            },
         ];
-        hdr.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]); // std_opcode_lens
-        hdr.extend_from_slice(b"src\0\0"); // include_directories
-        hdr.extend_from_slice(b"main.c\0"); // file[1] name
-        hdr.extend_from_slice(&[1, 0, 0]); // dir_idx=1, mtime=0, size=0
-        hdr.push(0); // end of file_names
-
-        let mut prog = Vec::new();
-        // DW_LNE_set_address 0x1000 (len=9, sub=2, addr=0x1000)
-        prog.extend_from_slice(&[0, 9, 2]);
-        prog.extend_from_slice(&0x1000u64.to_le_bytes());
-        prog.push(1); // DW_LNS_copy
-        prog.extend_from_slice(&[2, 0x20]); // DW_LNS_advance_pc 0x20
-        prog.push(1); // DW_LNS_copy
-        prog.extend_from_slice(&[2, 0x10]); // DW_LNS_advance_pc 0x10
-        prog.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
-
-        let mut unit = Vec::new();
-        let unit_len = 2 + 4 + hdr.len() + prog.len();
-        unit.extend_from_slice(&(unit_len as u32).to_le_bytes());
-        unit.extend_from_slice(&4u16.to_le_bytes()); // DWARF v4
-        unit.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
-        unit.extend_from_slice(&hdr);
-        unit.extend_from_slice(&prog);
-
-        let lt = LineTable::parse(&unit, &[], &[]);
-        assert_eq!(lt.lookup(0x0fff), None);
-        assert_eq!(lt.lookup(0x1000), Some("src/main.c"));
-        assert_eq!(lt.lookup(0x102f), Some("src/main.c"));
-        assert_eq!(lt.lookup(0x1030), None);
+        let fast = FastSlotMap::build(&sites).expect("contiguous sites build FastSlotMap");
+        let img_fast = CoverageImage {
+            path: "/bin/demo".into(),
+            sha256: "abc".into(),
+            sites: Arc::new(sites.clone()),
+            fast_slots: Some(Arc::new(fast)),
+        };
+        let img_slow = CoverageImage {
+            path: "/bin/demo".into(),
+            sha256: "abc".into(),
+            sites: Arc::new(sites),
+            fast_slots: None,
+        };
+        let sf = compute_image_coverage(&buf, &[img_fast]);
+        let ss = compute_image_coverage(&buf, &[img_slow]);
+        assert_eq!(sf.total_sites, 4);
+        assert_eq!(sf.total_sites_hit, 3);
+        assert_eq!(sf.total_edges, 5);
+        assert_eq!(sf.slot_collisions, 0);
+        assert_eq!(sf.images, ss.images);
     }
 
     #[test]
-    fn parse_diff_extracts_changed_files() {
+    fn count_slot_collisions_detects_cross_image_overlap() {
+        let s1 = vec![
+            CovSite {
+                addr: 0x1000,
+                slot: 10,
+                alt_slot: NO_ALT_SLOT,
+            },
+            CovSite {
+                addr: 0x1010,
+                slot: 11,
+                alt_slot: NO_ALT_SLOT,
+            },
+        ];
+        let s2 = vec![
+            CovSite {
+                addr: 0x2000,
+                slot: 11,
+                alt_slot: NO_ALT_SLOT,
+            },
+            CovSite {
+                addr: 0x2010,
+                slot: 12,
+                alt_slot: NO_ALT_SLOT,
+            },
+        ];
+        let img1 = CoverageImage {
+            path: "/a".into(),
+            sha256: "1".into(),
+            fast_slots: FastSlotMap::build(&s1).map(Arc::new),
+            sites: Arc::new(s1),
+        };
+        let img2 = CoverageImage {
+            path: "/b".into(),
+            sha256: "2".into(),
+            fast_slots: FastSlotMap::build(&s2).map(Arc::new),
+            sites: Arc::new(s2),
+        };
+        assert_eq!(count_slot_collisions(&[img1, img2]), 1);
+    }
+
+    #[test]
+    fn coverage_bin_round_trips_and_unions() {
+        let tmp = std::env::temp_dir().join(format!("patina-covbin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let r1 = tmp.join("r1");
+        let r2 = tmp.join("r2");
+        fs::create_dir_all(&r1).unwrap();
+        fs::create_dir_all(&r2).unwrap();
+
+        let sites = Arc::new(vec![
+            CovSite {
+                addr: 0x401000,
+                slot: 5,
+                alt_slot: NO_ALT_SLOT,
+            },
+            CovSite {
+                addr: 0x401020,
+                slot: 6,
+                alt_slot: 7,
+            },
+        ]);
+        let img = CoverageImage {
+            path: "/app/bin".into(),
+            sha256: "deadbeef".into(),
+            sites,
+            fast_slots: None,
+        };
+        let mut buf1 = vec![0u8; 32];
+        buf1[5] = 4;
+        write_coverage_bin(&r1, &buf1, std::slice::from_ref(&img)).unwrap();
+
+        let mut buf2 = vec![0u8; 32];
+        buf2[7] = 2;
+        write_coverage_bin(&r2, &buf2, &[img]).unwrap();
+
+        let mut union = SweepCoverageUnion::default();
+        union.merge_dir(&r1);
+        union.merge_dir(&r2);
+        union.write_to(&tmp).unwrap();
+
+        let got = read_coverage_bin(&tmp.join(COVERAGE_BIN_NAME)).unwrap();
+        assert_eq!(got.runs, 2);
+        assert_eq!(got.images.len(), 1);
+        assert_eq!(got.images[0].sites, vec![(0x401000, 4), (0x401020, 2)]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_diff_and_whole_component_file_matching() {
         let diff = "\
-diff --git a/src/raft.rs b/src/raft.rs
---- a/src/raft.rs
-+++ b/src/raft.rs
-@@ -1,3 +1,4 @@
-+fn new_fn() {}
-diff --git a/src/old.rs b/src/old.rs
---- a/src/old.rs
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -1 +1 @@
+-a
++b
+diff --git a/old.c b/old.c
+--- a/old.c
 +++ /dev/null
-diff --git a/lib/wal.c b/lib/wal.c
---- /dev/null
-+++ b/lib/wal.c\t2026-01-01
 ";
-        assert_eq!(
-            parse_diff_files(diff),
-            vec!["src/raft.rs".to_string(), "lib/wal.c".to_string()]
-        );
+        assert_eq!(parse_diff_files(diff), vec!["src/main.c"]);
+
+        let del_only = "\
+diff --git a/gone.c b/gone.c
+--- a/gone.c
++++ /dev/null
+";
+        assert!(parse_diff_files(del_only).is_empty());
+
+        // Whole path component matching: `main.c` must NEVER match `domain.c`.
+        assert!(file_matches("main.c", "main.c"));
+        assert!(file_matches("src/main.c", "main.c"));
+        assert!(file_matches("/repo/src/main.c", "src/main.c"));
+        assert!(!file_matches("domain.c", "main.c"));
+        assert!(!file_matches("src/domain.c", "main.c"));
+        assert!(!file_matches("other/main.c", "src/main.c"));
+        assert!(file_matches("/repo/src/foo.rs", "src/*.rs"));
     }
 }

@@ -173,7 +173,7 @@ impl CoverageFilter {
     }
 }
 
-fn glob_match(pat: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, text: &str) -> bool {
     let (p, t) = (pat.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut match_ti) = (None, 0usize);
@@ -205,6 +205,7 @@ pub struct CoverageImage {
     pub path: String,
     pub sha256: String,
     pub sites: Arc<Vec<CovSite>>,
+    pub fast_slots: Option<Arc<crate::coverage::FastSlotMap>>,
 }
 
 /// What the broker answers for one file.
@@ -219,6 +220,7 @@ enum Entry {
         dict: Arc<Vec<Vec<u8>>>,
         /// Host-only coverage site table (non-empty when planned with `PLAN_FLAG_COVERAGE`).
         cov_sites: Arc<Vec<CovSite>>,
+        fast_slots: Option<Arc<crate::coverage::FastSlotMap>>,
         report: ImageReport,
     },
     None(u64, ImageReport),
@@ -1233,12 +1235,14 @@ impl Planner {
         let (counts_vec, dict_vec, cov_sites_vec) =
             read_counts_and_dict(&file, counts, hdr[R_HDR], nc, nd, ncov);
         report.counts = counts_vec;
+        let fast_slots = crate::coverage::FastSlotMap::build(&cov_sites_vec).map(Arc::new);
         Ok(Entry::Plan {
             file: Arc::new(file),
             hdr,
             loads: Arc::new(loads),
             dict: Arc::new(dict_vec),
             cov_sites: Arc::new(cov_sites_vec),
+            fast_slots,
             report,
         })
     }
@@ -1303,7 +1307,10 @@ impl Planner {
         if self.seen.lock().unwrap().insert(k) {
             self.reported.lock().unwrap().push(report.clone());
             if let Entry::Plan {
-                cov_sites, report, ..
+                cov_sites,
+                fast_slots,
+                report,
+                ..
             } = &e
             {
                 if !cov_sites.is_empty() {
@@ -1311,6 +1318,7 @@ impl Planner {
                         path: report.path.clone(),
                         sha256: report.sha256.clone(),
                         sites: Arc::clone(cov_sites),
+                        fast_slots: fast_slots.clone(),
                     });
                 }
             }
@@ -1350,37 +1358,15 @@ impl Planner {
             .collect()
     }
 
-    /// Coverage-instrumented images mapped during this run (or warmed in `known` for
-    /// zygote-forked batch runs where the child inherited mappings without calling `answer()`).
-    pub fn coverage_images(&self) -> Vec<CoverageImage> {
-        let reported = self.cov_reported.lock().unwrap();
-        if !reported.is_empty() {
-            return reported.clone();
-        }
-        drop(reported);
-        let known = self.known.lock().unwrap();
-        let mut out: Vec<CoverageImage> = Vec::new();
-        let mut seen_sha = std::collections::HashSet::new();
-        for entry in known.values() {
-            if let Entry::Plan {
-                cov_sites, report, ..
-            } = entry
-            {
-                if !cov_sites.is_empty() && seen_sha.insert(report.sha256.clone()) {
-                    out.push(CoverageImage {
-                        path: report.path.clone(),
-                        sha256: report.sha256.clone(),
-                        sites: Arc::clone(cov_sites),
-                    });
-                }
-            }
-        }
-        out.sort_by(|a, b| {
-            let a_so = a.path.contains(".so");
-            let b_so = b.path.contains(".so");
-            a_so.cmp(&b_so).then_with(|| a.path.cmp(&b.path))
-        });
-        out
+    /// Coverage-instrumented images mapped during this session (exact: no cross-case fallback).
+    pub fn cov_reported(&self) -> Vec<CoverageImage> {
+        self.cov_reported.lock().unwrap().clone()
+    }
+
+    /// Take and clear the coverage-instrumented images reported so far in this session
+    /// (used to snapshot a freshly warmed zygote's base image set before forking children).
+    pub fn take_cov_reported(&self) -> Vec<CoverageImage> {
+        std::mem::take(&mut *self.cov_reported.lock().unwrap())
     }
 }
 

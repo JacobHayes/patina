@@ -523,7 +523,10 @@ fn run_chain_inner(
             let coverage = if o.cfg.coverage {
                 let cov_images = planner
                     .as_deref()
-                    .map(|p| p.coverage_images())
+                    .map(|p| match bw.as_deref() {
+                        Some(w) => w.coverage_images(p),
+                        None => p.cov_reported(),
+                    })
                     .unwrap_or_default();
                 if let Some(w) = bw.as_deref() {
                     let bytes = w.coverage_bytes();
@@ -1348,11 +1351,12 @@ fn finalize_coverage(
     if cov_images.is_empty() {
         return Ok(());
     }
-    let (ts, th, te, imgs) = crate::coverage::compute_image_coverage(buf, cov_images);
-    rep.instrumented_sites = ts;
-    rep.sites_hit = th;
-    rep.instrumented_edges = te;
-    rep.images = imgs;
+    let stats = crate::coverage::compute_image_coverage(buf, cov_images);
+    rep.instrumented_sites = stats.total_sites;
+    rep.sites_hit = stats.total_sites_hit;
+    rep.instrumented_edges = stats.total_edges;
+    rep.slot_collisions = stats.slot_collisions;
+    rep.images = stats.images;
     if let Some(dir) = out {
         crate::coverage::write_coverage_bin(dir, buf, cov_images)?;
     }

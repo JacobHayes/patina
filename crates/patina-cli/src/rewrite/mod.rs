@@ -33,7 +33,6 @@ pub(crate) mod elf;
 mod flags;
 pub mod par;
 mod plan;
-#[cfg(test)]
 pub(crate) use plan::CovSite;
 pub(crate) use plan::NO_ALT_SLOT;
 #[cfg(target_arch = "x86_64")]
