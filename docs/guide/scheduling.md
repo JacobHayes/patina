@@ -58,7 +58,7 @@ requiring debug information or ELF symbols. Additional starts are reported as
   `patina sweep` print a `load-time points:` line naming files, mappings or large unreached
   `.text` regions that went without points, and a `host-dependence:` line when potential
   host-dependent gaps remain (such as unpatched `cpuid` byte-pattern candidates in dark code,
-  unscanned JIT/shared mappings, or RWX executable mappings), along with a suggested
+  or unscanned/RWX executable `mmap`/`mprotect` mapping events), along with a suggested
   `patina verify --vary` check. Every run records the full machine-readable breakdown under
   `result.json`'s `instrumentation` (`scheduling`, `host_dependence`, `verification`), and
   `report.json` surfaces any gap even if it affected a single seed. Timestamp-counter reads

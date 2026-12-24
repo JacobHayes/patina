@@ -1441,38 +1441,41 @@ pub fn build(
         max_dark_pct: f64,
         max_cpuid_unpatched: u64,
     }
+    #[derive(Default)]
+    struct SweepInst {
+        with_plans: usize,
+        taken: u64,
+        unplanned_images_runs: usize,
+        unplanned_mappings_runs: usize,
+        max_unplanned_mappings: u64,
+        dropped_plans_runs: usize,
+        restored_plans_runs: usize,
+        dark_code_runs: usize,
+        max_dark_bytes: u64,
+        max_dark_pct: f64,
+        cpuid_unpatched_runs: usize,
+        max_cpuid_unpatched: u64,
+        cpuid_unpatched_notable_runs: usize,
+        max_cpuid_unpatched_notable: u64,
+        unscanned_exec_runs: usize,
+        max_unscanned_exec: u64,
+        rwx_exec_runs: usize,
+        max_rwx_exec: u64,
+        rejected_insn_runs: usize,
+        insn_table_full_runs: usize,
+        counted_insn_runs: usize,
+        max_counted_insn: u64,
+        refused_runs: usize,
+        suggested_vary: Vec<String>,
+    }
     let mut planned: BTreeMap<String, SweepImg> = BTreeMap::new();
-    let (mut with_plans, mut taken) = (0, 0);
-    let mut runs_with_unplanned_images: usize = 0;
-    let mut runs_with_unplanned_mappings: usize = 0;
-    let mut max_unplanned_mappings: u64 = 0;
-    let mut runs_with_dropped_plans: usize = 0;
-    let mut runs_with_restored_plans: usize = 0;
-    let mut runs_with_dark_code: usize = 0;
-    let mut max_dark_bytes: u64 = 0;
-    let mut max_dark_pct: f64 = 0.0;
-    let mut runs_with_cpuid_unpatched: usize = 0;
-    let mut max_cpuid_unpatched: u64 = 0;
-    let mut runs_with_cpuid_unpatched_notable: usize = 0;
-    let mut max_cpuid_unpatched_notable: u64 = 0;
-    let mut runs_with_unscanned_exec: usize = 0;
-    let mut max_unscanned_exec: u64 = 0;
-    let mut runs_with_rwx_exec: usize = 0;
-    let mut max_rwx_exec: u64 = 0;
-    let mut runs_with_rejected_insn: usize = 0;
-    let mut runs_with_insn_table_full: usize = 0;
-    let mut runs_with_counted_insn: usize = 0;
-    let mut max_counted_insn: u64 = 0;
-    let mut runs_with_host_ro_opens: usize = 0;
-    let mut max_host_ro_opens: u64 = 0;
-    let mut runs_with_refused: usize = 0;
-    let mut suggested_checks: Vec<String> = vec![];
+    let mut sw = SweepInst::default();
 
     for r in runs {
         let w = &r.result["rewrite"];
         if let Some(l) = w["images"].as_array() {
-            with_plans += 1;
-            taken += w["points"].as_u64().unwrap_or(0);
+            sw.with_plans += 1;
+            sw.taken += w["points"].as_u64().unwrap_or(0);
             let mut run_unplanned = false;
             let mut run_dark = false;
             let mut run_cu: u64 = 0;
@@ -1503,36 +1506,38 @@ pub fn build(
                 }
             }
             if run_unplanned {
-                runs_with_unplanned_images += 1;
+                sw.unplanned_images_runs += 1;
             }
             if run_dark {
-                runs_with_dark_code += 1;
+                sw.dark_code_runs += 1;
             }
             if run_cu > 0 {
-                runs_with_cpuid_unpatched += 1;
-                max_cpuid_unpatched = max_cpuid_unpatched.max(run_cu);
+                sw.cpuid_unpatched_runs += 1;
+                sw.max_cpuid_unpatched = sw.max_cpuid_unpatched.max(run_cu);
             }
             if run_cu_notable > 0 {
-                runs_with_cpuid_unpatched_notable += 1;
-                max_cpuid_unpatched_notable = max_cpuid_unpatched_notable.max(run_cu_notable);
+                sw.cpuid_unpatched_notable_runs += 1;
+                sw.max_cpuid_unpatched_notable = sw.max_cpuid_unpatched_notable.max(run_cu_notable);
             }
             let unp = w["unplanned"].as_u64().unwrap_or(0);
             if unp > 0 {
-                runs_with_unplanned_mappings += 1;
-                max_unplanned_mappings = max_unplanned_mappings.max(unp);
+                sw.unplanned_mappings_runs += 1;
+                sw.max_unplanned_mappings = sw.max_unplanned_mappings.max(unp);
             }
             if w["dropped"].as_u64().unwrap_or(0) > 0 {
-                runs_with_dropped_plans += 1;
+                sw.dropped_plans_runs += 1;
             }
             if w["restored"].as_u64().unwrap_or(0) > 0 {
-                runs_with_restored_plans += 1;
+                sw.restored_plans_runs += 1;
             }
         }
         let inst = &r.result["instrumentation"];
         let sc = &inst["scheduling"];
         if sc.is_object() {
-            max_dark_bytes = max_dark_bytes.max(sc["dark_bytes"].as_u64().unwrap_or(0));
-            max_dark_pct = max_dark_pct.max(sc["dark_pct"].as_f64().unwrap_or(0.0));
+            sw.max_dark_bytes = sw
+                .max_dark_bytes
+                .max(sc["dark_bytes"].as_u64().unwrap_or(0));
+            sw.max_dark_pct = sw.max_dark_pct.max(sc["dark_pct"].as_f64().unwrap_or(0.0));
         }
         let hd = &inst["host_dependence"];
         let unscanned = hd["unscanned_exec_mappings"]
@@ -1540,58 +1545,53 @@ pub fn build(
             .or_else(|| r.result["labels"]["unscanned_exec_mappings"].as_u64())
             .unwrap_or(0);
         if unscanned > 0 {
-            runs_with_unscanned_exec += 1;
-            max_unscanned_exec = max_unscanned_exec.max(unscanned);
+            sw.unscanned_exec_runs += 1;
+            sw.max_unscanned_exec = sw.max_unscanned_exec.max(unscanned);
         }
         let rwx = hd["rwx_exec_mappings"]
             .as_u64()
             .or_else(|| r.result["counters"]["insn"]["scan"]["rwx_exec_mappings"].as_u64())
             .unwrap_or(0);
         if rwx > 0 {
-            runs_with_rwx_exec += 1;
-            max_rwx_exec = max_rwx_exec.max(rwx);
+            sw.rwx_exec_runs += 1;
+            sw.max_rwx_exec = sw.max_rwx_exec.max(rwx);
         }
         let rej = hd["rejected_insn_sites"]
             .as_u64()
             .or_else(|| r.result["counters"]["insn"]["scan"]["rejected_sites"].as_u64())
             .unwrap_or(0);
         if rej > 0 {
-            runs_with_rejected_insn += 1;
+            sw.rejected_insn_runs += 1;
         }
         let full = hd["insn_table_full"]
             .as_u64()
             .or_else(|| r.result["counters"]["insn"]["scan"]["table_full"].as_u64())
             .unwrap_or(0);
         if full > 0 {
-            runs_with_insn_table_full += 1;
+            sw.insn_table_full_runs += 1;
         }
         let counted = hd["rdpid_sites"]
             .as_u64()
             .or_else(|| hd["pacga_sites"].as_u64())
             .unwrap_or(0);
         if counted > 0 {
-            runs_with_counted_insn += 1;
-            max_counted_insn = max_counted_insn.max(counted);
-        }
-        let hro = hd["host_ro_opens"].as_u64().unwrap_or(0);
-        if hro > 0 {
-            runs_with_host_ro_opens += 1;
-            max_host_ro_opens = max_host_ro_opens.max(hro);
+            sw.counted_insn_runs += 1;
+            sw.max_counted_insn = sw.max_counted_insn.max(counted);
         }
         if r.result["refused"]
             .as_array()
             .is_some_and(|a| !a.is_empty())
         {
-            runs_with_refused += 1;
+            sw.refused_runs += 1;
         }
-        for chk in hd["suggested_checks"]
+        for v in hd["suggested_vary"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|x| x.as_str())
         {
-            if !suggested_checks.iter().any(|s| s == chk) {
-                suggested_checks.push(chk.to_string());
+            if !sw.suggested_vary.iter().any(|s| s == v) {
+                sw.suggested_vary.push(v.to_string());
             }
         }
     }
@@ -1943,10 +1943,10 @@ pub fn build(
     if ok_exit > 0 {
         v["ok_exit"] = ok_exit.into();
     }
-    if with_plans > 0 {
+    if sw.with_plans > 0 {
         v["rewrite"] = json!({
-            "runs": with_plans,
-            "points": taken,
+            "runs": sw.with_plans,
+            "points": sw.taken,
             "images": planned.iter().map(|(p, k)| json!({
                 "path": p,
                 "planned": k.ever_planned && !k.ever_unplanned,
@@ -1963,34 +1963,32 @@ pub fn build(
             "max_rdpid_sites"
         };
         let mut hd = json!({
-            "runs_with_cpuid_unpatched": runs_with_cpuid_unpatched,
-            "max_cpuid_unpatched": max_cpuid_unpatched,
-            "runs_with_cpuid_unpatched_notable": runs_with_cpuid_unpatched_notable,
-            "max_cpuid_unpatched_notable": max_cpuid_unpatched_notable,
-            "runs_with_unscanned_exec": runs_with_unscanned_exec,
-            "max_unscanned_exec": max_unscanned_exec,
-            "runs_with_rwx_exec": runs_with_rwx_exec,
-            "max_rwx_exec": max_rwx_exec,
-            "runs_with_rejected_insn": runs_with_rejected_insn,
-            "runs_with_insn_table_full": runs_with_insn_table_full,
-            "runs_with_counted_insn": runs_with_counted_insn,
-            "runs_with_host_ro_opens": runs_with_host_ro_opens,
-            "max_host_ro_opens": max_host_ro_opens,
-            "runs_with_refused": runs_with_refused,
-            "suggested_checks": suggested_checks,
+            "runs_with_cpuid_unpatched": sw.cpuid_unpatched_runs,
+            "max_cpuid_unpatched": sw.max_cpuid_unpatched,
+            "runs_with_cpuid_unpatched_notable": sw.cpuid_unpatched_notable_runs,
+            "max_cpuid_unpatched_notable": sw.max_cpuid_unpatched_notable,
+            "runs_with_unscanned_exec": sw.unscanned_exec_runs,
+            "max_unscanned_exec": sw.max_unscanned_exec,
+            "runs_with_rwx_exec": sw.rwx_exec_runs,
+            "max_rwx_exec": sw.max_rwx_exec,
+            "runs_with_rejected_insn": sw.rejected_insn_runs,
+            "runs_with_insn_table_full": sw.insn_table_full_runs,
+            "runs_with_counted_insn": sw.counted_insn_runs,
+            "runs_with_refused": sw.refused_runs,
+            "suggested_vary": sw.suggested_vary,
         });
-        hd[counted_key] = json!(max_counted_insn);
+        hd[counted_key] = json!(sw.max_counted_insn);
         v["instrumentation"] = json!({
             "scheduling": {
-                "runs_with_plans": with_plans,
-                "runs_with_unplanned_images": runs_with_unplanned_images,
-                "runs_with_unplanned_mappings": runs_with_unplanned_mappings,
-                "max_unplanned_mappings": max_unplanned_mappings,
-                "runs_with_dropped_plans": runs_with_dropped_plans,
-                "runs_with_restored_plans": runs_with_restored_plans,
-                "runs_with_dark_code": runs_with_dark_code,
-                "max_dark_bytes": max_dark_bytes,
-                "max_dark_pct": max_dark_pct,
+                "runs_with_plans": sw.with_plans,
+                "runs_with_unplanned_images": sw.unplanned_images_runs,
+                "runs_with_unplanned_mappings": sw.unplanned_mappings_runs,
+                "max_unplanned_mappings": sw.max_unplanned_mappings,
+                "runs_with_dropped_plans": sw.dropped_plans_runs,
+                "runs_with_restored_plans": sw.restored_plans_runs,
+                "runs_with_dark_code": sw.dark_code_runs,
+                "max_dark_bytes": sw.max_dark_bytes,
+                "max_dark_pct": sw.max_dark_pct,
             },
             "host_dependence": hd,
         });
@@ -2722,14 +2720,14 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
         let un_runs = hd["runs_with_unscanned_exec"].as_u64().unwrap_or(0);
         if un_runs > 0 {
             hparts.push(format!(
-                "unscanned executable mappings (JIT/shared) in {un_runs} of {} runs",
+                "unscanned executable mapping events (JIT/shared) in {un_runs} of {} runs",
                 n("runs")
             ));
         }
         let rwx_runs = hd["runs_with_rwx_exec"].as_u64().unwrap_or(0);
         if rwx_runs > 0 {
             hparts.push(format!(
-                "RWX executable mappings in {rwx_runs} of {} runs",
+                "RWX executable mapping events in {rwx_runs} of {} runs",
                 n("runs")
             ));
         }
@@ -2754,14 +2752,18 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
         }
         if !hparts.is_empty() {
             s.push_str(&format!("host-dependence: {}", hparts.join("; ")));
-            let checks: Vec<&str> = hd["suggested_checks"]
+            let vary_list: Vec<&str> = hd["suggested_vary"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|x| x.as_str())
                 .collect();
-            if !checks.is_empty() {
-                s.push_str(&format!("; check: {}", checks.join(" or ")));
+            if !vary_list.is_empty() {
+                let cmds: Vec<String> = vary_list
+                    .iter()
+                    .map(|v| format!("patina verify --vary {v} -- <program>"))
+                    .collect();
+                s.push_str(&format!("; check: {}", cmds.join(" or ")));
             }
             s.push('\n');
         }
@@ -3811,8 +3813,7 @@ mod tests {
                     "cpuid_unpatched": 0,
                     "unscanned_exec_mappings": 0,
                     "rwx_exec_mappings": 0,
-                    "host_ro_opens": 2,
-                    "suggested_checks": [],
+                    "suggested_vary": [],
                 }
             }
         });
@@ -3841,8 +3842,7 @@ mod tests {
                     "cpuid_unpatched": 2,
                     "unscanned_exec_mappings": 1,
                     "rwx_exec_mappings": 1,
-                    "host_ro_opens": 3,
-                    "suggested_checks": ["patina verify --vary cpu", "patina verify --vary cpu,aslr"],
+                    "suggested_vary": ["cpu", "cpu,aslr"],
                 }
             }
         });
@@ -3869,6 +3869,10 @@ mod tests {
             v["instrumentation"]["host_dependence"]["runs_with_rwx_exec"],
             1
         );
+        assert_eq!(
+            v["instrumentation"]["host_dependence"]["suggested_vary"],
+            json!(["cpu", "cpu,aslr"])
+        );
         let text = render(&v, 0, None, "");
         assert!(text.contains("load-time points:"), "{text}");
         assert!(text.contains("40.0% dark in 1 of 2 runs"), "{text}");
@@ -3877,6 +3881,9 @@ mod tests {
             text.contains("up to 2 unpatched cpuid candidates (upper bound) in 1 of 2 runs"),
             "{text}"
         );
-        assert!(text.contains("patina verify --vary cpu"), "{text}");
+        assert!(
+            text.contains("patina verify --vary cpu -- <program>"),
+            "{text}"
+        );
     }
 }

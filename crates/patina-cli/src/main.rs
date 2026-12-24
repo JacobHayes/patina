@@ -266,7 +266,8 @@ fn verify(a: &Args) -> Result<ExitCode, Fail> {
             _ => return Err(error(format!("--vary: unknown variant {k}"))),
         }
     }
-    let (c, code) = verify::verify(&o, &out, runs, &vary).map_err(internal)?;
+    let vo = verify::verify(&o, &out, runs, &vary).map_err(internal)?;
+    let c = &vo.classified;
     if a.json() {
         let mut v = serde_json::json!({
             "schema": result::RESULT_SCHEMA,
@@ -275,17 +276,17 @@ fn verify(a: &Args) -> Result<ExitCode, Fail> {
             "message": c.message,
             "exit": c.outcome.exit(),
             "seed": cfg.seed,
-            "runs": runs,
-            "varied": vary,
+            "runs": vo.runs,
+            "varied": vo.varied,
             "dir": out,
         });
         if let Ok(r0) = result::read_json(&out.join("run-0").join("result.json")) {
             if let Some(mut inst) = r0.get("instrumentation").cloned() {
                 inst["verification"] = serde_json::json!({
                     "level": "verify",
-                    "runs": runs,
-                    "varied": vary,
-                    "matched": c.outcome != Outcome::Nondeterministic,
+                    "runs": vo.runs,
+                    "varied": vo.varied,
+                    "matched": vo.matched,
                 });
                 v["instrumentation"] = inst;
             }
@@ -294,7 +295,7 @@ fn verify(a: &Args) -> Result<ExitCode, Fail> {
     } else {
         println!("{} ({}): {}", c.outcome.name(), c.stop, c.message);
     }
-    Ok(code)
+    Ok(vo.code)
 }
 
 fn replay(a: &Args) -> Result<ExitCode, Fail> {

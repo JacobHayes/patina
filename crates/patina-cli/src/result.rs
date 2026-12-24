@@ -523,7 +523,6 @@ pub struct InsnCounts {
     pub reused_mappings: u64,
     pub table_full: u64,
     pub rwx_exec_mappings: u64,
-    pub host_ro_opens: u64,
 }
 
 impl InsnCounts {
@@ -544,7 +543,6 @@ impl InsnCounts {
         o.reused_mappings = c.reused_mappings.load(Relaxed);
         o.table_full = c.table_full.load(Relaxed);
         o.rwx_exec_mappings = c.rwx_exec_mappings.load(Relaxed);
-        o.host_ro_opens = c.host_ro_opens.load(Relaxed);
         o
     }
     pub fn add(&mut self, b: &InsnCounts) {
@@ -562,7 +560,6 @@ impl InsnCounts {
         self.reused_mappings += b.reused_mappings;
         self.table_full += b.table_full;
         self.rwx_exec_mappings += b.rwx_exec_mappings;
-        self.host_ro_opens += b.host_ro_opens;
     }
     fn json(&self) -> Value {
         let em: serde_json::Map<String, Value> = proto::ctl::INSN_NAMES
@@ -715,10 +712,11 @@ pub fn result_json(e: &RunEnd, c: &Classified) -> Value {
     r
 }
 
-/// Minimum dark percentage and byte count for a planned image's unreached `.text` to be
-/// surfaced as a notable scheduling-coverage gap on stdout.
-pub const DARK_WARN_PCT: f64 = 25.0;
-pub const DARK_WARN_BYTES: u64 = 4096;
+/// Thresholds for surfacing a planned image's unreached `.text` as a notable scheduling-coverage
+/// gap on stdout: either >=20% dark (and >=16 KiB) or >=256 KiB dark in absolute terms.
+pub const DARK_WARN_PCT: f64 = 20.0;
+pub const DARK_WARN_BYTES: u64 = 16 * 1024;
+pub const DARK_WARN_ABS_BYTES: u64 = 256 * 1024;
 
 /// Whether an image's `cpuid_unpatched` count is actionable to surface on CLI stdout:
 /// `cpuid_unpatched` is an upper bound on `0f a2` byte patterns left in dark/tainted code,
@@ -800,19 +798,18 @@ pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
         "rdpid_sites"
     };
 
-    let mut suggested_checks: Vec<&'static str> = vec![];
+    let mut suggested_vary: Vec<&'static str> = vec![];
     if cpuid_unpatched_notable > 0 || (cfg!(target_arch = "x86_64") && e.insn.counted_sites > 0) {
-        suggested_checks.push("patina verify --vary cpu");
+        suggested_vary.push("cpu");
     }
     if e.insn.unscanned_exec_mappings > 0 || e.insn.rwx_exec_mappings > 0 {
-        suggested_checks.push("patina verify --vary cpu,aslr");
+        suggested_vary.push("cpu,aslr");
     }
     if cfg!(target_arch = "aarch64") && e.insn.counted_sites > 0 {
-        suggested_checks.push("patina verify --vary repeat");
+        suggested_vary.push("repeat");
     }
 
     let mut host_dep = json!({
-        "tsc_trapped": true,
         "tsc_emulated": tsc_emulated,
         "cpuid_patched": cpuid_patched,
         "cpuid_unpatched": cpuid_unpatched,
@@ -821,9 +818,8 @@ pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
         "rwx_exec_mappings": e.insn.rwx_exec_mappings,
         "rejected_insn_sites": e.insn.rejected_sites,
         "insn_table_full": e.insn.table_full,
-        "host_ro_opens": e.insn.host_ro_opens,
         "refused_count": e.refused.len(),
-        "suggested_checks": suggested_checks,
+        "suggested_vary": suggested_vary,
     });
     host_dep[counted_key] = json!(e.insn.counted_sites);
 
@@ -840,7 +836,6 @@ pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
             "unplanned_mappings": w["unplanned"].as_u64().unwrap_or(0),
             "dropped_plans": w["dropped"].as_u64().unwrap_or(0),
             "restored_plans": w["restored"].as_u64().unwrap_or(0),
-            "fallback": "syscalls, spin hints, spin probes",
         },
         "host_dependence": host_dep,
         "verification": {
@@ -1471,14 +1466,6 @@ pub fn machines_line(n: &Value) -> Option<String> {
     ))
 }
 
-/// The `patina run` line for result.json's `rewrite` (load-time points): the points taken and
-/// the run's mean gap (from `compute`), the files rewritten, and by name each file the program
-/// mapped executable that has no plan (it runs unpatched: its threads switch only at system
-/// calls and spin hints there), with what else ran without points. Per-file coverage is in
-/// result.json.
-/// Whether a run's load-time points left something without them: a file without a plan, an
-/// executable mapping left unpatched, a plan dropped or put back in part, or an interpreter's
-/// line points taking over.
 /// Whether a planned image left substantial executable `.text` dark or tainted.
 pub fn image_dark_notable(i: &Value) -> bool {
     if i["status"] != "planned" {
@@ -1486,9 +1473,12 @@ pub fn image_dark_notable(i: &Value) -> bool {
     }
     let dark = i["dark_bytes"].as_u64().unwrap_or(0) + i["tainted_bytes"].as_u64().unwrap_or(0);
     let pct = i["dark_pct"].as_f64().unwrap_or(0.0);
-    pct >= DARK_WARN_PCT && dark >= DARK_WARN_BYTES
+    dark >= DARK_WARN_ABS_BYTES || (pct >= DARK_WARN_PCT && dark >= DARK_WARN_BYTES)
 }
 
+/// Whether a run's load-time points left something without them: a file without a plan, an
+/// executable mapping left unpatched, a plan dropped or put back in part, an image with
+/// substantial dark `.text`, or an interpreter's line points taking over.
 pub fn rewrite_notable(w: &Value) -> bool {
     let n = |k: &str| w[k].as_u64().unwrap_or(0);
     w["images"]
@@ -1657,13 +1647,13 @@ pub fn host_dependence_line(r: &Value) -> Option<String> {
     if unscanned > 0 {
         parts.push(format!(
             "{} (JIT/shared; host instructions unpatched there)",
-            plural(unscanned, "unscanned executable mapping")
+            plural(unscanned, "unscanned executable mapping event")
         ));
     }
 
     let rwx = n("rwx_exec_mappings");
     if rwx > 0 {
-        parts.push(plural(rwx, "RWX executable mapping"));
+        parts.push(plural(rwx, "RWX executable mapping event"));
     }
 
     let full = n("insn_table_full");
@@ -1687,14 +1677,18 @@ pub fn host_dependence_line(r: &Value) -> Option<String> {
     }
 
     let mut line = format!("host-dependence: {}", parts.join("; "));
-    let checks: Vec<&str> = hd["suggested_checks"]
+    let vary_list: Vec<&str> = hd["suggested_vary"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
         .collect();
-    if !checks.is_empty() {
-        line.push_str(&format!("; check: {}", checks.join(" or ")));
+    if !vary_list.is_empty() {
+        let cmds: Vec<String> = vary_list
+            .iter()
+            .map(|v| format!("patina verify --vary {v} -- <program>"))
+            .collect();
+        line.push_str(&format!("; check: {}", cmds.join(" or ")));
     }
     Some(line)
 }
@@ -2045,7 +2039,6 @@ mod tests {
         };
         // Unstripped binary: low dark %, 0 unpatched cpuid, 0 unscanned/RWX -> clean CLI output.
         let mut clean_end = stub_run_end(ok.clone(), SdkReport::default());
-        clean_end.insn.host_ro_opens = 4;
         clean_end.insn.emulated[0] = 12;
         clean_end.rewrite = Some(RewriteReport {
             images: vec![json!({
@@ -2068,10 +2061,6 @@ mod tests {
         );
         assert_eq!(clean_r["instrumentation"]["scheduling"]["dark_pct"], 2.0);
         assert_eq!(
-            clean_r["instrumentation"]["host_dependence"]["tsc_trapped"],
-            true
-        );
-        assert_eq!(
             clean_r["instrumentation"]["host_dependence"]["tsc_emulated"],
             12
         );
@@ -2080,15 +2069,35 @@ mod tests {
             0
         );
         assert_eq!(
-            clean_r["instrumentation"]["host_dependence"]["host_ro_opens"],
-            4
+            clean_r["instrumentation"]["host_dependence"]["suggested_vary"],
+            json!([])
         );
         assert_eq!(clean_r["instrumentation"]["verification"]["level"], "run");
         assert!(!rewrite_notable(&clean_r["rewrite"]));
         assert!(host_dependence_line(&clean_r).is_none());
 
+        // Large binary with <20% dark but >=256 KiB absolute dark bytes: still notable on stdout.
+        let mut large_end = stub_run_end(ok.clone(), SdkReport::default());
+        large_end.rewrite = Some(RewriteReport {
+            images: vec![json!({
+                "path": "/guest/bigapp",
+                "status": "planned",
+                "text_bytes": 10_000_000,
+                "dark_bytes": 300_000,
+                "tainted_bytes": 0,
+                "dark_pct": 3.0,
+                "cpuid_patched": 1,
+                "cpuid_unpatched": 1,
+            })],
+            plans: [0; proto::ctl::PLAN_FIELDS],
+            walk: 64,
+        });
+        let large_r = result_json(&large_end, &classified(&large_end));
+        assert!(rewrite_notable(&large_r["rewrite"]));
+        assert!(host_dependence_line(&large_r).is_some());
+
         // Stripped binary (#29 acceptance case): high dark %, 3 unpatched cpuid candidates,
-        // plus an unscanned RWX/JIT mapping -> surfaced in JSON and CLI with targeted checks.
+        // plus an unscanned RWX/JIT mapping event -> surfaced in JSON and CLI with targeted checks.
         let mut gap_end = stub_run_end(ok, SdkReport::default());
         gap_end.insn.unscanned_exec_mappings = 1;
         gap_end.insn.rwx_exec_mappings = 1;
@@ -2118,6 +2127,10 @@ mod tests {
             gap_r["instrumentation"]["host_dependence"]["refused_count"],
             1
         );
+        assert_eq!(
+            gap_r["instrumentation"]["host_dependence"]["suggested_vary"],
+            json!(["cpu", "cpu,aslr"])
+        );
         assert!(rewrite_notable(&gap_r["rewrite"]));
         let rw_line = rewrite_line(&gap_r["rewrite"], &gap_r["compute"]).unwrap();
         assert!(
@@ -2130,13 +2143,19 @@ mod tests {
             "{hd_line}"
         );
         assert!(
-            hd_line.contains("1 unscanned executable mapping"),
+            hd_line.contains("1 unscanned executable mapping event"),
             "{hd_line}"
         );
-        assert!(hd_line.contains("1 RWX executable mapping"), "{hd_line}");
-        assert!(hd_line.contains("patina verify --vary cpu"), "{hd_line}");
         assert!(
-            hd_line.contains("patina verify --vary cpu,aslr"),
+            hd_line.contains("1 RWX executable mapping event"),
+            "{hd_line}"
+        );
+        assert!(
+            hd_line.contains("patina verify --vary cpu -- <program>"),
+            "{hd_line}"
+        );
+        assert!(
+            hd_line.contains("patina verify --vary cpu,aslr -- <program>"),
             "{hd_line}"
         );
     }

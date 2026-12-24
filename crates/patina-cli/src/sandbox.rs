@@ -2151,8 +2151,8 @@ impl SandboxWorker {
         }
     }
 
-    /// Wait for the keeper to reap the job's PID 1 and report `(exit_code, dirty)`.
-    pub fn finish(&self) -> Res<(u8, bool)> {
+    /// Wait for the keeper to reap the job's PID 1 and report `(exit_code, dirty, used_zygote)`.
+    pub fn finish(&self) -> Res<(u8, bool, bool)> {
         let fd = self
             .chan
             .as_ref()
@@ -2165,7 +2165,7 @@ impl SandboxWorker {
                 continue;
             }
             if n == 2 {
-                return Ok((buf[0], buf[1] != 0));
+                return Ok((buf[0], (buf[1] & 1) != 0, (buf[1] & 2) != 0));
             }
             if n == 0 {
                 return Err("sandbox worker exited unexpectedly".into());
@@ -3679,6 +3679,7 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
             }
         }
 
+        let used_zygote = zygote_result.is_some();
         let (code, z_dirty) = if let Some(res) = zygote_result {
             res
         } else {
@@ -3721,7 +3722,7 @@ pub fn worker_main(args: &[String]) -> Res<ExitCode> {
         if dirty {
             zygote = None;
         }
-        let reply = [code, u8::from(dirty)];
+        let reply = [code, u8::from(dirty) | (u8::from(used_zygote) << 1)];
         let sent = unsafe {
             libc::send(
                 FD_WORKER_CHAN,

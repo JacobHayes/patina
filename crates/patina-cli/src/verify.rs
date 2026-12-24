@@ -186,8 +186,9 @@ fn env_restore(st: EnvState) {
     let _ = std::env::set_current_dir(&st.cwd);
 }
 
-/// `path`: vary host paths visible to the launcher (`cwd`, `HOME`, `TMPDIR`, `PATH`) on odd runs
-/// using a nested temporary directory, checking that no host path string leaks into the guest.
+/// `path`: vary the launcher's own host path context (`cwd`, `HOME`, `TMPDIR`, `PATH`) on odd
+/// runs using a nested temporary directory, checking that none of those launcher host paths leak
+/// into the guest (this does not relocate the guest program binary or `--mount` host paths).
 struct PathState {
     cwd: PathBuf,
     home: Option<OsString>,
@@ -248,6 +249,17 @@ struct RunResult {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     dir: PathBuf,
+    used_zygote: bool,
+}
+
+pub struct VerifyOutcome {
+    pub classified: Classified,
+    pub code: ExitCode,
+    pub runs: usize,
+    /// Requested `--vary` variants that actually differed between compared runs.
+    pub varied: Vec<String>,
+    /// `Some(true)` if >=2 runs matched, `Some(false)` on divergence, `None` if <2 runs compared.
+    pub matched: Option<bool>,
 }
 
 fn one(
@@ -257,9 +269,15 @@ fn one(
     no_pers: bool,
     bw: Option<&mut BatchWorker>,
 ) -> Res<RunResult> {
-    let (oc, _) = match bw {
-        Some(w) => run_one_with_batch_worker(o, &dir, cpu, no_pers, None, w, None, true)?,
-        None => run_one(o, &dir, cpu, no_pers)?,
+    let (oc, used_zygote) = match bw {
+        Some(w) => {
+            let (oc, _) = run_one_with_batch_worker(o, &dir, cpu, no_pers, None, w, None, true)?;
+            (oc, w.last_used_zygote())
+        }
+        None => {
+            let (oc, _) = run_one(o, &dir, cpu, no_pers)?;
+            (oc, false)
+        }
     };
     // Every boot's output, in order.
     let bdirs = crate::durability::check::boots(&dir);
@@ -270,13 +288,62 @@ fn one(
         stdout,
         stderr,
         dir,
+        used_zygote,
     })
+}
+
+#[derive(Default)]
+struct ObservedVary {
+    executed: usize,
+    first_cpu: Option<usize>,
+    cpu_varied: bool,
+    aslr_off: bool,
+    aslr_on: bool,
+    env_base: bool,
+    env_varied: bool,
+    path_base: bool,
+    path_varied: bool,
+    cold_seen: bool,
+    zygote_seen: bool,
+    sandbox_ran: bool,
+    parallel_ran: bool,
+    time_ran: bool,
+}
+
+impl ObservedVary {
+    fn collect(&self, vary_list: &[String]) -> Vec<String> {
+        if self.executed < 2 {
+            return vec![];
+        }
+        let mut out = vec![];
+        for v in vary_list {
+            if out.contains(v) {
+                continue;
+            }
+            let active = match v.as_str() {
+                "cpu" => self.cpu_varied,
+                "aslr" => self.aslr_off && self.aslr_on,
+                "env" => self.env_base && self.env_varied,
+                "path" => self.path_base && self.path_varied,
+                "zygote" => self.cold_seen && self.zygote_seen,
+                "sandbox" => self.sandbox_ran,
+                "parallel" => self.parallel_ran,
+                "time" => self.time_ran,
+                "load" | "repeat" => true,
+                _ => false,
+            };
+            if active {
+                out.push(v.clone());
+            }
+        }
+        out
+    }
 }
 
 /// `patina verify`: `runs` runs of one seed into `out/run-K` (paths in `o` are absolute, so
 /// `env` can change the working directory). The outcome is the runs' own when they agree,
 /// else `nondeterministic` naming the first differing record.
-pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classified, ExitCode)> {
+pub fn verify(o: &Opts, out: &Path, runs: usize, vary_list: &[String]) -> Res<VerifyOutcome> {
     let o = &o.clone();
     let out = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let cpus = cpu_choices();
@@ -284,7 +351,7 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
     let base_cpu = default_cpu();
     // The `cpu` variant's runs start at a CPU chosen by process id (concurrent verifies spread).
     let cpu_off = std::process::id() as usize % cpus.len();
-    let vary = |k: &str| vary.iter().any(|v| v == k);
+    let vary = |k: &str| vary_list.iter().any(|v| v == k);
     let mut reference: Option<RunResult> = None;
     let mut batch_worker: Option<BatchWorker> = None;
     let _load = if vary("load") {
@@ -293,6 +360,12 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
         None
     };
     let n = runs.max(1);
+    // `BatchWorker` disables sandbox/zygote reuse whenever `no_personality` (`aslr`) or
+    // `PERTURB` (`env`) is active. Schedule `zygote` on even runs (`k >= 2`) when combined
+    // with `aslr` or `env` so both variants actually exercise their distinct code paths.
+    let zygote_separate = vary("aslr") || vary("env");
+    let mut obs = ObservedVary::default();
+
     let mut i = 0;
     while i < n {
         // `parallel`: up to 12 runs at once after the reference, each on its own core.
@@ -307,6 +380,9 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
         } else {
             1
         };
+        if batch > 1 {
+            obs.parallel_ran = true;
+        }
         if vary("time") && i == 1 {
             // The host's clock cannot be moved without privilege: the variation is a wait. 61 s
             // crosses a minute boundary, so a leak at second or minute resolution differs.
@@ -316,9 +392,11 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                 .unwrap_or(61);
             println!("time: waiting {gap} s of wall time before run 1");
             std::thread::sleep(std::time::Duration::from_secs(gap));
+            obs.time_ran = true;
         }
         if vary("sandbox") && i > 0 {
             churn();
+            obs.sandbox_ran = true;
         }
         let env_state = if vary("env") && i % 2 == 1 {
             Some(env_perturb())
@@ -341,13 +419,18 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                 base_cpu
             };
             let no_pers = vary("aslr") && k % 2 == 1;
-            let use_zygote = vary("zygote") && k % 2 == 1;
+            let use_zygote = vary("zygote")
+                && if zygote_separate {
+                    k >= 2 && k % 2 == 0
+                } else {
+                    k % 2 == 1
+                };
             jobs.push((k, cpu, no_pers, use_zygote, out.join(format!("run-{k}"))));
         }
-        let results: Vec<(usize, usize, bool, bool, Res<RunResult>)> = if batch == 1 {
+        let results: Vec<(usize, usize, bool, Res<RunResult>)> = if batch == 1 {
             let (k, cpu, np, uz, d) = jobs.pop().unwrap();
             let bw = uz.then(|| batch_worker.get_or_insert_with(BatchWorker::new));
-            vec![(k, cpu, np, uz, one(o, d, cpu, np, bw))]
+            vec![(k, cpu, np, one(o, d, cpu, np, bw))]
         } else {
             std::thread::scope(|sc| {
                 let hs: Vec<_> = jobs
@@ -357,7 +440,6 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                             k,
                             cpu,
                             np,
-                            uz,
                             sc.spawn(move || {
                                 let mut local_bw = uz.then(BatchWorker::new);
                                 one(o, d, cpu, np, local_bw.as_mut())
@@ -366,12 +448,11 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                     })
                     .collect();
                 hs.into_iter()
-                    .map(|(k, cpu, np, uz, h)| {
+                    .map(|(k, cpu, np, h)| {
                         (
                             k,
                             cpu,
                             np,
-                            uz,
                             h.join().unwrap_or_else(|_| Err("run panicked".into())),
                         )
                     })
@@ -386,11 +467,37 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
         if let Some(st) = env_state {
             env_restore(st);
         }
-        for (k, cpu, no_pers, use_zygote, res) in results {
+        for (k, cpu, no_pers, res) in results {
             let rr = res?;
+            obs.executed += 1;
+            match obs.first_cpu {
+                None => obs.first_cpu = Some(cpu),
+                Some(c0) if c0 != cpu => obs.cpu_varied = true,
+                _ => {}
+            }
+            if no_pers {
+                obs.aslr_on = true;
+            } else {
+                obs.aslr_off = true;
+            }
+            if env_changed {
+                obs.env_varied = true;
+            } else {
+                obs.env_base = true;
+            }
+            if path_changed {
+                obs.path_varied = true;
+            } else {
+                obs.path_base = true;
+            }
+            if rr.used_zygote {
+                obs.zygote_seen = true;
+            } else {
+                obs.cold_seen = true;
+            }
             let mut extra = String::new();
             if vary("zygote") {
-                extra.push_str(if use_zygote { " zygote" } else { " cold" });
+                extra.push_str(if rr.used_zygote { " zygote" } else { " cold" });
             }
             if vary("path") {
                 extra.push_str(if path_changed {
@@ -431,7 +538,13 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                             }
                         };
                         let c = Classified::new(Outcome::Nondeterministic, "divergence", msg);
-                        return Ok((c, ExitCode::from(Outcome::Nondeterministic.exit())));
+                        return Ok(VerifyOutcome {
+                            classified: c,
+                            code: ExitCode::from(Outcome::Nondeterministic.exit()),
+                            runs: obs.executed,
+                            varied: obs.collect(vary_list),
+                            matched: Some(false),
+                        });
                     }
                     let key = |v: &Option<crate::check::Verdict>| {
                         crate::signature::check_key(&serde_json::to_value(v).unwrap())
@@ -445,7 +558,13 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                             "check-unstable",
                             format!("run {k} equals run 0 and the checker answered differently: it depends on something outside the run directory"),
                         );
-                        return Ok((c, ExitCode::from(Outcome::Error.exit())));
+                        return Ok(VerifyOutcome {
+                            classified: c,
+                            code: ExitCode::from(Outcome::Error.exit()),
+                            runs: obs.executed,
+                            varied: obs.collect(vary_list),
+                            matched: Some(true),
+                        });
                     }
                     // Long soaks: PATINA_TEST_VERIFY_PRUNE removes each run found identical
                     // to run 0 (run 0 stays for comparison).
@@ -457,9 +576,21 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
         }
         i += batch;
     }
+    if vary("zygote") && obs.executed >= 2 && !obs.zygote_seen {
+        println!(
+            "zygote: 0 of {} runs used zygote reuse (program not zygote-eligible or --runs < 3 with aslr/env)",
+            obs.executed
+        );
+    }
     println!("identical: {n} runs in {}", out.display());
     let r = reference.ok_or("no runs")?;
     let c = crate::result::classified(&r.oc);
     let code = ExitCode::from(c.outcome.exit());
-    Ok((c, code))
+    Ok(VerifyOutcome {
+        classified: c,
+        code,
+        runs: obs.executed,
+        varied: obs.collect(vary_list),
+        matched: (obs.executed >= 2).then_some(true),
+    })
 }

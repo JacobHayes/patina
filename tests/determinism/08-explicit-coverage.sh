@@ -23,11 +23,11 @@ cc -O2 -o "$out/rwx" "$out/rwx.c"
 
 # 1. `patina run`: CLI surfaces host-dependence gap & suggested check; result.json has full breakdown.
 "$PATINA" run --seed 1 --out "$out/run" -- "$out/rwx" >"$out/run.txt" 2>&1
-grep -q '^host-dependence:.*unscanned executable mapping' "$out/run.txt" \
+grep -q '^host-dependence:.*unscanned executable mapping event' "$out/run.txt" \
     || die "run CLI missing unscanned mapping warning: $(cat "$out/run.txt")"
-grep -q '^host-dependence:.*RWX executable mapping' "$out/run.txt" \
+grep -q '^host-dependence:.*RWX executable mapping event' "$out/run.txt" \
     || die "run CLI missing RWX warning: $(cat "$out/run.txt")"
-grep -q 'patina verify --vary cpu,aslr' "$out/run.txt" \
+grep -q 'patina verify --vary cpu,aslr -- <program>' "$out/run.txt" \
     || die "run CLI missing suggested check: $(cat "$out/run.txt")"
 
 jq -e '
@@ -37,11 +37,9 @@ jq -e '
     and (.instrumentation.scheduling.dark_bytes | type == "number")
     and (.instrumentation.scheduling.dark_pct | type == "number")
     and (.rewrite.images | any(.status == "planned" and (.dark_bytes | type == "number")))
-    and .instrumentation.host_dependence.tsc_trapped == true
     and .instrumentation.host_dependence.unscanned_exec_mappings >= 1
     and .instrumentation.host_dependence.rwx_exec_mappings >= 1
-    and .instrumentation.host_dependence.host_ro_opens >= 1
-    and (.instrumentation.host_dependence.suggested_checks | index("patina verify --vary cpu,aslr") != null)
+    and (.instrumentation.host_dependence.suggested_vary | index("cpu,aslr") != null)
     and .instrumentation.verification.level == "run"
 ' "$out/run/result.json" >/dev/null || die "run result.json instrumentation check failed: $(jq .instrumentation "$out/run/result.json")"
 
@@ -59,24 +57,90 @@ jq -e '
     .instrumentation.host_dependence.runs_with_unscanned_exec == 2
     and .instrumentation.host_dependence.runs_with_rwx_exec == 2
     and .instrumentation.host_dependence.max_rwx_exec >= 1
-    and (.instrumentation.host_dependence.suggested_checks | index("patina verify --vary cpu,aslr") != null)
+    and (.instrumentation.host_dependence.suggested_vary | index("cpu,aslr") != null)
 ' "$out/sweep.json" >/dev/null || die "sweep instrumentation check failed: $(jq .instrumentation "$out/sweep.json")"
 
 # 4. `patina verify --vary zygote,aslr,env,path,cpu`: differential determinism across cold vs zygote,
-# ASLR, launcher env, host paths, and CPUs.
+# ASLR, launcher env, host paths, and CPUs. Verify that zygote reuse actually happened on run 2
+# (separate from aslr/env on run 1) and that cold vs zygote counters match.
 "$PATINA" verify --seed 1 --runs 3 --vary zygote,aslr,env,path,cpu --out "$out/verify" --format json -- "$out/rwx" >"$out/verify.json"
-# stdout has per-run progress lines before the JSON block; extract the final JSON object.
-python3 - "$out/verify.json" <<'PY'
-import json, sys
+grep -q '^run 0:.* cold ' "$out/verify.json" \
+    || die "verify run 0 was not cold: $(cat "$out/verify.json")"
+grep -q '^run 2:.* zygote ' "$out/verify.json" \
+    || die "verify run 2 did not actually use zygote: $(cat "$out/verify.json")"
+python3 - "$out/verify.json" "$out/verify/run-0/result.json" "$out/verify/run-2/result.json" <<'PY'
+import json, os, sys
 text = open(sys.argv[1]).read()
 idx = text.rfind("\n{")
 if idx == -1:
     idx = text.find("{")
 v = json.loads(text[idx:])
 assert v["outcome"] == "ok", v
-assert set(["zygote", "aslr", "env", "path", "cpu"]).issubset(set(v["varied"])), v["varied"]
+expected = {"zygote", "aslr", "env", "path"}
+if len(os.sched_getaffinity(0)) > 1:
+    expected.add("cpu")
+assert expected.issubset(set(v["varied"])), (expected, v["varied"])
 ver = v["instrumentation"]["verification"]
 assert ver["level"] == "verify" and ver["matched"] is True, ver
+assert set(ver["varied"]) == set(v["varied"]), (ver, v)
+# Cold (run-0) vs zygote (run-2) per-run RWX/unscanned counters must match.
+r0 = json.load(open(sys.argv[2]))["instrumentation"]["host_dependence"]
+r2 = json.load(open(sys.argv[3]))["instrumentation"]["host_dependence"]
+assert r0["rwx_exec_mappings"] == r2["rwx_exec_mappings"] >= 1, (r0, r2)
+assert r0["unscanned_exec_mappings"] == r2["unscanned_exec_mappings"] >= 1, (r0, r2)
+PY
+
+# 5. `patina verify --runs 1`: single run compares nothing, so varied=[] and matched=null.
+"$PATINA" verify --seed 1 --runs 1 --vary cpu,aslr,zygote,path --out "$out/verify1" --format json -- "$out/rwx" >"$out/verify1.json"
+python3 - "$out/verify1.json" <<'PY'
+import json, sys
+text = open(sys.argv[1]).read()
+idx = text.rfind("\n{")
+if idx == -1:
+    idx = text.find("{")
+v = json.loads(text[idx:])
+assert v["runs"] == 1, v
+assert v["varied"] == [], v["varied"]
+ver = v["instrumentation"]["verification"]
+assert ver["varied"] == [] and ver["matched"] is None, ver
+PY
+
+# 6. Real stripped vs unstripped guest: stripping removes symbol/unwind roots so dark_bytes grows.
+cat >"$out/strip_test.c" <<'EOF'
+#include <stdio.h>
+#define FN(n) __attribute__((noinline)) static int f##n(int x) { \
+    volatile int a = x + (n); \
+    for (int i = 0; i < 4; i++) a = (a * 31) ^ (i + (n)); \
+    return a; \
+}
+FN(0) FN(1) FN(2) FN(3) FN(4) FN(5) FN(6) FN(7)
+FN(8) FN(9) FN(10) FN(11) FN(12) FN(13) FN(14) FN(15)
+static int (*const tbl[16])(int) = {
+    f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+};
+int main(int argc, char **argv) {
+    (void)argv;
+    volatile int idx = argc & 15;
+    printf("%d\n", tbl[idx](argc));
+    return 0;
+}
+EOF
+cc -O2 -fno-asynchronous-unwind-tables -fno-unwind-tables -o "$out/unstripped" "$out/strip_test.c"
+cp "$out/unstripped" "$out/stripped"
+strip --strip-all "$out/stripped"
+"$PATINA" run --seed 1 --out "$out/run-unstripped" -- "$out/unstripped" >/dev/null
+"$PATINA" run --seed 1 --out "$out/run-stripped" -- "$out/stripped" >/dev/null
+python3 - "$out/run-unstripped/result.json" "$out/run-stripped/result.json" <<'PY'
+import json, sys
+def guest_dark(path, suffix):
+    r = json.load(open(path))
+    for img in r["rewrite"]["images"]:
+        if img.get("path", "").endswith(suffix) and img.get("status") == "planned":
+            return img["dark_bytes"]
+    raise AssertionError(f"missing planned image {suffix} in {r['rewrite']['images']}")
+du = guest_dark(sys.argv[1], "/unstripped")
+ds = guest_dark(sys.argv[2], "/stripped")
+assert ds > du, f"expected stripped dark_bytes ({ds}) > unstripped ({du})"
 PY
 
 if [ "${CHECK_TIER:-}" != quick ]; then
