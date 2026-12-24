@@ -721,16 +721,11 @@ pub const DARK_WARN_PCT: f64 = 25.0;
 pub const DARK_WARN_BYTES: u64 = 4096;
 
 /// Whether an image's `cpuid_unpatched` count is actionable to surface on CLI stdout:
-/// either the image is outside system library trees (`/usr/`, `/lib/`) or it has substantial
-/// dark `.text` (`image_dark_notable`). System libraries like glibc routinely contain `0f a2`
-/// byte patterns inside small dark/data spans; those remain recorded in `result.json`.
+/// `cpuid_unpatched` is an upper bound on `0f a2` byte patterns left in dark/tainted code,
+/// so it is surfaced on stdout when the image also has substantial unreached `.text`
+/// (`image_dark_notable`). Every image's exact count is always recorded in `result.json`.
 pub fn image_cpuid_notable(i: &Value) -> bool {
-    if i["status"] != "planned" || i["cpuid_unpatched"].as_u64().unwrap_or(0) == 0 {
-        return false;
-    }
-    let path = i["path"].as_str().unwrap_or("");
-    let system_lib = path.starts_with("/usr/") || path.starts_with("/lib/");
-    !system_lib || image_dark_notable(i)
+    i["cpuid_unpatched"].as_u64().unwrap_or(0) > 0 && image_dark_notable(i)
 }
 
 /// Machine-readable instrumentation coverage and remaining host-dependence summary for
