@@ -135,7 +135,15 @@ fn component(i: u32) -> (u64, u64) {
 /// initial state.
 fn fp_copy_out(dst: u64, src: u64, xsize: u64, ext: u64, xfeatures: u64) -> Result<(), Fault> {
     crate::guest::zero(dst, ext as usize)?;
-    crate::guest::write(dst, unsafe { bytes(src, LEGACY_USED as u64) })?;
+    // Zero reserved FXSAVE bytes that FXSAVE/XSAVE may leave untouched on the runtime's
+    // alternate stack (byte 5 after FTW, and bytes 10..16 of each 16-byte ST0..ST7 slot).
+    let mut legacy = [0u8; LEGACY_USED];
+    legacy.copy_from_slice(unsafe { bytes(src, LEGACY_USED as u64) });
+    legacy[5] = 0;
+    for k in 0..8 {
+        legacy[32 + k * 16 + 10..32 + k * 16 + 16].fill(0);
+    }
+    crate::guest::write(dst, &legacy)?;
     if xsize == 0 {
         return Ok(());
     }
@@ -154,7 +162,11 @@ fn fp_copy_out(dst: u64, src: u64, xsize: u64, ext: u64, xfeatures: u64) -> Resu
             continue;
         }
         if bv & (1 << i) != 0 {
-            crate::guest::write(dst + off, unsafe { bytes(src + off, len) })?;
+            // Component 9 (PKRU) is a 32-bit register in an 8-byte XSAVE slot; bytes 4..8 are
+            // reserved and not written by XSAVE, so they otherwise carry stale bytes from the
+            // runtime's alternate stack (such as host ASLR pointers from startup). Leave them 0.
+            let copy_len = if i == 9 { len.min(4) } else { len };
+            crate::guest::write(dst + off, unsafe { bytes(src + off, copy_len) })?;
         } else if NORMALISE.contains(&i) {
             bv |= 1 << i; // init value: the zeros already there
         }
