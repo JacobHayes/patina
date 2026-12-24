@@ -69,6 +69,11 @@ impl Sup {
                 for fd in &close {
                     libc::close(*fd);
                 }
+                // Place every guest root in its own session and process group inside the job's
+                // PID namespace so `getpgrp`/`getpgid`/`getsid` match identically between cold
+                // runs (`fork_root`) and post-loader zygote runs (`run_guest_g`), and so
+                // multi-machine roots never share PID 1's session/group.
+                libc::setsid();
                 if !super::inherit::child() {
                     libc::_exit(126);
                 }

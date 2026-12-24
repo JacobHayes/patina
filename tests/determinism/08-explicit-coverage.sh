@@ -6,16 +6,17 @@
 out=$RUNS/explicit-cov
 mkdir -p "$out"
 
-# Small C guest that maps an anonymous RWX (JIT-like) page and exits 0.
+# Small C guest that maps an anonymous RWX (JIT-like) page, checks pgid/sid, and exits 0.
 cat >"$out/rwx.c" <<'EOF'
 #include <stdio.h>
 #include <sys/mman.h>
+#include <unistd.h>
 int main(void) {
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return 1;
     munmap(p, 4096);
-    puts("rwx-ok");
+    printf("rwx-ok pgrp=%d sid=%d\n", (int)getpgrp(), (int)getsid(0));
     return 0;
 }
 EOF

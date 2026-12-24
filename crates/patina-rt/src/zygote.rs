@@ -638,6 +638,11 @@ fn run_guest_g(
     host_aux: &HostAux,
     deltas: &ZygoteDeltas,
 ) -> ! {
+    // 0. Start a fresh session and process group inside P1's PID namespace (PID 2 -> PGID/SID 2),
+    //    matching `sup/root.rs::fork_root`. Without this, G inherits `Z_helper`'s outer-namespace
+    //    session/group, which has no PID in P1's namespace so `getpgrp`/`getpgid`/`getsid` return 0.
+    let _ = unsafe { sc0(nr::SETSID) };
+
     // 1. Relocate per-job guest FDs (mapping FD_STDIN/STDOUT/STDERR directly to 0/1/2)
     //    without touching plans::on_map's orig_fds (at FD_RT_DYN = 3100..) or FD_RT.
     let mut place = [(0i32, 0i32); MAX_ZYGOTE_JOB_FDS];

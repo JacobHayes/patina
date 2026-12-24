@@ -324,7 +324,7 @@ rc=0
 [ "$rc" = 2 ] && grep -q -- '--fault is a setting of the whole sweep' cw-bad.out && [ ! -e cw-bad/seed-1 ] || die "a sweep's flag on a case line: exit $rc: $(cat cw-bad.out)"
 # The report: a group in full by its number, and its runs listed in report.json.
 "$PATINA" inspect summary --group 2 calcs >g2.txt || true
-lhs=$(head -1 g2.txt); rhs=$(jq -r '.groups[1].signature' calcs/report.json)
+lhs=$(head -1 g2.txt); rhs=$(jq -r '.groups[1] | (if .known then "known \(.known): " else "" end) + .signature' calcs/report.json)
 [ "$lhs" = "$rhs" ] && grep -q '^  replay: ' g2.txt || die "report --group 2: $(cat g2.txt)"
 lhs=$(jq '[.groups[].runs | length] | add' calcs/report.json); rhs=$(jq .findings calcs/report.json)
 [ "$lhs" = "$rhs" ] || die "report.json: groups do not list every finding's run"
