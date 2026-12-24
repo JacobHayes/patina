@@ -383,6 +383,9 @@ mod tests {
             std::fs::read_to_string(root.join("patina/SKILL.md")).unwrap(),
             SKILL
         );
+        assert!(SKILL.contains("patina guide TOPIC"));
+        assert!(SKILL.contains("patina COMMAND --help"));
+        assert!(SKILL.contains("Never guess CLI flags"));
         // An older skill's other files go with it.
         std::fs::write(root.join("patina/old.md"), "x").unwrap();
         skill(&a(&root)).unwrap();

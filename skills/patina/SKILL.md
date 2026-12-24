@@ -17,14 +17,18 @@ work, or programs that need the outside network or a host other than Linux.
 
 ## How to use it
 
-1. Run `patina guide` first and follow it. The guidance is built into the binary and matches
-   the installed version, so it is the only source to trust for commands and options; it names
-   the topic to read next, as `patina guide TOPIC`.
+1. Always run `patina guide` first and follow it — and read the relevant `patina guide TOPIC`
+   or `patina COMMAND --help` before authoring a new harness, passing non-default flags, or
+   claiming a capability or config file does or does not exist. Do this even if you have used
+   Patina in prior sessions: options, defaults and built-in features evolve across versions,
+   and the installed binary is the only source to trust.
 2. If anything fails to start, run `patina doctor` and do what it says, or tell the user what
    needs root.
 
 Habits that hold in every version:
 
+- Never guess CLI flags or assume a capability is missing from memory; verify against
+  `patina guide` or `--help` on the installed binary.
 - Write the check before sweeping, and make it fail once on purpose: a check that cannot fail
   proves nothing.
 - Keep run output out of your context: read summaries and the commands' short reports, not

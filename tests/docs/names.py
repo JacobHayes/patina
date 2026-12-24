@@ -19,8 +19,9 @@ around them, which no command runs:
   to use it.
 - The skill (skills/patina/SKILL.md, which `patina guide skill` writes) is a pointer that must not go
   stale: frontmatter `name: patina` and a description; no code block; its only code spans are
-  `patina guide`, `patina doctor` and `patina guide skill` (with a placeholder argument); and nowhere an
-  option, a fault key or a patina.toml table or key.
+  `patina guide`, `patina doctor`, `patina guide skill` (with a placeholder argument),
+  `patina COMMAND --help` and `--help`; and nowhere any other option, a fault key or a patina.toml
+  table or key.
 
 An existence check of names, not of wording. Prints each name it does not know, with its place.
 """
@@ -258,7 +259,8 @@ def check_skill(v, bad):
         if FENCE.match(line):
             bad.append(f"{rel}:{no}: a code block: the skill points to patina guide, which shows commands")
         for m in re.finditer(r"(?<![\w-])--?[a-zA-Z][\w-]*", line):
-            bad.append(f"{rel}:{no}: an option, {m.group(0)}: options belong in patina guide")
+            if m.group(0) != "--help":
+                bad.append(f"{rel}:{no}: an option, {m.group(0)}: options belong in patina guide")
         for k in v["keys"] | {k for t, k in v["config"] if "-" in k}:
             name = k.split(":")[0] + (":" if ":" in k else "")
             if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", line):
@@ -266,9 +268,12 @@ def check_skill(v, bad):
         if re.search(r"\[(run|faults|sched|sweep|machine)\b", line):
             bad.append(f"{rel}:{no}: a patina.toml table: config belongs in patina guide")
     for no, span, kind in pieces:
-        if kind == "span" and not re.fullmatch(r"patina (guide( skill)?|doctor)( [A-Z]+)?", span):
-            bad.append(f"{rel}:{no}: `{span}`: the skill names only `patina guide`, `patina doctor` "
-                       "and `patina guide skill`")
+        if kind == "span" and not re.fullmatch(
+            r"patina (guide( skill)?|doctor)( [A-Z]+)?|patina [A-Z]+ --help|--help",
+            span,
+        ):
+            bad.append(f"{rel}:{no}: `{span}`: the skill names only `patina guide`, `patina doctor`, "
+                       "`patina guide skill`, `patina COMMAND --help` and `--help`")
 
 
 def main():
