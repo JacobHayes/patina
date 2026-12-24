@@ -256,7 +256,10 @@ pub struct VerifyOutcome {
     pub classified: Classified,
     pub code: ExitCode,
     pub runs: usize,
-    /// Requested `--vary` variants that actually differed between compared runs.
+    /// Requested `--vary` variants that were active across compared runs (`runs >= 2`):
+    /// per-run variants (`cpu`, `aslr`, `env`, `path`, `zygote`, `sandbox`, `parallel`, `time`)
+    /// are included only if they actually differed between runs; run-level conditions (`load`,
+    /// which runs host load across all runs, and `repeat`) are included whenever `runs >= 2`.
     pub varied: Vec<String>,
     /// `Some(true)` if >=2 runs matched, `Some(false)` on divergence, `None` if <2 runs compared.
     pub matched: Option<bool>,

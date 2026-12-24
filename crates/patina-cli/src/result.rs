@@ -719,11 +719,27 @@ pub const DARK_WARN_BYTES: u64 = 16 * 1024;
 pub const DARK_WARN_ABS_BYTES: u64 = 256 * 1024;
 
 /// Whether an image's `cpuid_unpatched` count is actionable to surface on CLI stdout:
-/// `cpuid_unpatched` is an upper bound on `0f a2` byte patterns left in dark/tainted code,
-/// so it is surfaced on stdout when the image also has substantial unreached `.text`
-/// (`image_dark_notable`). Every image's exact count is always recorded in `result.json`.
+/// `cpuid_unpatched` is an upper bound on `0f a2` byte patterns left in dark/tainted code.
+/// Non-system (guest) executables and libraries surface `cpuid_unpatched > 0` once >=5% of `.text`
+/// is dark (or `image_dark_notable`), catching small stripped binaries and moderate dark regions
+/// without tripping on incidental `0f a2` bytes in nearly-fully-reached unstripped binaries.
+/// System images under `/usr/`, `/lib/`, `/lib64/`, `/bin/`, `/sbin/` require `image_dark_notable`.
+/// Every image's exact count is always recorded in `result.json`.
 pub fn image_cpuid_notable(i: &Value) -> bool {
-    i["cpuid_unpatched"].as_u64().unwrap_or(0) > 0 && image_dark_notable(i)
+    if i["cpuid_unpatched"].as_u64().unwrap_or(0) == 0 {
+        return false;
+    }
+    let p = i["path"].as_str().unwrap_or("");
+    let system = p.starts_with("/usr/")
+        || p.starts_with("/lib/")
+        || p.starts_with("/lib64/")
+        || p.starts_with("/bin/")
+        || p.starts_with("/sbin/");
+    if system {
+        image_dark_notable(i)
+    } else {
+        i["dark_pct"].as_f64().unwrap_or(0.0) >= 5.0 || image_dark_notable(i)
+    }
 }
 
 /// Machine-readable instrumentation coverage and remaining host-dependence summary for
@@ -1567,7 +1583,7 @@ pub fn rewrite_line(w: &Value, compute: &Value) -> Option<String> {
     if n("unplanned") > 0 {
         s.push_str(&format!(
             "; {} unpatched (JIT, shared or unplanned memory: no points there)",
-            plural(n("unplanned"), "executable mapping")
+            plural(n("unplanned"), "executable mapping event")
         ));
     }
     if n("dropped") > 0 {
@@ -2095,6 +2111,54 @@ mod tests {
         let large_r = result_json(&large_end, &classified(&large_end));
         assert!(rewrite_notable(&large_r["rewrite"]));
         assert!(host_dependence_line(&large_r).is_some());
+
+        // Small non-system guest binary with unpatched cpuid below DARK_WARN_BYTES still surfaces
+        // on CLI stdout and suggests `--vary cpu`; low-dark system library stays quiet on stdout.
+        let mut small_cpuid = stub_run_end(ok.clone(), SdkReport::default());
+        small_cpuid.rewrite = Some(RewriteReport {
+            images: vec![
+                json!({
+                    "path": "/guest/small_cpuid",
+                    "status": "planned",
+                    "text_bytes": 20_000,
+                    "dark_bytes": 2_000,
+                    "tainted_bytes": 0,
+                    "dark_pct": 10.0,
+                    "cpuid_patched": 0,
+                    "cpuid_unpatched": 1,
+                }),
+                json!({
+                    "path": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                    "status": "planned",
+                    "text_bytes": 1_000_000,
+                    "dark_bytes": 20_000,
+                    "tainted_bytes": 0,
+                    "dark_pct": 2.0,
+                    "cpuid_patched": 2,
+                    "cpuid_unpatched": 1,
+                }),
+            ],
+            plans: [0; proto::ctl::PLAN_FIELDS],
+            walk: 64,
+        });
+        let small_r = result_json(&small_cpuid, &classified(&small_cpuid));
+        assert_eq!(
+            small_r["instrumentation"]["host_dependence"]["cpuid_unpatched"],
+            2
+        );
+        assert_eq!(
+            small_r["instrumentation"]["host_dependence"]["suggested_vary"],
+            json!(["cpu"])
+        );
+        let small_hd = host_dependence_line(&small_r).unwrap();
+        assert!(
+            small_hd.contains("1 unpatched cpuid candidate"),
+            "{small_hd}"
+        );
+        assert!(
+            small_hd.contains("patina verify --vary cpu -- <program>"),
+            "{small_hd}"
+        );
 
         // Stripped binary (#29 acceptance case): high dark %, 3 unpatched cpuid candidates,
         // plus an unscanned RWX/JIT mapping event -> surfaced in JSON and CLI with targeted checks.

@@ -2696,7 +2696,7 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
             .unwrap_or(0);
         if unp_runs > 0 {
             s.push_str(&format!(
-                "; unpatched executable mappings in {unp_runs} of {} runs",
+                "; unpatched executable mapping events in {unp_runs} of {} runs",
                 n("runs")
             ));
         }

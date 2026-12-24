@@ -143,6 +143,42 @@ ds = guest_dark(sys.argv[2], "/stripped")
 assert ds > du, f"expected stripped dark_bytes ({ds}) > unstripped ({du})"
 PY
 
+# 7. x86_64: small guest with `cpuid` in unreached .text (below DARK_WARN_BYTES) still surfaces
+# `host-dependence:` on CLI stdout and suggests `--vary cpu`.
+if [ "$(uname -m)" = x86_64 ]; then
+    cat >"$out/cpuid_dark.c" <<'EOF'
+#include <stdio.h>
+#define CPUID_FN(n) __attribute__((noinline)) static unsigned int do_cpuid_##n(unsigned int leaf) { \
+    unsigned int eax = leaf, ebx = 0, ecx = 0, edx = 0; \
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)); \
+    volatile unsigned int acc = eax ^ ebx ^ ecx ^ edx ^ (n); \
+    for (int i = 0; i < 8; i++) acc = (acc * 33u) ^ (unsigned int)(i + (n)); \
+    return acc; \
+}
+CPUID_FN(0)
+CPUID_FN(1)
+static unsigned int (*const fn_tbl[2])(unsigned int) = { do_cpuid_0, do_cpuid_1 };
+int main(int argc, char **argv) {
+    (void)argv;
+    volatile int idx = argc & 1;
+    printf("%u\n", fn_tbl[idx](0) & 0u);
+    return 0;
+}
+EOF
+    cc -O2 -no-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -o "$out/cpuid_dark" "$out/cpuid_dark.c"
+    strip --strip-all "$out/cpuid_dark"
+    "$PATINA" run --seed 1 --out "$out/run-cpuid" -- "$out/cpuid_dark" >"$out/run-cpuid.txt" 2>&1
+    grep -q '^host-dependence:.*unpatched cpuid candidate' "$out/run-cpuid.txt" \
+        || die "x86_64 small dark cpuid guest missing host-dependence warning: $(cat "$out/run-cpuid.txt")"
+    grep -q 'patina verify --vary cpu -- <program>' "$out/run-cpuid.txt" \
+        || die "x86_64 small dark cpuid guest missing --vary cpu hint: $(cat "$out/run-cpuid.txt")"
+    jq -e '
+        .instrumentation.host_dependence.cpuid_unpatched >= 1
+        and (.instrumentation.host_dependence.suggested_vary | index("cpu") != null)
+    ' "$out/run-cpuid/result.json" >/dev/null \
+        || die "x86_64 small dark cpuid result.json check failed: $(jq .instrumentation "$out/run-cpuid/result.json")"
+fi
+
 if [ "${CHECK_TIER:-}" != quick ]; then
     . "$determinism/lib/workloads.inc"
     for w in W1 W4 W6; do
