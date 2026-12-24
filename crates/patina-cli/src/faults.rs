@@ -449,11 +449,20 @@ pub fn class_keys(c: &str) -> Res<&'static [(&'static str, &'static str)]> {
 /// `machines` machines of which `faultable` the link faults act on: a class that needs machines is
 /// left out of `all` when it has nothing to act on, and refused when named. Each class once.
 pub fn classes(list: &str, machines: usize, faultable: usize) -> Res<Vec<&'static str>> {
+    let items: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    if items.contains(&"none") {
+        if items.len() > 1 {
+            return Err("--faults: 'none' cannot be combined with other classes".into());
+        }
+        return Ok(vec![]);
+    }
     let mut out: Vec<&'static str> = vec![];
-    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        let names: Vec<&'static str> = if name == "none" {
-            continue;
-        } else if name == "all" {
+    for name in items {
+        let names: Vec<&'static str> = if name == "all" {
             ALL.iter()
                 .copied()
                 .filter(|c| !needs_machines(c) || machines > 0)
@@ -1519,8 +1528,12 @@ mod tests {
     #[test]
     fn faults_none_class_resolves_empty() {
         assert_eq!(classes("none", 0, 0).unwrap(), Vec::<&str>::new());
+        assert!(classes("none,buggify", 0, 0).is_err());
+        assert!(classes("buggify,none", 0, 0).is_err());
         let p = resolve(1, &["none"], &[], 0, 0, Points).unwrap();
         assert!(p.resolved.is_empty());
         assert_eq!(p.sdk.buggify, proto::sdk::BUGGIFY_OFF);
+        assert!(resolve(1, &["none,buggify"], &[], 0, 0, Points).is_err());
+        assert!(resolve(1, &["buggify,none"], &[], 0, 0, Points).is_err());
     }
 }

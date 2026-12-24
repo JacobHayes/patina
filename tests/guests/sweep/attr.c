@@ -1,19 +1,33 @@
 /* Attribution test guest:
- *   sweep-attr [race] [buggify] [point]
- *     race     two threads race on a counter -> scheduling-only violation (no-lost-update)
- *     buggify  evaluates benign-site then trigger-site -> buggify!-triggered violation
- *     point    evaluates tried-point (does not fail) */
+ *   sweep-attr [race] [rare-race] [buggify] [point] [det-fail] [disk]
+ *     race       two threads race on a counter -> not-fault-dependent violation (no-lost-update)
+ *     rare-race  rare 1-step race with a harmless buggify site inside each thread
+ *     buggify    evaluates benign-site then trigger-site -> buggify violation
+ *     point      evaluates tried-point (does not fail)
+ *     det-fail   deterministic violation independent of faults or scheduling
+ *     disk       ignores short/failed write to /work/data.bin -> disk-fault violation */
 #include "patina.h"
+#include <fcntl.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-static int race, buggify_bug, point;
+static int race, rare_race, buggify_bug, point, det_fail, disk_bug;
 static volatile long counter;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void *bump(void *arg) {
     (void)arg;
+    if (rare_race) {
+        for (int i = 0; i < 3; i++) {
+            (void)PATINA_BUGGIFY("harmless");
+            long v = counter;
+            getppid();
+            counter = v + 1;
+        }
+        return 0;
+    }
     for (int i = 0; i < 10; i++) {
         if (race) {
             long v = counter;
@@ -31,13 +45,37 @@ static void *bump(void *arg) {
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         race |= !strcmp(argv[i], "race");
+        rare_race |= !strcmp(argv[i], "rare-race");
         buggify_bug |= !strcmp(argv[i], "buggify");
         point |= !strcmp(argv[i], "point");
+        det_fail |= !strcmp(argv[i], "det-fail");
+        disk_bug |= !strcmp(argv[i], "disk");
+    }
+    if (det_fail) {
+        PATINA_ALWAYS(0, "det-bug", "always fails");
+        return 0;
+    }
+    if (disk_bug) {
+        int fd = open("/work/data.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char buf[128];
+            memset(buf, 'A', sizeof(buf));
+            for (int i = 0; i < 32; i++) {
+                ssize_t n = write(fd, buf, sizeof(buf));
+                (void)n;
+            }
+            close(fd);
+        }
+        struct stat st;
+        int ok = (stat("/work/data.bin", &st) == 0 && st.st_size == 4096);
+        PATINA_ALWAYS(ok, "disk-intact", "short or failed write");
+        return 0;
     }
     pthread_t t[2];
     for (int i = 0; i < 2; i++) pthread_create(&t[i], 0, bump, 0);
     for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
-    PATINA_ALWAYS(counter == 20, "no-lost-update", "an increment was lost");
+    long want = rare_race ? 6 : 20;
+    PATINA_ALWAYS(counter == want, "no-lost-update", "an increment was lost");
     for (int i = 0; point && i < 50; i++) (void)PATINA_BUGGIFY("tried-point");
     if (buggify_bug) {
         for (int i = 0; i < 20; i++) (void)PATINA_BUGGIFY("benign-site");

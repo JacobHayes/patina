@@ -1706,7 +1706,11 @@ pub fn resolve_any(a: &Args) -> Res<Config> {
     if let Some(n) = a.num("--timeout")? {
         c.timeout = n;
     }
-    for f in a.all("--faults") {
+    let cli_faults = a.all("--faults");
+    if cli_faults.len() > 1 && cli_faults.iter().any(|f| f.trim() == "none") {
+        return Err("--faults: 'none' cannot be combined with other classes".into());
+    }
+    for f in cli_faults {
         if f.trim() == "none" {
             c.fault_classes.clear();
             c.faults.clear();

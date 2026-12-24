@@ -685,6 +685,32 @@ pub fn has_active_faults(run: &Value) -> bool {
         .is_some_and(|m| m.values().any(|v| v != "off" && v.as_u64() != Some(0)))
 }
 
+/// Whether any fault or SDK fault point (`buggify` / `delay`) actually fired in a run.
+pub fn has_fired_faults(result: &Value) -> bool {
+    if !fault_classes(result).1.is_empty() {
+        return true;
+    }
+    if result["faults"]["injected"].as_u64().unwrap_or(0) > 0 {
+        return true;
+    }
+    result["sdk"]["sites"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            matches!(s["kind"].as_str(), Some("buggify" | "delay"))
+                && s["held"].as_u64().unwrap_or(0) > 0
+        })
+}
+
+/// Human-readable run label (`seed 1`, or `seed-1@6` for a `--crash-points` child).
+pub fn run_label(r: &Run) -> String {
+    match &r.point {
+        Some(p) if p.n > 0 => format!("seed-{}@{}", r.seed, p.label()),
+        _ => format!("seed {}", r.seed),
+    }
+}
+
 /// The `buggify!` sites that fired in a run (`sdk.sites` with `kind == "buggify"` and `held > 0`),
 /// as `(checkout-free label, count)`, sorted by label.
 fn buggify_fired_sites(result: &Value) -> Vec<(String, u64)> {
@@ -702,9 +728,9 @@ fn buggify_fired_sites(result: &Value) -> Vec<(String, u64)> {
 }
 
 /// Structured attribution for a finding group: which `buggify!` sites fired on the first failing
-/// seed (all sites with counts, recent firings shortly before failure, and sites that fired in
-/// every failing run of the group) and whether re-running the first failing seed with
-/// `--faults none` still reproduces the failure.
+/// run (all sites with counts, recent firings shortly before failure, and sites that fired in
+/// every failing run of the group) and whether re-running failing seeds with `--faults none`
+/// still reproduces the failure.
 fn group_attribution(g: &Group, first: &Run) -> Value {
     let fired = buggify_fired_sites(&first.result);
     let recent: Vec<Value> = first.result["faults"]["buggify_recent"]
@@ -727,19 +753,60 @@ fn group_attribution(g: &Group, first: &Run) -> Value {
         .fold(per_run[0].clone(), |a, b| &a & b)
         .into_iter()
         .collect();
-    let no_faults = g.runs.iter().find_map(|r| r.no_faults.clone());
-    let active_faults = has_active_faults(&first.run);
-    let non_buggify_fired = !fault_classes(&first.result).1.is_empty();
-    let cause = if !active_faults {
-        "scheduling"
-    } else if let Some(nf) = &no_faults {
-        if nf["reproduces"] == true {
-            "scheduling"
-        } else if matches!(
-            nf["outcome"].as_str(),
-            Some("ok" | "violation" | "failure" | "crash" | "liveness")
-        ) {
-            if !fired.is_empty() && !non_buggify_fired {
+    let active_faults = g.runs.iter().any(|r| has_active_faults(&r.run));
+    let unfaulted_run = g
+        .runs
+        .iter()
+        .find(|r| !has_fired_faults(&r.result))
+        .map(|r| run_label(r));
+    let nf_runs: Vec<Value> = g.runs.iter().filter_map(|r| r.no_faults.clone()).collect();
+    let (checked, reproduced, other_failure, passed, errors) = if nf_runs.is_empty() {
+        (0usize, 0usize, 0usize, 0usize, 0usize)
+    } else {
+        let mut rep = 0usize;
+        let mut other = 0usize;
+        let mut ok = 0usize;
+        let mut err = 0usize;
+        for nf in &nf_runs {
+            let outcome = nf["outcome"].as_str().unwrap_or("");
+            if nf["reproduces"] == true {
+                rep += 1;
+            } else if is_finding(outcome) {
+                other += 1;
+            } else if outcome == "ok" {
+                ok += 1;
+            } else {
+                err += 1;
+            }
+        }
+        (nf_runs.len(), rep, other, ok, err)
+    };
+    let no_faults = if nf_runs.is_empty() {
+        Value::Null
+    } else {
+        json!({
+            "checked": checked,
+            "reproduced": reproduced,
+            "other_failure": other_failure,
+            "passed": passed,
+            "errors": errors,
+            "runs": nf_runs,
+        })
+    };
+    let non_buggify_fired = g
+        .runs
+        .iter()
+        .any(|r| !fault_classes(&r.result).1.is_empty());
+    let any_buggify_fired = !fired.is_empty() || per_run.iter().any(|s| !s.is_empty());
+    let cause = if !active_faults || unfaulted_run.is_some() {
+        "not-fault-dependent"
+    } else if checked > 0 {
+        if reproduced > 0 {
+            "not-fault-dependent"
+        } else if other_failure > 0 {
+            "fault-affected"
+        } else if passed > 0 && errors == 0 {
+            if any_buggify_fired && !non_buggify_fired {
                 "buggify"
             } else {
                 "fault"
@@ -750,15 +817,22 @@ fn group_attribution(g: &Group, first: &Run) -> Value {
     } else {
         "unknown"
     };
-    json!({
+    let mut out = json!({
         "cause": cause,
+        "first_run": run_label(first),
         "buggify": {
             "fired": fired.iter().map(|(l, c)| json!({"label": l, "count": c})).collect::<Vec<_>>(),
             "recent": recent,
             "every": every,
         },
         "no_faults": no_faults,
-    })
+    });
+    if active_faults {
+        if let Some(lbl) = unfaulted_run {
+            out["no_faults_fired_run"] = json!(lbl);
+        }
+    }
+    out
 }
 
 /// The faults that fired in a run, sorted: each fault class that injected (`faults.counts`),
@@ -1941,25 +2015,41 @@ fn group_text(g: &Value, runs: u64, faulted: bool) -> String {
         ));
     }
     if let Some(attr) = g.get("attribution") {
-        if let Some(nf) = attr["no_faults"].as_object() {
-            let seed = nf
-                .get("seed")
-                .and_then(|s| s.as_u64())
-                .unwrap_or_else(|| g["first"]["seed"].as_u64().unwrap_or(0));
+        if let Some(lbl) = attr["no_faults_fired_run"].as_str() {
+            s.push_str(&format!(
+                "  attribution: not fault-dependent (no faults fired on {lbl})\n"
+            ));
+        } else if let Some(nf) = attr["no_faults"].as_object() {
+            let checked = nf.get("checked").and_then(|v| v.as_u64()).unwrap_or(0);
+            let reproduced = nf.get("reproduced").and_then(|v| v.as_u64()).unwrap_or(0);
+            let other_failure = nf
+                .get("other_failure")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let passed = nf.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+            let errors = nf.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
             let cause = attr["cause"].as_str().unwrap_or("unknown");
-            let line = if nf.get("reproduces").and_then(|v| v.as_bool()) == Some(true) {
+            let line = if reproduced > 0 {
                 format!(
-                    "  attribution: scheduling-only (seed {seed} still fails with --faults none)\n"
+                    "  attribution: not fault-dependent ({reproduced} of {checked} still fail with --faults none)\n"
                 )
-            } else if nf.get("outcome").and_then(|v| v.as_str()) == Some("ok") {
-                let label = match cause {
-                    "buggify" => "buggify-triggered",
-                    _ => "fault-triggered",
+            } else if other_failure > 0 {
+                format!(
+                    "  attribution: fault-affected ({other_failure} of {checked} failed differently with --faults none)\n"
+                )
+            } else if passed == checked && checked > 0 {
+                let active = if cause == "buggify" {
+                    "buggify active"
+                } else {
+                    "faults active"
                 };
-                format!("  attribution: {label} (seed {seed} passes with --faults none)\n")
+                format!("  attribution: 0 of {checked} fail with --faults none ({active})\n")
+            } else if errors > 0 {
+                format!(
+                    "  attribution: unknown ({errors} of {checked} --faults none checks errored)\n"
+                )
             } else {
-                let out = nf.get("outcome").and_then(|v| v.as_str()).unwrap_or("?");
-                format!("  attribution: fault-affected (seed {seed} with --faults none: {out})\n")
+                String::new()
             };
             s.push_str(&line);
         }
@@ -1968,7 +2058,10 @@ fn group_text(g: &Value, runs: u64, faulted: bool) -> String {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         if !fired.is_empty() {
-            let seed = g["first"]["seed"].as_u64().unwrap_or(0);
+            let run_lbl = attr["first_run"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("seed {}", g["first"]["seed"].as_u64().unwrap_or(0)));
             let sites: Vec<String> = fired
                 .iter()
                 .take(LABELS_SHOWN)
@@ -1981,7 +2074,7 @@ fn group_text(g: &Value, runs: u64, faulted: bool) -> String {
                 })
                 .collect();
             let more = fired.len().saturating_sub(LABELS_SHOWN);
-            let mut line = format!("  buggify fired (seed {seed}): {}", sites.join(", "));
+            let mut line = format!("  buggify fired ({run_lbl}): {}", sites.join(", "));
             if more > 0 {
                 line.push_str(&format!(", and {more} more"));
             }
@@ -3173,12 +3266,17 @@ mod tests {
             json!({
                 "outcome": "violation",
                 "signature": "violation always: race",
-                "sdk": {"sites": []},
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "harmless", "evaluated": 2, "held": 1},
+                    ]
+                },
                 "faults": {"counts": {}}
             }),
         );
         r_sched.run["faults"] = json!({"buggify": "all"});
         r_sched.no_faults = Some(json!({
+            "run": "seed 3",
             "seed": 3,
             "reproduces": true,
             "same_signature": true,
@@ -3186,14 +3284,50 @@ mod tests {
             "signature": "violation always: race",
         }));
 
-        let (v, text) = build(&[r1, r2, r_sched], &[], None, None, "");
+        let mut r_zero = run(
+            4,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "failure",
+                "signature": "failure exit: exit 1",
+                "sdk": {"sites": []},
+                "faults": {"counts": {}, "injected": 0}
+            }),
+        );
+        r_zero.run["faults"] = json!({"buggify": "all"});
+
+        let mut r_diff = run(
+            6,
+            json!({"fault-classes": ["disk"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: disk-bug",
+                "sdk": {"sites": []},
+                "faults": {"counts": {"fs-short": {"eligible": 2, "injected": 1}}, "injected": 1}
+            }),
+        );
+        r_diff.run["faults"] = json!({"fs-short-permille": 100});
+        r_diff.no_faults = Some(json!({
+            "run": "seed 6",
+            "seed": 6,
+            "reproduces": false,
+            "same_signature": false,
+            "outcome": "violation",
+            "signature": "violation always: other-bug",
+        }));
+
+        let empty = crate::config::SweepScope::default();
+        let (v, text) = build(&[r1, r2, r_sched, r_diff], &empty, None, None, "");
+        let (vz, text_z) = build(&[r_zero], &empty, None, None, "");
         let groups = v["groups"].as_array().unwrap();
         let bg = groups
             .iter()
             .find(|g| g["signature"] == "violation always: corrupt")
             .unwrap();
         assert_eq!(bg["attribution"]["cause"], json!("buggify"));
-        assert_eq!(bg["attribution"]["no_faults"]["reproduces"], json!(false));
+        assert_eq!(bg["attribution"]["no_faults"]["checked"], json!(1));
+        assert_eq!(bg["attribution"]["no_faults"]["passed"], json!(1));
+        assert_eq!(bg["attribution"]["no_faults"]["reproduced"], json!(0));
         assert_eq!(bg["attribution"]["buggify"]["every"], json!(["drop-msg"]));
         assert_eq!(
             bg["attribution"]["buggify"]["fired"],
@@ -3215,11 +3349,23 @@ mod tests {
             .iter()
             .find(|g| g["signature"] == "violation always: race")
             .unwrap();
-        assert_eq!(sg["attribution"]["cause"], json!("scheduling"));
-        assert_eq!(sg["attribution"]["no_faults"]["reproduces"], json!(true));
+        assert_eq!(sg["attribution"]["cause"], json!("not-fault-dependent"));
+        assert_eq!(sg["attribution"]["no_faults"]["reproduced"], json!(1));
+
+        let zg = &vz["groups"][0];
+        assert_eq!(zg["attribution"]["cause"], json!("not-fault-dependent"));
+        assert_eq!(zg["attribution"]["no_faults"], json!(null));
+        assert_eq!(zg["attribution"]["no_faults_fired_run"], json!("seed 4"));
+
+        let dg = groups
+            .iter()
+            .find(|g| g["signature"] == "violation always: disk-bug")
+            .unwrap();
+        assert_eq!(dg["attribution"]["cause"], json!("fault-affected"));
+        assert_eq!(dg["attribution"]["no_faults"]["other_failure"], json!(1));
 
         assert!(
-            text.contains("attribution: buggify-triggered (seed 2 passes with --faults none)"),
+            text.contains("attribution: 0 of 1 fail with --faults none (buggify active)"),
             "{text}"
         );
         assert!(
@@ -3231,7 +3377,19 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("attribution: scheduling-only (seed 3 still fails with --faults none)"),
+            text.contains(
+                "attribution: not fault-dependent (1 of 1 still fail with --faults none)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text_z.contains("attribution: not fault-dependent (no faults fired on seed 4)"),
+            "{text_z}"
+        );
+        assert!(
+            text.contains(
+                "attribution: fault-affected (1 of 1 failed differently with --faults none)"
+            ),
             "{text}"
         );
     }
