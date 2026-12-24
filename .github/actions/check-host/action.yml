@@ -12,7 +12,7 @@ runs:
     - uses: ./.github/actions/setup-toolchain
     - uses: Swatinem/rust-cache@v2
       with:
-        shared-key: check-${{ runner.arch == 'ARM64' && 'arm64-' || '' }}${{ hashFiles('rust-toolchain.toml', 'Cargo.toml') }}
+        shared-key: check-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml') }}
         save-if: false
     - id: guests
       uses: actions/cache/restore@v6
