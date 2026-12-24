@@ -23,10 +23,18 @@ pub fn fingerprints(o: &Opts) -> Value {
             .as_ref()
             .map(|w| json!({"dst": format!("machine.{} work", n.name), "fp": of(w, CAP, false)}))
     });
+    let image = o
+        .image
+        .as_ref()
+        .map(|img| json!({"dst": "/", "fp": img.digest}));
     Value::Array(
-        cfg.mounts
-            .iter()
-            .map(|m| json!({"dst": m.dst, "fp": of(&m.src, CAP, !m.copy)}))
+        image
+            .into_iter()
+            .chain(
+                cfg.mounts
+                    .iter()
+                    .map(|m| json!({"dst": m.dst, "fp": of(&m.src, CAP, !m.copy)})),
+            )
             .chain(machines)
             .collect(),
     )
@@ -214,6 +222,12 @@ fn guest_image_to_host(guest_path: &str, cfg: &Config, progs: &[Program]) -> Opt
         || under(guest_path, "/guest")
         || under(guest_path, "/dev/shm")
     {
+        return None;
+    }
+    if let Some(img_src) = &cfg.image {
+        if let Ok(img) = crate::image::resolve(img_src) {
+            return crate::image::resolve_in_rootfs(&img.rootfs, guest_path);
+        }
         return None;
     }
     for sys_root in ["/usr", "/lib", "/lib64", "/bin", "/sbin"] {

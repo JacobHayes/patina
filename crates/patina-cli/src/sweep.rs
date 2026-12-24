@@ -209,7 +209,7 @@ const CASE_NAME_MAX: usize = 40;
 
 /// The run settings a case line may give before its command; every other setting is the
 /// sweep's.
-pub const CASE_FLAGS: [&str; 4] = ["--disk", "--mount", "--env", "--stdin"];
+pub const CASE_FLAGS: [&str; 5] = ["--disk", "--image", "--mount", "--env", "--stdin"];
 
 /// One line of a `--cases` file.
 struct Case {
@@ -1150,12 +1150,27 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         };
         let cmd = cmd_of(i);
         let key = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             cmd[0],
+            ccfg.image
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             serde_json::to_string(&ccfg.mounts).unwrap_or_default()
         );
         if !programs.contains_key(&key) {
-            let p = crate::config::program(&cmd[0], &ccfg.mounts).map_err(at)?;
+            let img = ccfg
+                .image
+                .as_deref()
+                .map(crate::image::resolve)
+                .transpose()
+                .map_err(at)?;
+            let p = crate::config::program_in(
+                &cmd[0],
+                &ccfg.mounts,
+                img.as_ref().map(|i| i.rootfs.as_path()),
+            )
+            .map_err(at)?;
             programs.insert(key.clone(), p);
         }
         if ccfg.preempt.points() {

@@ -22,6 +22,7 @@ fsync-error-permille = 0
 | `[run]` | Value | Default | Sets |
 |---|---|---|---|
 | `env` | `{ K = "V" }` | none | added to the guest environment, as `--env` |
+| `image` | `"PATH"` | none | as `--image` |
 | `mounts` | `["SRC:DST[:copy]", ...]` | none | as `--mount` |
 | `stdin` | `"FILE"` | empty | as `--stdin` |
 | `check` | `"CMD ARGS"` | none | as `--check` |

@@ -522,6 +522,13 @@ pub const FLAGS: &[Flag] = &[
         "another machine, which runs CMD ARGS at each boot",
         RUNLIKE,
     ),
+    flag(
+        "--image",
+        "PATH",
+        "none",
+        "local OCI image layout directory or rootfs tar archive",
+        RUNLIKE,
+    ),
     many(
         "--mount",
         "SRC:DST[:copy]",

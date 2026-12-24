@@ -274,6 +274,74 @@ fn cached_alternatives() -> Option<Vec<(String, String)>> {
     .clone()
 }
 
+fn add_ancestors(path: &str, set: &mut std::collections::HashSet<String>) {
+    set.insert("/".into());
+    let mut cur = String::new();
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for p in &parts[..parts.len().saturating_sub(1)] {
+        cur.push('/');
+        cur.push_str(p);
+        set.insert(cur.clone());
+    }
+}
+
+fn emit_rootfs_tree(
+    host_dir: &Path,
+    guest_prefix: &str,
+    split_prefixes: &std::collections::HashSet<String>,
+    skip_exact: &std::collections::HashSet<String>,
+    ops: &mut Vec<Op>,
+) -> Res<()> {
+    if guest_prefix != "/" {
+        ops.push(Op::Dir {
+            dst: guest_prefix.to_string(),
+        });
+    }
+    let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+    for e in
+        fs::read_dir(host_dir).map_err(|e| format!("read image dir {}: {e}", host_dir.display()))?
+    {
+        let e = e.map_err(|e| format!("read image dir {}: {e}", host_dir.display()))?;
+        let Some(name) = e.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let ft = e
+            .file_type()
+            .map_err(|err| format!("stat {}: {err}", e.path().display()))?;
+        entries.push((name, e.path(), ft));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path, ft) in entries {
+        let child_guest = if guest_prefix == "/" {
+            format!("/{name}")
+        } else {
+            format!("{guest_prefix}/{name}")
+        };
+        if skip_exact.contains(&child_guest) {
+            continue;
+        }
+        if ft.is_symlink() {
+            let target =
+                fs::read_link(&path).map_err(|e| format!("readlink {}: {e}", path.display()))?;
+            ops.push(Op::Symlink {
+                target: target.display().to_string(),
+                dst: child_guest,
+            });
+        } else if ft.is_dir() && split_prefixes.contains(&child_guest) {
+            emit_rootfs_tree(&path, &child_guest, split_prefixes, skip_exact, ops)?;
+        } else {
+            ops.push(Op::Bind {
+                src: path.display().to_string(),
+                dst: child_guest,
+                rw: false,
+                dev: false,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn layout(o: &Opts, root: Option<&Path>) -> Res<Layout> {
     let c = &o.cfg;
     let work = c.disk_path();
@@ -296,35 +364,86 @@ pub fn layout(o: &Opts, root: Option<&Path>) -> Res<Layout> {
     let names: Vec<&str> = std::iter::once("main")
         .chain(c.machines.iter().map(|n| n.name.as_str()))
         .collect();
-    let mut ops = vec![
-        Op::Hostname {
-            name: "main".into(),
-        },
-        ro("/usr".into(), "/usr".into()),
-    ];
-    for (l, t) in [
-        ("/bin", "usr/bin"),
-        ("/lib", "usr/lib"),
-        ("/lib64", "usr/lib64"),
-        ("/sbin", "usr/sbin"),
-    ] {
-        ops.push(link(t, l));
-    }
-    ops.push(Op::Dev { dst: "/dev".into() });
-    // Generated /etc: the data files below, plus the host's ld.so.cache, localtime (UTC), and
-    // Debian's alternatives (`/usr/bin/awk` -> `/etc/alternatives/awk` -> gawk). Placed before
-    // `Op::Proc` so persistent sandbox workers build them once at startup (user mounts cannot
-    // shadow these paths, checked in `config.rs`).
+    let mut ops = vec![Op::Hostname {
+        name: "main".into(),
+    }];
     let mut etc = etc_files(work, &names);
-    if let Some(cache) = cached_ld_so_cache() {
-        etc.push(("/etc/ld.so.cache", cache));
-    }
-    ops.push(link("/usr/share/zoneinfo/UTC", "/etc/localtime"));
-    if let Some(entries) = cached_alternatives() {
-        ops.push(Op::SymlinkDir {
-            dst: "/etc/alternatives".into(),
-            entries,
-        });
+    if let Some(img) = &o.image {
+        // Static read-only OCI / tar rootfs tree (all before `Op::Proc`, so `SandboxWorker`
+        // mounts it once and reuses it across warm runs). Directories that hold Patina mounts
+        // or user `--mount` overlays are expanded as `Op::Dir` + read-only child binds so
+        // later mount points never hit `EROFS`.
+        let mut split_prefixes = std::collections::HashSet::new();
+        let mut skip_exact = std::collections::HashSet::new();
+        for p in [
+            "/.patina",
+            "/dev",
+            "/proc",
+            "/tmp",
+            "/guest",
+            work,
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+        ] {
+            add_ancestors(p, &mut split_prefixes);
+            skip_exact.insert(p.to_string());
+        }
+        if !c.mounts.iter().any(|m| under(GUEST_PATINA, &m.dst)) {
+            add_ancestors(GUEST_PATINA, &mut split_prefixes);
+            skip_exact.insert(GUEST_PATINA.to_string());
+        }
+        for (i, m) in c.mounts.iter().enumerate() {
+            let dst = crate::config::guest_resolve(&m.dst, &c.mounts[..i]);
+            add_ancestors(&dst, &mut split_prefixes);
+            skip_exact.insert(dst);
+        }
+        if let (Some(_), Some(g)) = (&o.program.dir, Path::new(&o.program.guest).parent()) {
+            let dst = crate::config::guest_resolve(&g.display().to_string(), &c.mounts);
+            add_ancestors(&dst, &mut split_prefixes);
+            skip_exact.insert(dst);
+        }
+        for (n, p) in c.machines.iter().zip(&o.machine_programs) {
+            let w = n.disk_path();
+            add_ancestors(w, &mut split_prefixes);
+            skip_exact.insert(w.to_string());
+            if let (Some(_), Some(g)) = (&p.dir, Path::new(&p.guest).parent()) {
+                let dst = crate::config::guest_resolve(&g.display().to_string(), &c.mounts);
+                add_ancestors(&dst, &mut split_prefixes);
+                skip_exact.insert(dst);
+            }
+        }
+        emit_rootfs_tree(&img.rootfs, "/", &split_prefixes, &skip_exact, &mut ops)?;
+        ops.push(Op::Dev { dst: "/dev".into() });
+        if fs::symlink_metadata(img.rootfs.join("etc/localtime")).is_err() {
+            ops.push(link("/usr/share/zoneinfo/UTC", "/etc/localtime"));
+        }
+    } else {
+        ops.push(ro("/usr".into(), "/usr".into()));
+        for (l, t) in [
+            ("/bin", "usr/bin"),
+            ("/lib", "usr/lib"),
+            ("/lib64", "usr/lib64"),
+            ("/sbin", "usr/sbin"),
+        ] {
+            ops.push(link(t, l));
+        }
+        ops.push(Op::Dev { dst: "/dev".into() });
+        // Generated /etc: the data files below, plus the host's ld.so.cache, localtime (UTC), and
+        // Debian's alternatives (`/usr/bin/awk` -> `/etc/alternatives/awk` -> gawk). Placed before
+        // `Op::Proc` so persistent sandbox workers build them once at startup (user mounts cannot
+        // shadow these paths, checked in `config.rs`).
+        if let Some(cache) = cached_ld_so_cache() {
+            etc.push(("/etc/ld.so.cache", cache));
+        }
+        ops.push(link("/usr/share/zoneinfo/UTC", "/etc/localtime"));
+        if let Some(entries) = cached_alternatives() {
+            ops.push(Op::SymlinkDir {
+                dst: "/etc/alternatives".into(),
+                entries,
+            });
+        }
     }
     assert!(etc.len() <= sandbox::MAX_DATA);
     for (i, (path, _)) in etc.iter().enumerate() {

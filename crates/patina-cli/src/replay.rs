@@ -93,6 +93,9 @@ pub fn load(rundir: &Path) -> Res<(Config, Program)> {
             cfg.rules = Some(saved);
         }
     }
+    if let Some(img) = &cfg.image {
+        let _ = crate::image::resolve(img)?;
+    }
     let program: Program = serde_json::from_value(run["program"].clone())
         .map_err(|e| format!("{}: program: {e}", run_path.display()))?;
     let machines: Vec<Program> = match run.get("machine_programs") {
