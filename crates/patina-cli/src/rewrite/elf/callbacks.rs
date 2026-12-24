@@ -564,7 +564,7 @@ fn discover_x86(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
         }
     };
 
-    while let Some(mut a) = work.pop() {
+    while let Some(a) = work.pop() {
         let Some((i, mut o)) = find(a) else {
             continue;
         };
@@ -718,7 +718,6 @@ fn discover_x86(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
                 }
             }
             o += ilen;
-            a += ilen as u64;
         }
     }
 
