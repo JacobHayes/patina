@@ -39,7 +39,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 pub const DEFAULT_SEEDS: &str = "1..100";
 
 /// Flags of the sweep itself; every other flag given is passed to each `patina run`.
-const OWN: [&str; 12] = [
+const OWN: [&str; 14] = [
     "--seeds",
     "--crash-points",
     "--jobs",
@@ -48,6 +48,8 @@ const OWN: [&str; 12] = [
     "--max-findings",
     "--budget",
     "--allow-unmet",
+    "--require",
+    "--target",
     "--known",
     "--out",
     "--format",
@@ -885,7 +887,7 @@ pub const KEEP_PER_GROUP: usize = 3;
 /// Prune every run of a group but its first `KEEP_PER_GROUP` (a run whose self-check failed
 /// keeps its logs: they show Patina's defect).
 fn thin(runs: &[report::Run], known: Option<&report::Known>) {
-    let (v, _) = report::build(runs, &[], known, None, "");
+    let (v, _) = report::build(runs, &crate::config::SweepScope::default(), known, None, "");
     let by_dir: std::collections::HashMap<&Path, &report::Run> =
         runs.iter().map(|r| (r.dir.as_path(), r)).collect();
     for g in v["groups"].as_array().into_iter().flatten() {
@@ -1084,6 +1086,20 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         .map(report::Known::read)
         .transpose()
         .map_err(error)?;
+    let mut allow_unmet = cfg.allow_unmet.clone();
+    allow_unmet.extend(a.all("--allow-unmet").iter().cloned());
+    let sweep_scope = crate::config::SweepScope {
+        target: cfg.sweep_target.clone(),
+        allow_unmet,
+        require: if cfg.require_set {
+            Some(cfg.require.clone())
+        } else {
+            None
+        },
+        known: known_file
+            .as_ref()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())),
+    };
     let budget = a.num::<u64>("--budget").map_err(error)?;
     let cmd_of = |case: Option<usize>| -> Vec<String> {
         match (case, &cases) {
@@ -1223,6 +1239,18 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     // to the children run): recorded for the report.
     let mut recorded = ident.clone();
     recorded["crash_points_max"] = serde_json::json!(branch_max);
+    if let Some(t) = &sweep_scope.target {
+        recorded["target"] = serde_json::json!(t);
+    }
+    if !sweep_scope.allow_unmet.is_empty() {
+        recorded["allow_unmet"] = serde_json::json!(&sweep_scope.allow_unmet);
+    }
+    if let Some(req) = &sweep_scope.require {
+        recorded["require"] = serde_json::json!(req);
+    }
+    if let Some(k) = &sweep_scope.known {
+        recorded["known"] = serde_json::json!(k.display().to_string());
+    }
     write_json(&out.join(SWEEP_FILE), &recorded).map_err(error)?;
 
     let run_dir = |seed: u64, case: Option<usize>, point: Option<&report::Point>| -> PathBuf {
@@ -1895,7 +1923,13 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     // Replay the first seed of each finding once.
     let runs = report::collect(std::slice::from_ref(&out)).map_err(error)?;
     if !interrupted {
-        let (v, _) = report::build(&runs, &[], known.as_ref(), None, "");
+        let (v, _) = report::build(
+            &runs,
+            &crate::config::SweepScope::default(),
+            known.as_ref(),
+            None,
+            "",
+        );
         let mut replays = vec![];
         for g in v["groups"].as_array().unwrap() {
             let finding = Outcome::ALL
@@ -1949,21 +1983,13 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         lowered_to: Some(st.width).filter(|w| *w != width),
         stopped: st.stopped.clone(),
     };
-    let mut again = "patina inspect summary --group N".to_string();
-    if let Some(k) = &known_file {
-        again.push_str(&format!(
-            " --known {}",
-            report::quote(&k.display().to_string())
-        ));
-    }
-    again.push_str(&format!(" {}", report::quote(&out.display().to_string())));
-    let (v, text) = report::build(
-        &runs,
-        a.all("--allow-unmet"),
-        known.as_ref(),
-        Some(head),
-        &again,
+    // `sweep.json` already records target, allow_unmet, require, and known, so the summary hint
+    // needs only `--group N DIR` and works from any directory.
+    let again = format!(
+        "patina inspect summary --group N {}",
+        report::quote(&out.display().to_string())
     );
+    let (v, text) = report::build(&runs, &sweep_scope, known.as_ref(), Some(head), &again);
     write_json(&out.join("report.json"), &v).map_err(error)?;
     if a.json() {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());

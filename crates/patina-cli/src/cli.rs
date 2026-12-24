@@ -506,7 +506,14 @@ pub const FLAGS: &[Flag] = &[
         "FILE",
         "./patina.toml",
         "patina.toml or run.json; flags override it",
-        RUNLIKE,
+        &[
+            Cmd::Run,
+            Cmd::Verify,
+            Cmd::Sweep,
+            Cmd::Batch,
+            Cmd::Recheck,
+            Cmd::InspectSummary,
+        ],
     ),
     many("--env", "K=V", "add to the guest environment", RUNLIKE),
     many(
@@ -616,6 +623,19 @@ pub const FLAGS: &[Flag] = &[
         "--allow-unmet",
         "LABEL",
         "SDK label, fault class or check that may stay unmet",
+        &[Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary],
+    ),
+    many(
+        "--require",
+        "LABEL",
+        "SDK label pattern in scope (others may stay unmet)",
+        &[Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary],
+    ),
+    flag(
+        "--target",
+        "NAME",
+        "none",
+        "named [sweep.NAME] scope in patina.toml",
         &[Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary],
     ),
     flag(
@@ -1347,5 +1367,22 @@ mod tests {
             resolve(&v(&["recheck", "dir"])),
             Resolved::Cmd(Cmd::Recheck, rest) if rest == ["dir"]
         ));
+    }
+
+    #[test]
+    fn target_and_require_flags() {
+        for cmd in [Cmd::Sweep, Cmd::Recheck, Cmd::InspectSummary] {
+            let a = parse(
+                cmd,
+                &v(&["--target", "svc", "--require", "a-*", "--require", "b-*"]),
+            )
+            .unwrap();
+            assert_eq!(a.last("--target"), Some("svc"));
+            assert_eq!(a.all("--require"), &["a-*".to_string(), "b-*".to_string()]);
+            let b = parse(cmd, &v(&["--target=sandbox"])).unwrap();
+            assert_eq!(b.last("--target"), Some("sandbox"));
+        }
+        assert!(parse(Cmd::Run, &v(&["--target", "svc"])).is_err());
+        assert!(parse(Cmd::Run, &v(&["--require", "a-*"])).is_err());
     }
 }

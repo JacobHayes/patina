@@ -1933,7 +1933,14 @@ pub fn profile_sweep(dir: &Path) -> Res<SweepProfile> {
     let report_val = if let Ok(v) = read_json(&dir.join("report.json")) {
         v
     } else {
-        crate::report::build(&runs, &[], None, None, "patina inspect summary").0
+        crate::report::build(
+            &runs,
+            &crate::config::SweepScope::default(),
+            None,
+            None,
+            "patina inspect summary",
+        )
+        .0
     };
 
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
