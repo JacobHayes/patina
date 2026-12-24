@@ -18,9 +18,9 @@ static void on_sig(int s, siginfo_t *si, void *uc) {
 #ifdef __x86_64__
     frame_hash = fnv_add(frame_hash, &u->uc_mcontext.gregs, sizeof u->uc_mcontext.gregs);
     if (u->uc_mcontext.fpregs) { frame_hash = fnv_add(frame_hash, u->uc_mcontext.fpregs, 512); frame_len = 512; }
-    /* XSAVE header and beyond, as far as the frame claims */
+    /* XSAVE header and beyond, as far as the frame claims (_fpx_sw_bytes.extended_size at +468) */
     unsigned char *fp = (unsigned char *)u->uc_mcontext.fpregs;
-    if (fp) { uint32_t magic1 = *(uint32_t *)(fp + 464), xsz = *(uint32_t *)(fp + 468 + 4);
+    if (fp) { uint32_t magic1 = *(uint32_t *)(fp + 464), xsz = *(uint32_t *)(fp + 468);
         if (magic1 == 0x46505853u && xsz < 16384) { frame_hash = fnv_add(frame_hash, fp, xsz); frame_len = xsz; } }
 #else
     /* the registers and the context records (FPSIMD and the rest), byte for byte */
