@@ -458,6 +458,7 @@ mod x86 {
             ("tainted-bytes", c.tainted),
             ("instructions", c.instructions),
             ("anchors", elf.anchors.len() as u64),
+            ("callback-anchors", elf.callback_anchors as u64),
             ("extents", elf.extents.len() as u64),
             ("refused-conflict", f.conflict),
             ("refused-invalid", f.invalid),

@@ -25,6 +25,8 @@ mkdir -p "$out"
 cc=${CC:-gcc}
 $cc -O2 -static -pthread -o "$out/rw-c" "$here/diff.c"
 $cc -O2 -static-pie -fPIE -pthread -o "$out/rw-c-spie" "$here/diff.c"
+$cc -O2 -no-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -pthread -o "$out/rw-c-noeh" "$here/noeh.c"
+strip --strip-all -o "$out/rw-c-noeh-stripped" "$out/rw-c-noeh"
 ${CXX:-g++} -O2 -static -pthread -o "$out/rw-cxx" "$here/diff.cc"
 rustc -O --edition 2021 -C target-feature=+crt-static -o "$out/rw-rs" "$here/diff.rs"
 $cc -O1 -rdynamic -o "$out/rw-fid" "$here/fidelity.c"
