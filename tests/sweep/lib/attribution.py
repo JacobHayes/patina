@@ -84,7 +84,7 @@ if "attribution: not fault-dependent" not in so:
 print("2. scheduling race under --faults buggify attributed as not-fault-dependent")
 
 # 3. Mixed sweep: both a buggify!-triggered bug and a race in one sweep
-st, rep, so, se, out = sweep("mixed", "--seeds", "1..30", "--faults", "buggify", "--", GUEST, "race", "buggify")
+st, rep, so, se, out = sweep("mixed", "--seeds", "1..60", "--faults", "buggify", "--", GUEST, "race", "buggify")
 if st != 1:
     die(f"mixed: expected exit 1, got {st}\n{so}\n{se}")
 g_bg = find_group(rep, "buggify-triggered")
