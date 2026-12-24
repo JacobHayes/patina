@@ -47,8 +47,9 @@ echo "c. compute-gap=0: both ok, no spin probe found one; yields: $(field "$o/co
 for r in prod-lt prod-lt-off prod-rb; do
     [ "$(field "$o/$r/result.json" outcome)" = ok ] || die "d. $r: $(res "$o/$r")"
 done
-[ "$(field "$o/prod-lt/result.json" digest)" = "$(field "$o/prod-lt-off/result.json" digest)" ] ||
-    die "d. prod-lt digest differed from probes-off"
+lhs=$(field "$o/prod-lt/result.json" digest)
+rhs=$(field "$o/prod-lt-off/result.json" digest)
+[ "$lhs" = "$rhs" ] || die "d. prod-lt digest differed from probes-off"
 for r in prod-lt prod-rb; do
     steps=$(field "$o/$r/result.json" counters.sched.spin_steps)
     [ "$steps" -lt 10000 ] || die "d. $r burned $steps spin_steps (expected < 10000 with CELL abort)"
