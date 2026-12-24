@@ -204,16 +204,23 @@ pub fn main(a: &Args) -> Res<ExitCode> {
         return Err("usage: patina inspect summary DIR...".into());
     }
     let dirs: Vec<PathBuf> = a.positional.iter().map(PathBuf::from).collect();
+    let scope = crate::config::resolve_sweep_scope(a, &dirs)?;
     let runs = collect(&dirs)?;
-    let known = known_flag(a)?;
+    let known = scope.known.as_deref().map(Known::read).transpose()?;
     let mut again = "patina inspect summary --group N".to_string();
-    if let Some(k) = a.last("--known") {
-        again.push_str(&format!(" --known {}", quote(k)));
+    if let Some(c) = a.last("--config") {
+        again.push_str(&format!(" --config {}", quote(c)));
+    }
+    if let Some(t) = &scope.target {
+        again.push_str(&format!(" --target {}", quote(t)));
+    }
+    if let Some(k) = &scope.known {
+        again.push_str(&format!(" --known {}", quote(&k.display().to_string())));
     }
     for d in &a.positional {
         again.push_str(&format!(" {}", quote(d)));
     }
-    let (v, text) = build(&runs, a.all("--allow-unmet"), known.as_ref(), None, &again);
+    let (v, text) = build_scoped(&runs, &scope, known.as_ref(), None, &again);
     if let Some(n) = a.num::<usize>("--group")? {
         print!("{}", group(&v, n, a.json())?);
     } else if a.json() {
@@ -792,13 +799,6 @@ impl Known {
     }
 }
 
-/// `--known FILE`, read, if given.
-pub fn known_flag(a: &Args) -> Res<Option<Known>> {
-    a.last("--known")
-        .map(|f| Known::read(Path::new(f)))
-        .transpose()
-}
-
 /// Whether `label` is allowed to stay unmet: a pattern with `*` matches by `glob`, one
 /// without matches exactly.
 fn allowed(allow: &BTreeSet<String>, label: &str) -> bool {
@@ -925,8 +925,24 @@ pub fn build(
     head: Option<SweepHead>,
     again: &str,
 ) -> (Value, String) {
+    let scope = crate::config::SweepScope {
+        allow_unmet: allow.to_vec(),
+        ..Default::default()
+    };
+    build_scoped(runs, &scope, known, head, again)
+}
+
+/// Like [`build`], applying a resolved [`crate::config::SweepScope`] (`--target`, `--rules`,
+/// `--allow-unmet`).
+pub fn build_scoped(
+    runs: &[Run],
+    scope: &crate::config::SweepScope,
+    known: Option<&Known>,
+    head: Option<SweepHead>,
+    again: &str,
+) -> (Value, String) {
     let free = crate::signature::checkout_free;
-    let mut allow: BTreeSet<String> = allow.iter().map(|l| free(l)).collect();
+    let mut allow: BTreeSet<String> = scope.allow_unmet.iter().map(|l| free(l)).collect();
     for r in runs {
         for l in r.run["config"]["allow-unmet"]
             .as_array()
@@ -938,6 +954,20 @@ pub fn build(
             }
         }
     }
+    let rules: BTreeSet<String> = match &scope.rules {
+        Some(pats) => pats.iter().map(|l| free(l)).collect(),
+        None => {
+            let mut out = BTreeSet::new();
+            for r in runs {
+                for l in r.run["config"]["rules"].as_array().into_iter().flatten() {
+                    if let Some(l) = l.as_str() {
+                        out.insert(free(l));
+                    }
+                }
+            }
+            out
+        }
+    };
     // Outcomes by class.
     let mut by_class: BTreeMap<Outcome, usize> = BTreeMap::new();
     for r in runs {
@@ -1045,13 +1075,18 @@ pub fn build(
             e.1 += s["held"].as_u64().unwrap_or(0);
         }
     }
-    // Unmet labels a pattern allows do not make the result vacuous; they are listed apart.
+    // Unmet labels outside `rules` (when `rules` is non-empty) or matched by `allow-unmet` do not
+    // make the result vacuous; they are listed apart.
+    let in_scope = |l: &str| rules.is_empty() || allowed(&rules, l);
     let mut allowed_unmet: BTreeSet<String> = BTreeSet::new();
+    let mut out_of_scope_unmet: BTreeSet<String> = BTreeSet::new();
     let mut unmet = |kind: &str, f: &dyn Fn(u64, u64) -> bool| -> Vec<String> {
         let mut out = vec![];
         for ((k, l), (e, h)) in &sites {
             if k == kind && f(*e, *h) {
-                if allowed(&allow, l) {
+                if !in_scope(l) {
+                    out_of_scope_unmet.insert(l.clone());
+                } else if allowed(&allow, l) {
                     allowed_unmet.insert(l.clone());
                 } else {
                     out.push(l.clone());
@@ -1091,6 +1126,10 @@ pub fn build(
                 && !declared.iter().any(|l| glob(p, l))
                 && !configured.iter().chain(eligible.keys()).any(|c| glob(p, c))
         })
+        .collect();
+    let unmatched_rules: Vec<&String> = rules
+        .iter()
+        .filter(|p| !declared.iter().any(|l| glob(p, l)))
         .collect();
     // Paths the sandbox lacks, by hint, with the runs that met them.
     let mut missing: BTreeMap<String, usize> = BTreeMap::new();
@@ -1406,6 +1445,14 @@ pub fn build(
         "vacuous": vacuous,
         "exit": exit,
     });
+    if let Some(t) = &scope.target {
+        v["target"] = json!(t);
+    }
+    if !rules.is_empty() {
+        v["rules"] = json!(rules);
+        v["out_of_scope_unmet"] = json!(out_of_scope_unmet);
+        v["rules_unmatched"] = json!(unmatched_rules);
+    }
     if let Some(b) = branch {
         v["crash_points"] = b;
     }
@@ -2203,6 +2250,27 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
             quote(&p)
         ));
     }
+    let out_of_scope_unmet = v.get("out_of_scope_unmet").map(names).unwrap_or_default();
+    if !out_of_scope_unmet.is_empty() {
+        let pats: Vec<String> = v
+            .get("rules")
+            .map(names)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| quote(p))
+            .collect();
+        tail.push(format!(
+            "sdk: {} unmet, out of scope for --rules ({}; {full}: out_of_scope_unmet)",
+            count(out_of_scope_unmet.len(), "site"),
+            pats.join(", ")
+        ));
+    }
+    for p in v.get("rules_unmatched").map(names).unwrap_or_default() {
+        tail.push(format!(
+            "rules: {} matches no SDK label of these runs (an unquoted * the shell expanded?)",
+            quote(&p)
+        ));
+    }
     for c in names(&v["faults"]["eligible_zero"]) {
         tail.push(format!("faults: {c} eligible 0 times: nothing to act on"));
     }
@@ -2675,5 +2743,78 @@ mod tests {
         std::fs::write(&f, "lonely\n").unwrap();
         assert!(Known::read(&f).is_err());
         std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn scoped_rules_enforce_in_scope_and_ignore_out_of_scope_unmet() {
+        let mut r = run(1, json!({}), json!({}));
+        r.result = json!({
+            "outcome": "ok",
+            "sdk": {"sites": [
+                {"kind": "sometimes", "label": "service-wal-sync", "evaluated": 3, "held": 2},
+                {"kind": "sometimes", "label": "service-leader", "evaluated": 3, "held": 0},
+                {"kind": "reachable", "label": "sandbox-seccomp", "evaluated": 0, "held": 0},
+                {"kind": "always", "label": "sandbox-invariant", "evaluated": 0, "held": 0},
+            ]},
+        });
+
+        let runs = [r];
+
+        // Target `service` scopes to `service-*`: sandbox-* is out of scope, but `service-leader`
+        // is still enforced and makes the sweep vacuous.
+        let scope_svc = crate::config::SweepScope {
+            target: Some("service".into()),
+            allow_unmet: vec![],
+            rules: Some(vec!["service-*".into(), "typo-*".into()]),
+            known: None,
+        };
+        let (v, text) = build_scoped(&runs, &scope_svc, None, None, "");
+        assert_eq!(v["target"], json!("service"));
+        assert_eq!(v["vacuous"], json!(true));
+        assert_eq!(v["exit"], json!(2));
+        assert_eq!(v["sdk"]["sometimes_never_held"], json!(["service-leader"]));
+        assert_eq!(v["sdk"]["reachable_never_hit"], json!([]));
+        assert_eq!(v["sdk"]["always_never_evaluated"], json!([]));
+        assert_eq!(
+            v["out_of_scope_unmet"],
+            json!(["sandbox-invariant", "sandbox-seccomp"])
+        );
+        assert_eq!(v["rules_unmatched"], json!(["typo-*"]));
+        assert!(text.contains("out of scope for --rules"), "{text}");
+        assert!(
+            text.contains("rules: 'typo-*' matches no SDK label"),
+            "{text}"
+        );
+
+        // Adding `service-leader` to allow-unmet (still scoped to `service-*`) passes cleanly.
+        let scope_svc_ok = crate::config::SweepScope {
+            target: Some("service".into()),
+            allow_unmet: vec!["service-leader".into()],
+            rules: Some(vec!["service-*".into()]),
+            known: None,
+        };
+        let (v2, _) = build_scoped(&runs, &scope_svc_ok, None, None, "");
+        assert_eq!(v2["vacuous"], json!(false));
+        assert_eq!(v2["exit"], json!(0));
+        assert_eq!(v2["allowed_unmet"], json!(["service-leader"]));
+        assert_eq!(
+            v2["out_of_scope_unmet"],
+            json!(["sandbox-invariant", "sandbox-seccomp"])
+        );
+
+        // Target `sandbox` scopes to `sandbox-*`: `service-leader` is out of scope, while
+        // `sandbox-seccomp` is enforced and makes the sweep vacuous.
+        let scope_sb = crate::config::SweepScope {
+            target: Some("sandbox".into()),
+            allow_unmet: vec![],
+            rules: Some(vec!["sandbox-*".into()]),
+            known: None,
+        };
+        let (v3, _) = build_scoped(&runs, &scope_sb, None, None, "");
+        assert_eq!(v3["vacuous"], json!(true));
+        assert_eq!(v3["exit"], json!(2));
+        assert_eq!(v3["sdk"]["sometimes_never_held"], json!([]));
+        assert_eq!(v3["sdk"]["reachable_never_hit"], json!(["sandbox-seccomp"]));
+        assert_eq!(v3["out_of_scope_unmet"], json!(["service-leader"]));
     }
 }

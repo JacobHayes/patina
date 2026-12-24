@@ -6,6 +6,7 @@ use crate::cli::{Args, Res};
 use crate::durability::materialise::Model;
 use crate::faults;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -121,6 +122,19 @@ pub struct Config {
     /// SDK labels and fault classes a sweep or report may find unmet without calling the
     /// result vacuous (`[sweep] allow-unmet`).
     pub allow_unmet: Vec<String>,
+    /// SDK label patterns in scope for reachability enforcement (`[sweep] rules` or
+    /// `[sweep.NAME] rules`). Empty means all declared SDK labels are in scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// Whether `rules` was explicitly set by `[sweep]`, `[sweep.NAME]`, or `--rules`.
+    #[serde(skip)]
+    pub rules_set: bool,
+    /// Selected `[sweep.NAME]` target / suite (`--target` / `--suite`), if any.
+    #[serde(skip)]
+    pub sweep_target: Option<String>,
+    /// Named `[sweep.NAME]` targets declared in `patina.toml`.
+    #[serde(skip)]
+    pub sweep_targets: BTreeMap<String, SweepTarget>,
     pub fs_model: String,
     pub preempt_permille: u64,
     /// CPU time a thread may compute without a boundary event while another waits, before the
@@ -278,6 +292,113 @@ impl Machine {
 /// The most machines besides main.
 pub const MAX_MACHINES: usize = proto::machine::MAX_MACHINES - 1;
 
+/// Per-target / per-suite sweep scope (`[sweep.NAME]` in `patina.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepTarget {
+    pub allow_unmet: Vec<String>,
+    pub rules: Option<Vec<String>>,
+    pub known: Option<PathBuf>,
+}
+
+/// Resolved sweep reporting scope (target, `allow-unmet`, `rules`, `known`) for `patina sweep`,
+/// `patina inspect summary`, and `patina recheck`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepScope {
+    pub target: Option<String>,
+    pub allow_unmet: Vec<String>,
+    /// `Some(pats)` when `rules` was explicitly configured (including `Some(vec![])` to clear
+    /// `[sweep] rules`); `None` when not specified (falls back to `run.json`).
+    pub rules: Option<Vec<String>>,
+    pub known: Option<PathBuf>,
+}
+
+impl Config {
+    /// Apply a named `[sweep.NAME]` scope from `patina.toml`.
+    pub fn apply_sweep_target(&mut self, name: &str) -> Res<()> {
+        let Some(t) = self.sweep_targets.get(name).cloned() else {
+            let mut avail: Vec<&str> = self.sweep_targets.keys().map(String::as_str).collect();
+            avail.sort();
+            return Err(if avail.is_empty() {
+                format!("--target {name}: no [sweep.{name}] table in patina.toml")
+            } else {
+                format!(
+                    "--target {name}: unknown sweep target (available: {})",
+                    avail.join(", ")
+                )
+            });
+        };
+        self.allow_unmet.extend(t.allow_unmet);
+        if let Some(rules) = t.rules {
+            self.rules = rules;
+            self.rules_set = true;
+        }
+        if let Some(known) = t.known {
+            self.known = Some(known);
+        }
+        self.sweep_target = Some(name.to_string());
+        Ok(())
+    }
+}
+
+/// Resolve `--config`, `--target` / `--suite`, `--rules`, `--allow-unmet`, and `--known` for
+/// reporting commands (`patina inspect summary`, `patina recheck`). When neither `--config` nor
+/// `--target` is passed and a single sweep directory is being inspected, inherits any scope
+/// recorded in its `sweep.json`.
+pub fn resolve_sweep_scope(a: &Args, dirs: &[PathBuf]) -> Res<SweepScope> {
+    let mut scope = SweepScope::default();
+    if a.last("--config").is_some() || a.last("--target").is_some() {
+        let mut c = Config::default();
+        let file = match a.last("--config") {
+            Some(f) => Some(PathBuf::from(f)),
+            None => Some(PathBuf::from("patina.toml")).filter(|p| p.is_file()),
+        };
+        if let Some(f) = &file {
+            apply_file(&mut c, f)?;
+        } else if let Some(target) = a.last("--target") {
+            return Err(format!(
+                "--target {target}: no patina.toml found (pass --config FILE)"
+            ));
+        }
+        if let Some(target) = a.last("--target") {
+            c.apply_sweep_target(target)?;
+        }
+        scope.target = c.sweep_target;
+        scope.allow_unmet = c.allow_unmet;
+        if c.rules_set {
+            scope.rules = Some(c.rules);
+        }
+        scope.known = c.known;
+    } else if dirs.len() == 1 {
+        if let Ok(sw) = crate::result::read_json(&dirs[0].join(crate::sweep::SWEEP_FILE)) {
+            if let Some(t) = sw["target"].as_str() {
+                scope.target = Some(t.to_string());
+            }
+            if let Some(arr) = sw["allow_unmet"].as_array() {
+                scope
+                    .allow_unmet
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+            }
+            if let Some(arr) = sw["rules"].as_array() {
+                scope.rules = Some(
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                );
+            }
+        }
+    }
+    scope
+        .allow_unmet
+        .extend(a.all("--allow-unmet").iter().cloned());
+    if !a.all("--rules").is_empty() {
+        scope.rules = Some(a.all("--rules").to_vec());
+    }
+    if let Some(k) = a.last("--known") {
+        scope.known = Some(PathBuf::from(k));
+    }
+    Ok(scope)
+}
+
 /// A sweep case, as its run records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +429,10 @@ impl Default for Config {
             fault_classes: vec![],
             faults: vec![],
             allow_unmet: vec![],
+            rules: vec![],
+            rules_set: false,
+            sweep_target: None,
+            sweep_targets: BTreeMap::new(),
             fs_model: Model::Ext4Ordered.name().into(),
             preempt_permille: 100,
             stall_ms: 10_000,
@@ -1061,7 +1186,11 @@ pub const TOML_KEYS: &[TomlKey] = &[
     tk("sched", "preempt-permille", "P", "100", "the chance in 1000 that a system call switches threads"),
     tk("sweep", "known", "\"FILE\"", "none", "as `--known`"),
     tk("sweep", "allow-unmet", "[\"LABEL\", ...]", "none", "as `--allow-unmet`"),
+    tk("sweep", "rules", "[\"LABEL\", ...]", "all", "as `--rules`: SDK label patterns in scope; unmet labels outside them are not vacuous"),
     tk("sweep", "crash-pairs", "K", "off", "with `--crash-points` and machines: crash a second machine at each of its next K points after a first crash"),
+    tk("sweep.NAME", "known", "\"FILE\"", "the sweep's", "known findings file for `--target NAME`"),
+    tk("sweep.NAME", "allow-unmet", "[\"LABEL\", ...]", "none", "added to `[sweep] allow-unmet` for `--target NAME`"),
+    tk("sweep.NAME", "rules", "[\"LABEL\", ...]", "the sweep's", "SDK label patterns in scope for `--target NAME` (replaces `[sweep] rules`)"),
     tk("machine.NAME", "run", "[\"CMD\", \"ARG\", ...]", "required", "the command Patina starts at each of its boots; [machine.main] run is the command after `--`"),
     tk("machine.NAME", "env", "{ K = \"V\" }", "none", "added to the run's environment"),
     tk("machine.NAME", "ready", "\"CMD ARGS\" or [\"CMD\", \"ARG\", ...]", "ready once started", "a probe run on it every 100 ms until it exits 0: main's command and the faults wait for every machine's (main's own: the faults only)"),
@@ -1106,6 +1235,10 @@ fn apply_file(c: &mut Config, path: &Path) -> Res<Option<String>> {
             machines(c, &text, t, &base, &name)?;
             continue;
         }
+        if sec == "sweep" {
+            sweep_section(c, t, &base, &name)?;
+            continue;
+        }
         for (k, v) in t {
             let at = format!("{name}: {sec}.{k}");
             if !TOML_KEYS.iter().any(|x| x.table == sec) {
@@ -1140,9 +1273,6 @@ fn apply_file(c: &mut Config, path: &Path) -> Res<Option<String>> {
                 ("faults", "faults") => c.fault_classes = strings(v, &at)?,
                 ("faults", "fs-model") => c.fs_model = string(v, &at)?,
                 ("faults", _) => c.faults.push(format!("{k}={}", scalar(v, &at)?)),
-                ("sweep", "allow-unmet") => c.allow_unmet = strings(v, &at)?,
-                ("sweep", "known") => c.known = Some(base.join(string(v, &at)?)),
-                ("sweep", "crash-pairs") => c.crash_pairs = Some(int(v, &at)? as usize),
                 ("sched", "preempt-permille") => c.preempt_permille = int(v, &at)?,
                 ("sched", "preempt") => c.preempt = preempt(&string(v, &at)?, &at)?,
                 _ => return Err(unknown(&format!("{sec}.{k}"))),
@@ -1150,6 +1280,48 @@ fn apply_file(c: &mut Config, path: &Path) -> Res<Option<String>> {
         }
     }
     Ok(check)
+}
+
+/// `[sweep]` and `[sweep.NAME]` target tables.
+fn sweep_section(c: &mut Config, t: &toml::Table, base: &Path, file: &str) -> Res<()> {
+    for (k, v) in t {
+        let at = format!("{file}: sweep.{k}");
+        if v.is_table() {
+            if known_key("sweep", k) {
+                return Err(format!("{at}: {k} is a [sweep] key, not a target name"));
+            }
+            let sub = table(v, &at)?;
+            let mut target = SweepTarget::default();
+            for (sk, sv) in sub {
+                if !known_key("sweep.NAME", sk) {
+                    return Err(format!("{file}: unknown key sweep.{k}.{sk}"));
+                }
+                let sat = format!("{at}.{sk}");
+                match sk.as_str() {
+                    "allow-unmet" => target.allow_unmet = strings(sv, &sat)?,
+                    "rules" => target.rules = Some(strings(sv, &sat)?),
+                    "known" => target.known = Some(base.join(string(sv, &sat)?)),
+                    _ => return Err(format!("{file}: unknown key sweep.{k}.{sk}")),
+                }
+            }
+            c.sweep_targets.insert(k.clone(), target);
+            continue;
+        }
+        if !known_key("sweep", k) {
+            return Err(format!("{file}: unknown key sweep.{k}"));
+        }
+        match k.as_str() {
+            "allow-unmet" => c.allow_unmet = strings(v, &at)?,
+            "rules" => {
+                c.rules = strings(v, &at)?;
+                c.rules_set = true;
+            }
+            "known" => c.known = Some(base.join(string(v, &at)?)),
+            "crash-pairs" => c.crash_pairs = Some(int(v, &at)? as usize),
+            _ => return Err(format!("{file}: unknown key sweep.{k}")),
+        }
+    }
+    Ok(())
 }
 
 /// `[machine.NAME]` tables, in the order the file declares them (a TOML table's keys are not).
@@ -1399,6 +1571,17 @@ pub fn resolve_any(a: &Args) -> Res<Config> {
     let mut check = None;
     if let Some(f) = &file {
         check = apply_file(&mut c, f)?;
+    } else if let Some(target) = a.last("--target") {
+        return Err(format!(
+            "--target {target}: no patina.toml found (pass --config FILE)"
+        ));
+    }
+    if let Some(target) = a.last("--target") {
+        c.apply_sweep_target(target)?;
+    }
+    if !a.all("--rules").is_empty() {
+        c.rules = a.all("--rules").to_vec();
+        c.rules_set = true;
     }
     test_inputs(&mut c)?;
     let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
@@ -2570,5 +2753,182 @@ mod tests {
         assert_eq!(ov.plan.faults.fs_error_permille, 40);
         assert!(ov.cfg.faults.iter().any(|s| s == "buggify:wal_drop=250"));
         assert_eq!(ov.plan.sdk.always_mode, proto::sdk::SDK_ALWAYS_RECORD);
+    }
+
+    #[test]
+    fn sweep_targets_scope_rules_allow_unmet_and_known() {
+        let dir = std::env::temp_dir().join(format!("patina-sweep-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("patina.toml");
+        std::fs::write(
+            &f,
+            r#"
+[sweep]
+allow-unmet = ["lib-*"]
+rules = ["shared-*"]
+known = "global.known"
+
+[sweep.service]
+allow-unmet = ["sandbox-*"]
+rules = ["service-*", "shared-*"]
+known = "service.known"
+
+[sweep.sandbox]
+allow-unmet = ["service-*"]
+
+[sweep.all]
+rules = []
+"#,
+        )
+        .unwrap();
+
+        // Without --target: only global [sweep] settings apply.
+        let a_global = crate::cli::parse(
+            crate::cli::Cmd::Sweep,
+            &[
+                "--config".into(),
+                f.display().to_string(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let cg = resolve(&a_global).unwrap();
+        assert_eq!(cg.sweep_target, None);
+        assert_eq!(cg.allow_unmet, vec!["lib-*"]);
+        assert_eq!(cg.rules, vec!["shared-*"]);
+        assert!(cg.rules_set);
+        assert_eq!(cg.known, Some(dir.join("global.known")));
+
+        // With --target service: allow-unmet merges, rules and known override.
+        let a_svc = crate::cli::parse(
+            crate::cli::Cmd::Sweep,
+            &[
+                "--config".into(),
+                f.display().to_string(),
+                "--target".into(),
+                "service".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let cs = resolve(&a_svc).unwrap();
+        assert_eq!(cs.sweep_target.as_deref(), Some("service"));
+        assert_eq!(cs.allow_unmet, vec!["lib-*", "sandbox-*"]);
+        assert_eq!(cs.rules, vec!["service-*", "shared-*"]);
+        assert!(cs.rules_set);
+        assert_eq!(cs.known, Some(dir.join("service.known")));
+
+        // With --suite sandbox (alias): inherits [sweep] rules and known, appends allow-unmet.
+        let a_sb = crate::cli::parse(
+            crate::cli::Cmd::Sweep,
+            &[
+                "--config".into(),
+                f.display().to_string(),
+                "--suite".into(),
+                "sandbox".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let csb = resolve(&a_sb).unwrap();
+        assert_eq!(csb.sweep_target.as_deref(), Some("sandbox"));
+        assert_eq!(csb.allow_unmet, vec!["lib-*", "service-*"]);
+        assert_eq!(csb.rules, vec!["shared-*"]);
+        assert_eq!(csb.known, Some(dir.join("global.known")));
+
+        // Explicit `rules = []` in [sweep.all] clears [sweep] rules.
+        let a_all = crate::cli::parse(
+            crate::cli::Cmd::Sweep,
+            &[
+                "--config".into(),
+                f.display().to_string(),
+                "--target".into(),
+                "all".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let call = resolve(&a_all).unwrap();
+        assert!(call.rules.is_empty());
+        assert!(call.rules_set);
+
+        // CLI --rules overrides [sweep.<target>] rules.
+        let a_cli = crate::cli::parse(
+            crate::cli::Cmd::Sweep,
+            &[
+                "--config".into(),
+                f.display().to_string(),
+                "--target".into(),
+                "service".into(),
+                "--rules".into(),
+                "override-*".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let ccli = resolve(&a_cli).unwrap();
+        assert_eq!(ccli.rules, vec!["override-*"]);
+
+        // Unknown target names the available targets.
+        let a_bad = crate::cli::parse(
+            crate::cli::Cmd::Sweep,
+            &[
+                "--config".into(),
+                f.display().to_string(),
+                "--target".into(),
+                "missing".into(),
+                "--".into(),
+                "/bin/true".into(),
+            ],
+        )
+        .unwrap();
+        let err = resolve(&a_bad).unwrap_err();
+        assert!(
+            err.contains("unknown sweep target") && err.contains("service"),
+            "{err}"
+        );
+
+        // Reserved [sweep] key as a table name is refused.
+        let f_reserved = dir.join("reserved.toml");
+        std::fs::write(&f_reserved, "[sweep.known]\nrules = [\"a\"]\n").unwrap();
+        let err = apply_file(&mut Config::default(), &f_reserved).unwrap_err();
+        assert!(err.contains("not a target name"), "{err}");
+
+        // Unknown key inside [sweep.NAME] is refused by name.
+        let f_badkey = dir.join("badkey.toml");
+        std::fs::write(&f_badkey, "[sweep.svc]\nbogus = 1\n").unwrap();
+        let err = apply_file(&mut Config::default(), &f_badkey).unwrap_err();
+        assert!(err.contains("unknown key sweep.svc.bogus"), "{err}");
+
+        // resolve_sweep_scope inherits recorded scope from sweep.json when no --config/--target.
+        let sw_dir = dir.join("sweep-out");
+        std::fs::create_dir_all(&sw_dir).unwrap();
+        std::fs::write(
+            sw_dir.join(crate::sweep::SWEEP_FILE),
+            serde_json::json!({
+                "target": "service",
+                "allow_unmet": ["lib-*", "sandbox-*"],
+                "rules": ["service-*"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let a_sum = crate::cli::parse(
+            crate::cli::Cmd::InspectSummary,
+            &["--allow-unmet".into(), "extra".into()],
+        )
+        .unwrap();
+        let sc = resolve_sweep_scope(&a_sum, &[sw_dir]).unwrap();
+        assert_eq!(sc.target.as_deref(), Some("service"));
+        assert_eq!(sc.allow_unmet, vec!["lib-*", "sandbox-*", "extra"]);
+        assert_eq!(sc.rules, Some(vec!["service-*".to_string()]));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

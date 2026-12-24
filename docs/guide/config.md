@@ -50,7 +50,14 @@ fsync-error-permille = 0
 |---|---|---|---|
 | `known` | `"FILE"` | none | as `--known` |
 | `allow-unmet` | `["LABEL", ...]` | none | as `--allow-unmet` |
+| `rules` | `["LABEL", ...]` | all | as `--rules`: SDK label patterns in scope; unmet labels outside them are not vacuous |
 | `crash-pairs` | `K` | off | with `--crash-points` and machines: crash a second machine at each of its next K points after a first crash |
+
+| `[sweep.NAME]` | Value | Default | Sets |
+|---|---|---|---|
+| `known` | `"FILE"` | the sweep's | known findings file for `--target NAME` |
+| `allow-unmet` | `["LABEL", ...]` | none | added to `[sweep] allow-unmet` for `--target NAME` |
+| `rules` | `["LABEL", ...]` | the sweep's | SDK label patterns in scope for `--target NAME` (replaces `[sweep] rules`) |
 
 | `[machine.NAME]` | Value | Default | Sets |
 |---|---|---|---|
@@ -65,6 +72,10 @@ fsync-error-permille = 0
 | `count` | `N` | 1 | N machines of this table, named NAME1 to NAMEN (not main) |
 | `faults` | `true or false` | true | `false`: none of the seed's faults act on it or its links (main, when it runs only the test) |
 <!-- end generated -->
+
+`[sweep.NAME]` scopes `[sweep]` for a named target or suite selected with `--target NAME` on
+`patina sweep`, `patina inspect summary`, or `patina recheck`. Its `allow-unmet` extends `[sweep]
+allow-unmet`; its `rules` and `known` override `[sweep]`'s.
 
 `[machine.main]` takes every `[machine.NAME]` key but `count`; its `restart` is `crash` only, and
 its `ok-exit` is `[run] ok-exit` (give one of the two). The seed's faults act on every machine,

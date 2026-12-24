@@ -330,17 +330,31 @@ pub fn main(a: &Args) -> Result<ExitCode, crate::Fail> {
         }
     );
     // The report over the runs as they are now.
+    let scope = crate::config::resolve_sweep_scope(a, &dirs).map_err(err)?;
     let runs = crate::report::collect(&dirs).map_err(err)?;
-    let known = crate::report::known_flag(a).map_err(err)?;
+    let known = scope
+        .known
+        .as_deref()
+        .map(crate::report::Known::read)
+        .transpose()
+        .map_err(err)?;
     let mut again = "patina inspect summary --group N".to_string();
-    if let Some(k) = a.last("--known") {
-        again.push_str(&format!(" --known {}", crate::report::quote(k)));
+    if let Some(c) = a.last("--config") {
+        again.push_str(&format!(" --config {}", crate::report::quote(c)));
+    }
+    if let Some(t) = &scope.target {
+        again.push_str(&format!(" --target {}", crate::report::quote(t)));
+    }
+    if let Some(k) = &scope.known {
+        again.push_str(&format!(
+            " --known {}",
+            crate::report::quote(&k.display().to_string())
+        ));
     }
     for d in &a.positional {
         again.push_str(&format!(" {}", crate::report::quote(d)));
     }
-    let (v, text) =
-        crate::report::build(&runs, a.all("--allow-unmet"), known.as_ref(), None, &again);
+    let (v, text) = crate::report::build_scoped(&runs, &scope, known.as_ref(), None, &again);
     // A sweep directory's own report.json, when it is the one directory reported.
     for d in dirs.iter().filter(|_| dirs.len() == 1) {
         if d.join(crate::sweep::SWEEP_FILE).is_file() {
