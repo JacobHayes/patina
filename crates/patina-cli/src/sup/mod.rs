@@ -1252,6 +1252,7 @@ impl Sup {
                         tid: self.slot(i).tid.load(Relaxed),
                         pid: self.slot(i).pid.load(Relaxed),
                         pc: self.slot(i).probe_pc.load(Relaxed),
+                        cell_aborts: self.slot(i).probe_cell_aborts.load(Relaxed),
                     });
                     let running = self.running;
                     let sched = &self.sched;

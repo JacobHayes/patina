@@ -154,6 +154,23 @@ fn read_cell() -> i64 {
     v
 }
 
+/// Read the compute cell without ending the run if it is unreadable (for spin probes, which
+/// arrive at host-chosen instructions and must never alter guest-visible behavior).
+/// Returns `None` when compute mode is off.
+#[inline]
+pub(crate) fn peek_cell() -> Option<i64> {
+    if proc().compute.mode != ON {
+        return None;
+    }
+    let mut v = 0i64;
+    if unsafe { crate::arch::guest_copy(&mut v as *mut i64 as *mut u8, cell() as *const u8, 8) }
+        != 0
+    {
+        return None;
+    }
+    Some(v)
+}
+
 fn write_cell(v: i64) {
     if unsafe { crate::arch::guest_copy(cell() as *mut u8, &v as *const i64 as *const u8, 8) } != 0
     {
