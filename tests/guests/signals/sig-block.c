@@ -374,7 +374,14 @@ static int waiter(int rfd) {
         pid_t tid = 0;
         if (write(rfd, &tid, sizeof tid) != sizeof tid) _exit(2);
         // The reader ends once the pipe has a byte: written after both signals were handled.
-        while (!got_urg) pause();
+        // Block SIGURG around the check and unblock it atomically in sigsuspend so SIGURG
+        // arriving on M between `while (!got_urg)` and the wait cannot cause a lost wakeup.
+        sigset_t urg, old;
+        sigemptyset(&urg);
+        sigaddset(&urg, SIGURG);
+        sigprocmask(SIG_BLOCK, &urg, &old);
+        while (!got_urg) sigsuspend(&old);
+        sigprocmask(SIG_SETMASK, &old, NULL);
         if (write(sp[1], "x", 1) != 1) _exit(2);
         pthread_join(t, NULL);
         return 0;
