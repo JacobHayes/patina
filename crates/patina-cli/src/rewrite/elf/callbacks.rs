@@ -482,24 +482,23 @@ fn discover_x86(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
     };
 
     fn gp_index(r: Register) -> Option<usize> {
-        use Register::*;
         match r.full_register() {
-            RAX => Some(0),
-            RCX => Some(1),
-            RDX => Some(2),
-            RBX => Some(3),
-            RSP => Some(4),
-            RBP => Some(5),
-            RSI => Some(6),
-            RDI => Some(7),
-            R8 => Some(8),
-            R9 => Some(9),
-            R10 => Some(10),
-            R11 => Some(11),
-            R12 => Some(12),
-            R13 => Some(13),
-            R14 => Some(14),
-            R15 => Some(15),
+            Register::RAX => Some(0),
+            Register::RCX => Some(1),
+            Register::RDX => Some(2),
+            Register::RBX => Some(3),
+            Register::RSP => Some(4),
+            Register::RBP => Some(5),
+            Register::RSI => Some(6),
+            Register::RDI => Some(7),
+            Register::R8 => Some(8),
+            Register::R9 => Some(9),
+            Register::R10 => Some(10),
+            Register::R11 => Some(11),
+            Register::R12 => Some(12),
+            Register::R13 => Some(13),
+            Register::R14 => Some(14),
+            Register::R15 => Some(15),
             _ => None,
         }
     }
