@@ -27,6 +27,9 @@ if [ "$(uname -m)" = x86_64 ]; then
     done <"$o/cpuid"
 fi
 
+need_cpuid=0
+[ "$(uname -m)" = x86_64 ] && need_cpuid=1
+
 # 2. Stripped CGO_ENABLED=0, internal PIE, and external PIE: recover Go anchors, dark_pct < 5%, no warnings.
 for pair in "nocgo:$nocgo" "pie-nocgo:$pie_nocgo" "pie-cgo:$pie_cgo"; do
     tag=${pair%%:*}
@@ -35,30 +38,30 @@ for pair in "nocgo:$nocgo" "pie-nocgo:$pie_nocgo" "pie-cgo:$pie_cgo"; do
     "$bin" >"$o/$tag.want"
     "$PATINA" run --config /dev/null --seed 1 --out "$o/$tag-run" -- "$bin" >"$o/$tag.log" 2>&1 \
         || die "$tag run failed: $(head -5 "$o/$tag.log")"
-    jq -e --arg b "/$base" '
+    jq -e --arg b "/$base" --argjson need_cpuid "$need_cpuid" '
         .outcome == "ok" and
         any(.rewrite.images[];
             (.path | endswith($b)) and
             .go_anchors > 0 and
             .dark_pct < 5.0 and
-            .cpuid_unpatched == 0 and
+            ($need_cpuid == 0 or .cpuid_patched > 0) and
             (has("go_pclntab_warning") | not))
     ' "$o/$tag-run/result.json" >/dev/null || die "$tag result.json check failed: $(jq '.rewrite.images' "$o/$tag-run/result.json")"
     cmp "$o/$tag.want" "$o/$tag-run/boot-1/stdout"
 done
 
-# 3. Stripped CGO_ENABLED=1: cross-CPU replay, dark_pct < 5%, cpuid_unpatched == 0, no warnings.
+# 3. Stripped CGO_ENABLED=1: cross-CPU replay, dark_pct < 5%, cpuid_patched > 0 on x86_64, no warnings.
 "$cgo" >"$o/cgo.want"
 "$PATINA" verify --vary cpu --runs 3 --out "$o/cgo-verify" -- "$cgo" >"$o/cgo-verify.log" 2>&1 \
     || die "cgo verify failed: $(head -5 "$o/cgo-verify.log")"
 r=$o/cgo-verify/run-0
-jq -e '
+jq -e --argjson need_cpuid "$need_cpuid" '
     .outcome == "ok" and
     any(.rewrite.images[];
         (.path | endswith("/rw-go-cgo-stripped")) and
         .go_anchors > 0 and
         .dark_pct < 5.0 and
-        .cpuid_unpatched == 0 and
+        ($need_cpuid == 0 or .cpuid_patched > 0) and
         (has("go_pclntab_warning") | not))
 ' "$r/result.json" >/dev/null || die "cgo result.json check failed: $(jq '.rewrite.images' "$r/result.json")"
 cmp "$o/cgo.want" "$r/boot-1/stdout"

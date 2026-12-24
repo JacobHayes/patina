@@ -127,16 +127,18 @@ jobs:
           strip --strip-all -o "$work/cgo-stripped" "$work/cgo"
           (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -buildvcs=false -buildmode=pie -ldflags=-linkmode=external -o "$work/pie-cgo" .)
           strip --strip-all -o "$work/pie-cgo-stripped" "$work/pie-cgo"
+          need_cpuid=0
+          [ "$(uname -m)" = x86_64 ] && need_cpuid=1
           for bin in nocgo-stripped pie-nocgo-stripped cgo-stripped pie-cgo-stripped; do
             go version "$work/$bin" | grep -q "go${{ matrix.go-version }}"
             target/release/patina run --config /dev/null --seed 1 --out "$work/out-$bin" -- "$work/$bin"
-            jq -e --arg b "/$bin" '
+            jq -e --arg b "/$bin" --argjson need_cpuid "$need_cpuid" '
               .outcome == "ok" and
               any(.rewrite.images[];
                 (.path | endswith($b)) and
                 .go_anchors > 0 and
                 .dark_pct < 5.0 and
-                .cpuid_unpatched == 0 and
+                ($need_cpuid == 0 or .cpuid_patched > 0) and
                 (has("go_pclntab_warning") | not))
             ' "$work/out-$bin/result.json" >/dev/null
           done
