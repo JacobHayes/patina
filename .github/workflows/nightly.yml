@@ -88,3 +88,57 @@ jobs:
           name: nightly-areas-${{ matrix.runner }}
           path: ${{ env.PATINA_CHECK_DIR }}/runs
           retention-days: 7
+
+  # Multi-Go-version check for stripped .gopclntab function-start recovery (Issue #29).
+  # Catches Go .gopclntab / moduledata layout drift across releases instead of failing silently.
+  go-pclntab-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        go-version: ["1.23", "1.24", "1.25", "1.26"]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/check-host
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: false
+      - name: Build patina
+        run: mise exec -- cargo build --release --quiet -p patina-cli
+      - name: Verify stripped Go (nocgo, cgo, internal PIE, external PIE)
+        run: |
+          set -euo pipefail
+          unset GOROOT
+          go version
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cp -r tests/guests/rewrite/go "$work/src"
+          # Lower the go.mod directive to the matrix version and pin GOTOOLCHAIN=local so
+          # Go never silently downloads a newer toolchain.
+          sed -i "s/^go .*/go ${{ matrix.go-version }}/" "$work/src/go.mod"
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=0 go build -buildvcs=false -o "$work/nocgo" .)
+          strip --strip-all -o "$work/nocgo-stripped" "$work/nocgo"
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=0 go build -buildvcs=false -buildmode=pie -o "$work/pie-nocgo" .)
+          strip --strip-all -o "$work/pie-nocgo-stripped" "$work/pie-nocgo"
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -buildvcs=false -ldflags=-linkmode=external -o "$work/cgo" .)
+          strip --strip-all -o "$work/cgo-stripped" "$work/cgo"
+          (cd "$work/src" && GOTOOLCHAIN=local CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -buildvcs=false -buildmode=pie -ldflags=-linkmode=external -o "$work/pie-cgo" .)
+          strip --strip-all -o "$work/pie-cgo-stripped" "$work/pie-cgo"
+          need_cpuid=0
+          [ "$(uname -m)" = x86_64 ] && need_cpuid=1
+          for bin in nocgo-stripped pie-nocgo-stripped cgo-stripped pie-cgo-stripped; do
+            go version "$work/$bin" | grep -q "go${{ matrix.go-version }}"
+            target/release/patina run --config /dev/null --seed 1 --out "$work/out-$bin" -- "$work/$bin"
+            jq -e --arg b "/$bin" --argjson need_cpuid "$need_cpuid" '
+              .outcome == "ok" and
+              any(.rewrite.images[];
+                (.path | endswith($b)) and
+                .go_anchors > 0 and
+                .dark_pct < 5.0 and
+                ($need_cpuid == 0 or .cpuid_patched > 0) and
+                (has("go_pclntab_warning") | not))
+            ' "$work/out-$bin/result.json" >/dev/null
+          done

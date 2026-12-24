@@ -4,6 +4,9 @@
 //! `code.rs` (the rewriter) and again, separately, in `verify.rs`.
 
 mod callbacks;
+mod go;
+
+pub use go::GoWarning;
 
 use super::plan::PAGE;
 use crate::cli::Res;
@@ -54,6 +57,10 @@ pub struct Elf<'a> {
     pub sdk_ranges: Vec<(u64, u64)>,
     /// Function starts inside `text`, sorted, without duplicates.
     pub anchors: Vec<u64>,
+    /// Additional distinct anchors recovered from Go's `.gopclntab`.
+    pub go_anchors: usize,
+    /// Diagnostic if `.gopclntab` had a recognized Go magic but could not be resolved.
+    pub go_warning: Option<GoWarning>,
     /// Function extents `[start, end)` from unwind entries and sized symbols, sorted.
     pub extents: Vec<(u64, u64)>,
     /// arm64: data inside text by the assembler's mapping symbols (`$d` up to the next `$x`
@@ -189,6 +196,8 @@ impl<'a> Elf<'a> {
             text: vec![],
             sdk_ranges: vec![],
             anchors: vec![],
+            go_anchors: 0,
+            go_warning: None,
             extents: vec![],
             asm_data: vec![],
             bti,
@@ -309,6 +318,20 @@ impl<'a> Elf<'a> {
         anchors.sort_unstable();
         anchors.dedup();
         e.callback_anchors = anchors.len() - before_cb;
+        let find = |key: &[u8]| secs.iter().find(|s| name(s) == key);
+        match go::starts(&e, &secs, find) {
+            go::GoPclntab::Absent => {}
+            go::GoPclntab::Ok(pcs) => {
+                let before = anchors.len();
+                anchors.extend(pcs.into_iter().filter(|&a| e.in_text(a)));
+                anchors.sort_unstable();
+                anchors.dedup();
+                e.go_anchors = anchors.len() - before;
+            }
+            go::GoPclntab::Warning(w) => {
+                e.go_warning = Some(w);
+            }
+        }
         extents.retain(|&(lo, hi)| lo < hi && e.in_text(lo));
         extents.sort_unstable();
         extents.dedup();
