@@ -338,13 +338,7 @@ pub fn main(a: &Args) -> Result<ExitCode, crate::Fail> {
         .map(crate::report::Known::read)
         .transpose()
         .map_err(err)?;
-    let again = crate::report::again_cmd(
-        a.last("--config"),
-        &scope,
-        a.all("--allow-unmet"),
-        a.all("--require"),
-        &a.positional,
-    );
+    let again = crate::report::again_cmd(a, &a.positional);
     let (v, text) = crate::report::build(&runs, &scope, known.as_ref(), None, &again);
     // A sweep directory's own report.json, when it is the one directory reported.
     for d in dirs.iter().filter(|_| dirs.len() == 1) {

@@ -39,7 +39,7 @@ patina.Sometimes("shared-codec").check(True)
 patina.Sometimes("service-sync").check(mode == "service")
 patina.Sometimes("sandbox-seccomp").check(mode == "sandbox")
 if mode == "fail":
-    sys.exit(7)
+    sys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 7)
 PY
 
 # 1. `service` target: passes with 100% reachability for service-* and shared-* while
@@ -122,11 +122,35 @@ st=0
 st=0
 timeout 60 "$PATINA" sweep --config "$d/patina.toml" --target known-fail --seeds 1..2 -j 2 \
     --mount "$root/sdk/python:/sdk" --mount "$d:/app" --out "$d/out-known" \
-    -- /usr/bin/python3 -I /app/sim.py fail >"$d/known-sweep.txt" 2>&1 || st=$?
+    -- /usr/bin/python3 -I /app/sim.py fail 7 >"$d/known-sweep.txt" 2>&1 || st=$?
 [ "$st" = 0 ] || die "sweep with target known: exit $st: $(tail -5 "$d/known-sweep.txt")"
 st=0
 (cd / && "$PATINA" inspect summary --format json "$d/out-known") >"$d/sum-known.json" 2>&1 || st=$?
 [ "$st" = 0 ] || die "inspect summary inheriting target known: exit $st"
+
+# 8b. Printed `(a group in full: ...)` hint from sweep and inspect summary works from `/` without
+#     dropping inherited scope (no spurious `--target` in the hint).
+for code in 11 12 13 14 15 16; do
+    echo "/usr/bin/python3 -I /app/sim.py fail $code"
+done >"$d/cases.txt"
+st=0
+timeout 60 "$PATINA" sweep --config "$d/patina.toml" --target sandbox --allow-unmet 'sandbox-*' \
+    --seeds 1 -j 2 --cases "$d/cases.txt" --mount "$root/sdk/python:/sdk" --mount "$d:/app" \
+    --out "$d/out-groups" >"$d/groups-sweep.txt" 2>&1 || st=$?
+[ "$st" = "$(exit_of failure)" ] || die "groups sweep: expected failure, got exit $st"
+st=0
+(cd / && "$PATINA" inspect summary "$d/out-groups") >"$d/sum-groups.txt" 2>&1 || st=$?
+[ "$st" = "$(exit_of failure)" ] || die "groups summary from /: expected failure, got exit $st"
+for f in "$d/groups-sweep.txt" "$d/sum-groups.txt"; do
+    hint=$(sed -n 's/^(a group in full: \(.*\))$/\1/p' "$f" | head -1)
+    [ -n "$hint" ] || die "no group hint in $f: $(cat "$f")"
+    case "$hint" in *--target*) die "hint in $f should not include --target: $hint" ;; esac
+    cmd=${hint#patina }
+    cmd=$(printf '%s' "$cmd" | sed 's/--group N/--group 1/')
+    st=0
+    (cd / && eval "\"\$PATINA\" $cmd") >"$d/sum-group1.txt" 2>&1 || st=$?
+    [ "$st" = "$(exit_of failure)" ] || die "printed --group hint from $f failed from /: exit $st: $(cat "$d/sum-group1.txt")"
+done
 
 # 9. Cross-target `inspect summary` overrides scope and catches sandbox-seccomp unmet.
 st=0

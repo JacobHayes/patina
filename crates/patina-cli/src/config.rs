@@ -130,7 +130,7 @@ pub struct Config {
     /// Whether `require` was explicitly set by `[sweep]`, `[sweep.NAME]`, or `--require`.
     #[serde(skip)]
     pub require_set: bool,
-    /// Selected `[sweep.NAME]` target / suite (`--target` / `--suite`), if any.
+    /// Selected `[sweep.NAME]` target / suite (`--target`), if any.
     #[serde(skip)]
     pub sweep_target: Option<String>,
     /// Named `[sweep.NAME]` targets declared in `patina.toml`.
@@ -359,29 +359,28 @@ fn owning_sweep_json(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn recorded_sweep_scope(path: &Path) -> SweepScope {
+fn recorded_sweep_scope(path: &Path) -> Res<SweepScope> {
+    let sw = crate::result::read_json(path)?;
     let mut scope = SweepScope::default();
-    if let Ok(sw) = crate::result::read_json(path) {
-        if let Some(t) = sw["target"].as_str() {
-            scope.target = Some(t.to_string());
-        }
-        if let Some(arr) = sw["allow_unmet"].as_array() {
-            scope
-                .allow_unmet
-                .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
-        }
-        if let Some(arr) = sw["require"].as_array() {
-            scope.require = Some(
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-            );
-        }
-        if let Some(k) = sw["known"].as_str() {
-            scope.known = Some(PathBuf::from(k));
-        }
+    if let Some(t) = sw["target"].as_str() {
+        scope.target = Some(t.to_string());
     }
-    scope
+    if let Some(arr) = sw["allow_unmet"].as_array() {
+        scope
+            .allow_unmet
+            .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+    }
+    if let Some(arr) = sw["require"].as_array() {
+        scope.require = Some(
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+        );
+    }
+    if let Some(k) = sw["known"].as_str() {
+        scope.known = Some(PathBuf::from(k));
+    }
+    Ok(scope)
 }
 
 /// Resolve `--config`, `--target`, `--require`, `--allow-unmet`, and `--known` for reporting
@@ -415,9 +414,10 @@ pub fn resolve_sweep_scope(a: &Args, dirs: &[PathBuf]) -> Res<SweepScope> {
     } else if !dirs.is_empty() {
         let mut inherited: Option<SweepScope> = None;
         for d in dirs {
-            let s = owning_sweep_json(d)
-                .map(|p| recorded_sweep_scope(&p))
-                .unwrap_or_default();
+            let s = match owning_sweep_json(d) {
+                Some(p) => recorded_sweep_scope(&p)?,
+                None => SweepScope::default(),
+            };
             match &inherited {
                 None => inherited = Some(s),
                 Some(prev) if prev == &s => {}

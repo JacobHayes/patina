@@ -199,30 +199,24 @@ pub struct SweepHead {
     pub stopped: Option<String>,
 }
 
-/// Format the `patina inspect summary --group N ...` command shown in report hints, preserving
-/// active scope flags (`--config`, `--target`, `--require`, `--allow-unmet`, `--known`).
-pub fn again_cmd(
-    config_flag: Option<&str>,
-    scope: &crate::config::SweepScope,
-    cli_allow: &[String],
-    cli_require: &[String],
-    dirs: &[String],
-) -> String {
+/// Format the `patina inspect summary --group N ...` command shown in report hints, printing only
+/// the scope flags explicitly passed to this command (inherited settings come from `sweep.json`).
+pub fn again_cmd(a: &Args, dirs: &[String]) -> String {
     let mut again = "patina inspect summary --group N".to_string();
-    if let Some(c) = config_flag {
+    if let Some(c) = a.last("--config") {
         again.push_str(&format!(" --config {}", quote(c)));
     }
-    if let Some(t) = &scope.target {
+    if let Some(t) = a.last("--target") {
         again.push_str(&format!(" --target {}", quote(t)));
     }
-    for r in cli_require {
+    for r in a.all("--require") {
         again.push_str(&format!(" --require {}", quote(r)));
     }
-    for u in cli_allow {
+    for u in a.all("--allow-unmet") {
         again.push_str(&format!(" --allow-unmet {}", quote(u)));
     }
-    if let Some(k) = &scope.known {
-        again.push_str(&format!(" --known {}", quote(&k.display().to_string())));
+    if let Some(k) = a.last("--known") {
+        again.push_str(&format!(" --known {}", quote(k)));
     }
     for d in dirs {
         again.push_str(&format!(" {}", quote(d)));
@@ -238,13 +232,7 @@ pub fn main(a: &Args) -> Res<ExitCode> {
     let scope = crate::config::resolve_sweep_scope(a, &dirs)?;
     let runs = collect(&dirs)?;
     let known = scope.known.as_deref().map(Known::read).transpose()?;
-    let again = again_cmd(
-        a.last("--config"),
-        &scope,
-        a.all("--allow-unmet"),
-        a.all("--require"),
-        &a.positional,
-    );
+    let again = again_cmd(a, &a.positional);
     let (v, text) = build(&runs, &scope, known.as_ref(), None, &again);
     if let Some(n) = a.num::<usize>("--group")? {
         print!("{}", group(&v, n, a.json())?);

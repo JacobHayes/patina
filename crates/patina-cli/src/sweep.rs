@@ -1983,12 +1983,11 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         lowered_to: Some(st.width).filter(|w| *w != width),
         stopped: st.stopped.clone(),
     };
-    let again = report::again_cmd(
-        a.last("--config"),
-        &sweep_scope,
-        a.all("--allow-unmet"),
-        a.all("--require"),
-        &[out.display().to_string()],
+    // `sweep.json` already records target, allow_unmet, require, and known, so the summary hint
+    // needs only `--group N DIR` and works from any directory.
+    let again = format!(
+        "patina inspect summary --group N {}",
+        report::quote(&out.display().to_string())
     );
     let (v, text) = report::build(&runs, &sweep_scope, known.as_ref(), Some(head), &again);
     write_json(&out.join("report.json"), &v).map_err(error)?;
