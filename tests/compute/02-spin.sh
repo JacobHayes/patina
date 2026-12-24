@@ -11,7 +11,9 @@
 #  e. a dark spin starting after a long productive instrumented loop is still detected promptly
 #     (cell-aborted probes do not 4x-backoff past stall-ms);
 #  f. a lone dark spin still advances virtual time to time-limit rather than hanging until
-#     wall-clock --timeout.
+#     wall-clock --timeout;
+#  g. an instrumented loop calling a long uninstrumented inner loop (long-body) backs off 4x
+#     instead of re-probing every 20 ms, staying fast and bounded in spin_steps.
 #@ tier=quick budget=30 slots=1.5
 . "$(dirname "$0")/lib.inc"
 o=$RUNS/02-spin
@@ -30,6 +32,7 @@ PATINA_TEST_SPIN_PROBES=0 prun "$o/prod-lt-off" 1 --timeout 10 --fault compute-g
 prun "$o/prod-rb" 1 --timeout 10 --fault compute-gap=0 -- /guest/compute/spinpoints prod-loop 1500000 &
 prun "$o/dark-after" 1 --timeout 10 --fault compute-gap=0 -- /guest/spinpoints dark-after-prod 2500000 &
 prun "$o/lone-dark" 1 --config "$("$PATINA_CFG" time-limit=1)" --timeout 10 -- /guest/spinpoints lone-dark &
+PATINA_TEST_STALL_MS=3000 prun "$o/long-body" 1 --timeout 15 --fault compute-gap=0 -- /guest/spinpoints long-body 12000 130000 thread &
 wait
 for s in 1 2 3; do
     [ "$(field "$o/count-$s/result.json" outcome)" = ok ] || die "a. spinpoints count seed $s: $(res "$o/count-$s")"
@@ -66,3 +69,8 @@ echo "e. dark spin after productive loop: ok, found=$(field "$o/dark-after/resul
     die "f. lone-dark: $(res "$o/lone-dark")"
 [ "$(field "$o/lone-dark/result.json" counters.sched.spin_found)" -ge 1 ] || die "f. lone-dark: no spin found"
 echo "f. lone dark spin: liveness/time-limit, found=$(field "$o/lone-dark/result.json" counters.sched.spin_found), wall=$(field "$o/lone-dark/result.json" wall_ms) ms"
+
+[ "$(field "$o/long-body/result.json" outcome)" = ok ] || die "g. long-body: $(res "$o/long-body")"
+lb_steps=$(field "$o/long-body/result.json" counters.sched.spin_steps)
+[ "$lb_steps" -lt 150000 ] || die "g. long-body burned $lb_steps spin_steps (expected < 150000 with 4x backoff)"
+echo "g. long-body instrumented+dark loop: ok, probes=$(field "$o/long-body/result.json" counters.sched.spin_probes), steps=$lb_steps, wall=$(field "$o/long-body/result.json" wall_ms) ms"

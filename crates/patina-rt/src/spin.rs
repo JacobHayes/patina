@@ -83,6 +83,12 @@ const COPY_OFF: u64 = PAGES_LIST_OFF + (COPY_PAGES as u64) * 8;
 const SCRATCH_SIZE: u64 = (COPY_OFF + (COPY_PAGES as u64) * PAGE + 0xfffff) & !0xfffff;
 const SCRATCH: u64 = RT_PRIV + RT_PRIV_SIZE - SCRATCH_SIZE;
 
+/// Maximum single-steps for a cell-aborted probe to count as cheap (keeping the watchdog's
+/// retry interval at `PROBE_FIRST_NS` instead of 4x-backing off). Longer bodies (e.g. an
+/// instrumented loop calling a large uninstrumented/JIT inner loop) still abort on cell
+/// change, but let the watchdog back off 4x so stepping never dominates CPU time.
+const CELL_ABORT_CHEAP_STEPS: u64 = 512;
+
 /// Per-thread probe state, in `ThreadState`.
 #[repr(C)]
 pub struct Spin {
@@ -106,6 +112,8 @@ pub struct Spin {
     pub cell_watch: u8,
     /// Snapshot of the compute cell at `start()` when compute mode is `ON`.
     pub cell_start: i64,
+    /// Single-steps taken by the probe in progress (for `CELL_ABORT_CHEAP_STEPS`).
+    pub probe_steps: u64,
     /// The step in progress (`arch::step`).
     pub st: st::Stepper,
     /// A walk: the program's instructions left and walked, whether the step in progress is
@@ -131,6 +139,7 @@ impl Spin {
             anchored: 0,
             cell_watch: 0,
             cell_start: 0,
+            probe_steps: 0,
             st: st::Stepper::new(),
             left: 0,
             walked: 0,
@@ -710,13 +719,15 @@ fn abort(ts: &mut ThreadState, frame: &mut Frame) {
 
 /// The compute cell changed during the probe: the thread is executing instrumented code, so
 /// its fixed-point check can never succeed (every counted event writes the cell in guest
-/// memory). Abort at once and tell the stall watchdog so it retries at `PROBE_FIRST_NS`
-/// instead of backing off 4x.
+/// memory). Abort at once, and if the abort was cheap (`<= CELL_ABORT_CHEAP_STEPS`), tell the
+/// stall watchdog so it retries at `PROBE_FIRST_NS` instead of backing off 4x.
 fn abort_by_cell(ts: &mut ThreadState, frame: &mut Frame) {
-    bump(
-        &unsafe { &*ctl().slot(ts.slot as usize) }.probe_cell_aborts,
-        1,
-    );
+    if ts.spin.probe_steps <= CELL_ABORT_CHEAP_STEPS {
+        bump(
+            &unsafe { &*ctl().slot(ts.slot as usize) }.probe_cell_aborts,
+            1,
+        );
+    }
     end(ts, frame);
 }
 
@@ -741,6 +752,7 @@ fn start(ts: &mut ThreadState, frame: &mut Frame) {
     s.anchored = 0;
     s.cell_watch = cell_watch;
     s.cell_start = cell_start;
+    s.probe_steps = 0;
     s.phase = PH_TRACE;
     arm(ts, frame);
 }
@@ -777,6 +789,7 @@ fn retrace(ts: &mut ThreadState, rip: u64) {
 /// position.
 fn record(ts: &mut ThreadState, frame: &mut Frame) {
     bump(&ctl().sched.spin_steps, 1);
+    ts.spin.probe_steps += 1;
     if ts.spin.cell_watch != 0 {
         if let Some(v) = crate::compute::peek_cell() {
             if v != ts.spin.cell_start {

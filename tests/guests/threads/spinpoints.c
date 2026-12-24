@@ -33,6 +33,8 @@
  *   spinpoints dark-after-prod N  producer sets flag=1; main holds the turn through prod-loop N
  *                      then enters an anonymous RX (dark) flag spin waiting for producer
  *   spinpoints lone-dark  single thread enters an anonymous RX (dark) endless spin
+ *   spinpoints long-body K N [thread]  N passes of an instrumented loop calling a productive
+ *                      dark (anonymous RX) countdown loop of K iterations (2 insns each)
  * The waiting thread starts spinning before main sets the flag: main waits for it with
  * sched_yield, and once it spins it holds the turn. Prints "done" when the wait ends. */
 #define _GNU_SOURCE
@@ -194,6 +196,31 @@ static dark_spin_fn make_dark_spin(void)
 	return (dark_spin_fn)mem;
 }
 
+/* Productive dark (anonymous private RX) countdown loop of K iterations (2 insns each):
+ *   void dark_count(uint64_t k) { while (--k != 0) {} }
+ */
+typedef void (*dark_count_fn)(uint64_t);
+
+static dark_count_fn make_dark_count(void)
+{
+	void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mem == MAP_FAILED) return NULL;
+#if defined(__aarch64__)
+	/* 1: subs x0, x0, #1 ; b.ne 1b ; ret */
+	static const uint32_t code[] = {0xf1000400u, 0x54ffffe1u, 0xd65f03c0u};
+	memcpy(mem, code, sizeof code);
+	__builtin___clear_cache((char *)mem, (char *)mem + sizeof code);
+#elif defined(__x86_64__)
+	/* 1: sub rdi, 1 ; jne 1b ; ret */
+	static const unsigned char code[] = {0x48, 0x83, 0xef, 0x01, 0x75, 0xfa, 0xc3};
+	memcpy(mem, code, sizeof code);
+#else
+#error "unsupported arch"
+#endif
+	if (mprotect(mem, 4096, PROT_READ | PROT_EXEC) != 0) return NULL;
+	return (dark_count_fn)mem;
+}
+
 static __attribute__((noinline)) uint64_t productive_work(uint64_t iters)
 {
 	uint64_t a = 1, b = 2, c = 3, d = 5;
@@ -286,6 +313,22 @@ int main(int argc, char **argv)
 		nanosleep(&ts, NULL);
 		flag = 0;
 		spin(&flag);
+		return 0;
+	}
+	if (!strcmp(argv[1], "long-body")) {
+		uint64_t k = argc > 2 ? strtoull(argv[2], NULL, 10) : 12000ULL;
+		uint64_t n = argc > 3 ? strtoull(argv[3], NULL, 10) : 130000ULL;
+		int th_on = argc > 4;
+		dark_count_fn run = make_dark_count();
+		if (!run) return 3;
+		pthread_t t;
+		if (th_on && pthread_create(&t, NULL, set_flag_thread, NULL) != 0) return 3;
+		for (uint64_t i = 0; i < n; i++) {
+			run(k);
+			acc += i;
+		}
+		if (th_on) pthread_join(t, NULL);
+		printf("long-body %lx\n", acc);
 		return 0;
 	}
 	if (!strcmp(argv[1], "count")) mode = 1;

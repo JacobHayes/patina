@@ -56,6 +56,28 @@ pub enum Poll {
     End(Verdict),
 }
 
+struct ProbeState {
+    probed: bool,
+    base_spun: u64,
+    threshold: u64,
+    sent_spun: u64,
+    last_cell_aborts: u64,
+    next_probe: u64,
+}
+
+impl Default for ProbeState {
+    fn default() -> ProbeState {
+        ProbeState {
+            probed: false,
+            base_spun: 0,
+            threshold: PROBE_FIRST_NS,
+            sent_spun: 0,
+            last_cell_aborts: 0,
+            next_probe: PROBE_FIRST_NS,
+        }
+    }
+}
+
 pub struct Watchdog {
     stall_ns: u64,
     probes: bool,
@@ -63,11 +85,7 @@ pub struct Watchdog {
     last_progress: u64,
     /// (tid, CPU time) at the holder's last boundary event as first seen here.
     base: Option<(i32, u64)>,
-    probed: bool,
-    probe_interval: u64,
-    probe_sent_spun: u64,
-    last_cell_aborts: u64,
-    next_probe: u64,
+    probe: ProbeState,
 }
 
 impl Watchdog {
@@ -78,11 +96,7 @@ impl Watchdog {
             last_seq: seq,
             last_progress: now,
             base: None,
-            probed: false,
-            probe_interval: PROBE_FIRST_NS,
-            probe_sent_spun: 0,
-            last_cell_aborts: 0,
-            next_probe: PROBE_FIRST_NS,
+            probe: ProbeState::default(),
         }
     }
 
@@ -91,20 +105,12 @@ impl Watchdog {
         (stall_ms / 8).clamp(1, 10)
     }
 
-    fn reset_probes(&mut self) {
-        self.probed = false;
-        self.probe_interval = PROBE_FIRST_NS;
-        self.probe_sent_spun = 0;
-        self.last_cell_aborts = 0;
-        self.next_probe = PROBE_FIRST_NS;
-    }
-
     /// A request arrived (the holder made progress).
     pub fn progress(&mut self, seq: u64, now: u64) {
         self.last_seq = seq;
         self.last_progress = now;
         self.base = None;
-        self.reset_probes();
+        self.probe = ProbeState::default();
     }
 
     /// A request arrived: defer reading the wall clock until a poll actually fires.
@@ -112,7 +118,7 @@ impl Watchdog {
     pub fn note_request(&mut self) {
         self.last_progress = 0;
         self.base = None;
-        self.reset_probes();
+        self.probe = ProbeState::default();
     }
 
     /// No request for a slice: decide what to do about the holder.
@@ -142,7 +148,7 @@ impl Watchdog {
             self.last_seq = seq;
             self.last_progress = now;
             self.base = cpu.map(|c| (tid, c));
-            self.reset_probes();
+            self.probe = ProbeState::default();
             return Poll::Quiet;
         }
         let spun = match (cpu, self.base) {
@@ -155,30 +161,33 @@ impl Watchdog {
         };
         let waited = now.saturating_sub(self.last_progress);
         if let Some(h) = holder {
-            if self.probed && h.cell_aborts != self.last_cell_aborts {
-                // The last probe aborted on compute-cell progress: keep the retry interval
-                // at PROBE_FIRST_NS instead of backing off 4x.
-                self.last_cell_aborts = h.cell_aborts;
-                self.probe_interval = PROBE_FIRST_NS;
-                self.next_probe = self.probe_sent_spun.saturating_add(PROBE_FIRST_NS);
+            if self.probe.probed && h.cell_aborts != self.probe.last_cell_aborts {
+                self.probe.last_cell_aborts = h.cell_aborts;
+                // Keep the retry interval at PROBE_FIRST_NS only if the probe itself was
+                // cheap in CPU time; if it burned >= PROBE_FIRST_NS, let 4x backoff stand.
+                if spun.saturating_sub(self.probe.sent_spun) < PROBE_FIRST_NS {
+                    self.probe.base_spun = spun;
+                    self.probe.threshold = PROBE_FIRST_NS;
+                    self.probe.next_probe = spun.saturating_add(PROBE_FIRST_NS);
+                }
             }
             if spun >= self.stall_ns {
                 let o = others();
                 if o.runnable > 0 || o.timed {
                     // Where a probe of this stretch found it: none sent, nothing known.
                     let h = Holder {
-                        pc: if self.probed { h.pc } else { 0 },
+                        pc: if self.probe.probed { h.pc } else { 0 },
                         ..h
                     };
                     return Poll::End(compute_stall(&h, spun, &o));
                 }
-            } else if self.probes && spun >= self.next_probe {
-                let first = !self.probed;
-                self.probed = true;
-                self.probe_sent_spun = spun;
-                self.last_cell_aborts = h.cell_aborts;
-                self.probe_interval = self.probe_interval.saturating_mul(4);
-                self.next_probe = spun.saturating_add(self.probe_interval);
+            } else if self.probes && spun >= self.probe.next_probe {
+                let first = !self.probe.probed;
+                self.probe.probed = true;
+                self.probe.sent_spun = spun;
+                self.probe.last_cell_aborts = h.cell_aborts;
+                self.probe.threshold = self.probe.threshold.saturating_mul(4);
+                self.probe.next_probe = self.probe.base_spun.saturating_add(self.probe.threshold);
                 return Poll::Probe {
                     tid: h.tid,
                     pid: h.pid,
@@ -417,27 +426,75 @@ mod tests {
             dog.poll_cpu(1, 20 * MS, holder(0), Some(20 * MS), no_others),
             Poll::Probe { first: true, .. }
         ));
-        // Probe aborted by cell: next poll at 30 ms stays quiet, 40 ms probes again (not 100 ms).
+        // Cheap probe aborted by cell (observed at 30 ms, < 20 ms elapsed): schedules next
+        // probe 20 ms later at 50 ms (base_spun = 30 ms, threshold = 20 ms).
         assert!(matches!(
             dog.poll_cpu(1, 30 * MS, holder(1), Some(30 * MS), no_others),
             Poll::Quiet
         ));
         assert!(matches!(
             dog.poll_cpu(1, 40 * MS, holder(1), Some(40 * MS), no_others),
+            Poll::Quiet
+        ));
+        assert!(matches!(
+            dog.poll_cpu(1, 50 * MS, holder(1), Some(50 * MS), no_others),
             Poll::Probe { first: false, .. }
         ));
-        // Without a cell abort (dark code), 4x backoff applies: quiet at 60 ms and 110 ms, probe at 120 ms.
+        // Without a cell abort (dark code), 4x backoff applies from base_spun (30 + 80 = 110 ms).
         assert!(matches!(
-            dog.poll_cpu(1, 60 * MS, holder(1), Some(60 * MS), no_others),
+            dog.poll_cpu(1, 100 * MS, holder(1), Some(100 * MS), no_others),
             Poll::Quiet
         ));
         assert!(matches!(
             dog.poll_cpu(1, 110 * MS, holder(1), Some(110 * MS), no_others),
+            Poll::Probe { first: false, .. }
+        ));
+    }
+
+    #[test]
+    fn expensive_cell_abort_keeps_four_x_backoff() {
+        let mut dog = Watchdog::new(2000, true, 1, 0);
+        assert!(matches!(
+            dog.poll_cpu(1, 10 * MS, holder(0), Some(0), no_others),
+            Poll::Quiet
+        ));
+        // First probe at 20 ms.
+        assert!(matches!(
+            dog.poll_cpu(1, 20 * MS, holder(0), Some(20 * MS), no_others),
+            Poll::Probe { first: true, .. }
+        ));
+        // Probe aborted by cell, but the probe itself consumed >= 20 ms of CPU time (observed at
+        // 45 ms): must NOT re-probe immediately or stay at 20 ms; 4x backoff holds until 80 ms.
+        assert!(matches!(
+            dog.poll_cpu(1, 45 * MS, holder(1), Some(45 * MS), no_others),
             Poll::Quiet
         ));
         assert!(matches!(
-            dog.poll_cpu(1, 120 * MS, holder(1), Some(120 * MS), no_others),
+            dog.poll_cpu(1, 70 * MS, holder(1), Some(70 * MS), no_others),
+            Poll::Quiet
+        ));
+        assert!(matches!(
+            dog.poll_cpu(1, 80 * MS, holder(1), Some(80 * MS), no_others),
             Poll::Probe { first: false, .. }
         ));
+    }
+
+    #[test]
+    fn dark_loop_preserves_exact_four_x_thresholds() {
+        let mut dog = Watchdog::new(2000, true, 1, 0);
+        assert!(matches!(
+            dog.poll_cpu(1, 10 * MS, holder(0), Some(0), no_others),
+            Poll::Quiet
+        ));
+        for (i, at) in [20, 80, 320, 1280].into_iter().enumerate() {
+            assert!(matches!(
+                dog.poll_cpu(1, (at - 1) * MS, holder(0), Some((at - 1) * MS), no_others),
+                Poll::Quiet
+            ));
+            assert!(matches!(
+                dog.poll_cpu(1, at * MS, holder(0), Some(at * MS), no_others),
+                Poll::Probe { first, .. } if first == (i == 0)
+            ));
+        }
     }
 }
