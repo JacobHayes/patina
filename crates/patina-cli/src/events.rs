@@ -28,9 +28,9 @@ use std::path::{Path, PathBuf};
 pub const VERSION: u32 = 1;
 
 /// Every event type, in the order the guide lists them.
-pub const TYPES: [&str; 16] = [
+pub const TYPES: [&str; 17] = [
     "header", "boot", "cut", "call", "op", "fault", "crash", "mark", "sdk", "signal", "sigfault",
-    "sched", "preempt", "insn", "machine", "net",
+    "sched", "preempt", "insn", "machine", "net", "process",
 ];
 
 /// What to print: the types (`None`: all) and the sequence range of events that have one.
@@ -539,11 +539,17 @@ impl<W: Write> Export<'_, W> {
         Value::from(v).to_string()
     }
 
-    /// The machine events (`machine`, `net`) of a decision record, if it is one (an unanswered
-    /// keepalive probe also in a run without machines).
+    /// The machine and process-pause events (`machine`, `net`, `process`) of a decision record,
+    /// if it is one (unanswered keepalive probes and per-process pauses also fire without machines).
     fn machine_record(&mut self, k: usize, r: &Rec) -> Option<Res<()>> {
         if r.kind != RecKind::SupDecision as u8
-            || self.machines.is_empty() && r.nr != proto::ctl::DEC_WIRE_PROBE
+            || self.machines.is_empty()
+                && !matches!(
+                    r.nr,
+                    proto::ctl::DEC_WIRE_PROBE
+                        | proto::ctl::DEC_PROC_PAUSE
+                        | proto::ctl::DEC_PROC_RESUME
+                )
         {
             return None;
         }

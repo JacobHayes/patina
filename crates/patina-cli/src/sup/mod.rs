@@ -951,6 +951,9 @@ impl Sup {
                 }
                 self.sched.add(child, tid, pid, asid);
                 self.slot_machine(child, self.machine_of(idx));
+                if self.proc_paused(pid) {
+                    self.sched.freeze(child);
+                }
                 let s = self.slot(child);
                 s.tid.store(tid, Relaxed);
                 s.pid.store(pid, Relaxed);

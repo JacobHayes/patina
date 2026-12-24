@@ -130,7 +130,8 @@ fn target(call: &dyn Call) -> Option<(Obj, Who)> {
         nr::COPY_FILE_RANGE => by_fd(2).filter(|t| t.0 == Obj::File),
         nr::SENDFILE => by_fd(0).filter(|t| t.0 == Obj::File),
         nr::SENDTO | nr::SENDMSG | nr::SENDMMSG => by_fd(0).filter(|t| t.0 == Obj::Unix),
-        nr::SPLICE | nr::TEE => by_fd(2).filter(|t| t.0 == Obj::Pipe),
+        nr::SPLICE => by_fd(2).filter(|t| t.0 == Obj::Pipe),
+        nr::TEE => by_fd(1).filter(|t| t.0 == Obj::Pipe),
         // names
         nr::RENAME | nr::UNLINK | nr::RMDIR | nr::MKDIR | nr::MKNOD | nr::TRUNCATE => {
             on(AT_FDCWD, a(0))
@@ -220,7 +221,8 @@ fn after_start() -> bool {
     ctl().faults.cfg.in_window(thread().seq)
 }
 
-/// `ipc-delay-ms=A..B`: virtual-time delivery delay on `AF_UNIX` socket and pipe writes/sends.
+/// `ipc-delay-ms=A..B`: sleep the sending thread in virtual time before an `AF_UNIX` socket or
+/// pipe write/send (including on non-blocking descriptors).
 fn ipc_delay(c: FClass, obj: Obj) -> Option<u64> {
     if c != FClass::Write || !matches!(obj, Obj::Pipe | Obj::Unix) {
         return None;
@@ -320,13 +322,21 @@ pub fn before(call: &mut dyn Call, c: FClass) -> Gate {
         ret: None,
         post: None,
     };
-    if !crate::state::faults().cfg.faults_active() || !after_start() {
+    let cfg = &crate::state::faults().cfg;
+    if !cfg.faults_active() || !after_start() {
+        return none;
+    }
+    let nr = call.nr();
+    let ipc_only = matches!(
+        nr,
+        nr::SENDTO | nr::SENDMSG | nr::SENDMMSG | nr::SPLICE | nr::TEE
+    );
+    if ipc_only && cfg.ipc_delay_set == 0 {
         return none;
     }
     let Some((obj, who)) = target(call) else {
         return none;
     };
-    let nr = call.nr();
     // The record names the guest's own first argument, not a path the runtime resolved.
     let a0 = call.guest_args()[0];
     if let Some(ns) = ipc_delay(c, obj) {
@@ -341,10 +351,7 @@ pub fn before(call: &mut dyn Call, c: FClass) -> Gate {
             };
         }
     }
-    if matches!(
-        nr,
-        nr::SENDTO | nr::SENDMSG | nr::SENDMMSG | nr::SPLICE | nr::TEE
-    ) {
+    if ipc_only {
         return none;
     }
     if let Some(ns) = delay(obj) {

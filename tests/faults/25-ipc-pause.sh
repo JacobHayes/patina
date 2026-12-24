@@ -65,4 +65,80 @@ gap=$(jq -r '.faults.plan["process-pause-gap-ms"] // ""' "$RUNS/25/proc-pause-de
 [ "$gap" = "10..200" ] || die "unexpected default process-pause-gap-ms=$gap"
 pinj=$(jq -r '.faults.counts["process-pause"].injected // 0' "$RUNS/25/proc-pause-default/result.json")
 [ "$pinj" -gt 0 ] || die "process-pause default injected=$pinj"
-echo "ipc-delay and process-pause ok (deadline race seed $found, replay identical)"
+
+# 6. patina inspect events --types process decodes process pause/resume in single-machine runs.
+"$PATINA" inspect events --types process "$RUNS/25/proc-pause-default" >"$RUNS/25/proc-events.jsonl" \
+    || die "inspect events --types process failed"
+grep -q '"type":"process".*"event":"pause"' "$RUNS/25/proc-events.jsonl" || die "no process pause event"
+grep -q '"type":"process".*"event":"resume"' "$RUNS/25/proc-events.jsonl" || die "no process resume event"
+
+# 7. tee(fd_in, fd_out, len, flags) delays on fd_out (arg 1), not len (arg 2).
+run "$RUNS/25/tee-delay" 1 --fault ipc-delay-ms=25..40 -- /guest/ipc-deadline tee 4
+[ "$(class "$RUNS/25/tee-delay")" = "ok" ] || die "tee ipc-delay failed"
+tms=$(sed -n 's/^TEE rounds=4 total_ms=\([0-9]*\).*/\1/p' "$RUNS/25/tee-delay/boot-1/stdout")
+[ -n "$tms" ] && [ "$tms" -ge 200 ] || die "tee ipc-delay total_ms=$tms (expected >= 200)"
+"$PATINA" inspect events --types fault "$RUNS/25/tee-delay" >"$RUNS/25/tee-events.jsonl" \
+    || die "inspect events --types fault failed"
+grep -q '"call":"tee"' "$RUNS/25/tee-events.jsonl" || die "tee not recorded as ipc-delay fault"
+
+# 8. Thread creation during process-pause: newly spawned threads of a paused PID must stay frozen
+# until the pause ends (no TICK from a paused PID strictly inside its pause window).
+total_pauses=0
+for s in $(seq 1 8); do
+    o=$RUNS/25/threads-$s
+    run "$o" "$s" --fault process-pause-gap-ms=1..4 --fault process-pause-ms=10..20 -- /guest/ipc-deadline threads 4
+    [ "$(class "$o")" = "ok" ] || die "threads seed $s failed"
+    "$PATINA" inspect events --types process "$o" >"$o.events.jsonl" \
+        || die "threads inspect events failed (seed $s)"
+    pauses=$(python3 - "$o.events.jsonl" "$o/boot-1/stdout" <<'PY'
+import json, sys
+events_path, stdout_path = sys.argv[1], sys.argv[2]
+windows = []
+open_p = {}
+with open(events_path) as f:
+    for line in f:
+        e = json.loads(line)
+        if e.get("type") != "process":
+            continue
+        pid = e["pid"]
+        t_us = e["t"] // 1000
+        if e["event"] == "pause":
+            open_p[pid] = t_us
+        elif e["event"] == "resume" and pid in open_p:
+            windows.append((pid, open_p.pop(pid), t_us))
+with open(stdout_path) as f:
+    for line in f:
+        if not line.startswith("TICK "):
+            continue
+        _, pid_s, t_s = line.split()
+        pid, t_us = int(pid_s), int(t_s)
+        for wp, start_us, end_us in windows:
+            # Strict interior check: a thread already inside write() at the pause boundary
+            # finishes its current call at start_us, and resumes at end_us.
+            if pid == wp and start_us + 50 < t_us < end_us:
+                sys.stderr.write(f"paused pid {pid} ran at {t_us} inside [{start_us}, {end_us}]\n")
+                sys.exit(1)
+print(len(windows))
+PY
+    ) || die "paused process ran a thread during pause (seed $s)"
+    total_pauses=$((total_pauses + pauses))
+done
+[ "$total_pauses" -gt 0 ] || die "no process pauses observed in thread regression test"
+
+# 9. Multi-machine scoping: @main works for both ipc-delay-ms and process-pause-ms.
+mcfg=$RUNS/25/multi.toml
+cat >"$mcfg" <<'TOML'
+[machine.peer]
+run = ["/bin/true"]
+TOML
+run "$RUNS/25/multi-scoped" 1 --config "$mcfg" \
+    --fault ipc-delay-ms=25..40@main \
+    --fault process-pause-gap-ms=1..8@main \
+    --fault process-pause-ms=20..40@main \
+    -- /guest/ipc-deadline unix 10 200 5
+[ "$(class "$RUNS/25/multi-scoped")" = "ok" ] || die "multi-machine @main scoped run failed"
+minj=$(jq -r '.faults.counts["ipc-delay"].injected // 0' "$RUNS/25/multi-scoped/result.json")
+mpinj=$(jq -r '.faults.counts["process-pause"].injected // 0' "$RUNS/25/multi-scoped/result.json")
+[ "$minj" -gt 0 ] && [ "$mpinj" -gt 0 ] || die "multi-machine scoped counts: ipc=$minj pause=$mpinj"
+
+echo "ipc-delay and process-pause ok (deadline race seed $found, $total_pauses thread pauses verified, tee & @main ok)"

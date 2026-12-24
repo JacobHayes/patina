@@ -207,7 +207,7 @@ pub const INJ_MEM_LIMIT: u64 = 7;
 /// `swap_how` code, 0, the guest's first argument, the checking call's number, its seq];
 /// two `Name` records follow: the swapped path, then the target (`swap_how`).
 pub const INJ_PATH_SWAP: u64 = 8;
-/// `ipc-delay-ms`: virtual-time delivery delay on an `AF_UNIX` socket or pipe write/send.
+/// `ipc-delay-ms`: virtual-time sleep before an `AF_UNIX` socket or pipe write/send.
 pub const INJ_IPC_DELAY: u64 = 9;
 
 /// The runtime's fault classes whose eligible calls are counted (`FaultCtl::eligible`): a

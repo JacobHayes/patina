@@ -5,7 +5,9 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -88,7 +90,93 @@ static int read_full(int fd, uint64_t *val) {
     return 0;
 }
 
+static uint64_t now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        _exit(2);
+    }
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static int run_tee(int rounds) {
+    int p1[2], p2[2];
+    if (pipe(p1) != 0 || pipe(p2) != 0) {
+        perror("pipe");
+        return 2;
+    }
+    static char buf[4096];
+    memset(buf, 'x', sizeof(buf));
+    uint64_t start = now_ms();
+    for (int r = 0; r < rounds; r++) {
+        if (write(p1[1], buf, sizeof(buf)) != (ssize_t)sizeof(buf)) {
+            perror("write");
+            return 2;
+        }
+        ssize_t t = tee(p1[0], p2[1], sizeof(buf), 0);
+        if (t != (ssize_t)sizeof(buf)) {
+            perror("tee");
+            return 2;
+        }
+        if (read(p1[0], buf, sizeof(buf)) != (ssize_t)sizeof(buf) ||
+            read(p2[0], buf, sizeof(buf)) != (ssize_t)sizeof(buf)) {
+            perror("read");
+            return 2;
+        }
+    }
+    uint64_t total = now_ms() - start;
+    printf("TEE rounds=%d total_ms=%llu\n", rounds, (unsigned long long)total);
+    return 0;
+}
+
+static void *tick_worker(void *arg) {
+    (void)arg;
+    pid_t pid = getpid();
+    for (int i = 0; i < 4; i++) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "TICK %d %llu\n", (int)pid, (unsigned long long)now_us());
+        if (n > 0) {
+            ssize_t w = write(1, line, (size_t)n);
+            (void)w;
+        }
+        sleep_ms(1);
+    }
+    return NULL;
+}
+
+static int run_threads(int iters) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 2;
+    }
+    for (int it = 0; it < iters; it++) {
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) {
+            if (pthread_create(&th[i], NULL, tick_worker, NULL) != 0) {
+                perror("pthread_create");
+                _exit(2);
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(th[i], NULL);
+        }
+    }
+    if (pid == 0) {
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 3 && strcmp(argv[1], "tee") == 0) {
+        return run_tee(atoi(argv[2]));
+    }
+    if (argc >= 3 && strcmp(argv[1], "threads") == 0) {
+        return run_threads(atoi(argv[2]));
+    }
     if (argc < 4) {
         fprintf(stderr, "usage: %s <unix|pipe> <rounds> <deadline_ms> [gap_ms]\n", argv[0]);
         return 2;

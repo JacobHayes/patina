@@ -32,6 +32,15 @@
 //! A script's pause with no resume ahead keeps nothing alive, nor do the paused machine's timers
 //! (`only_frozen`): if every other thread waits with no deadline, the run is deadlocked, the
 //! paused machine named.
+//!
+//! Per-process starvation pauses (`process-pause-gap-ms`, `process-pause-ms`) work on the same
+//! `Sched::freeze` mechanism inside a single machine's process tree (and per machine in a
+//! multi-machine run). Each chain draws a gap (`NSUB_PROC_PAUSE_GAP`), picks one live non-vfork
+//! process when at least two exist (`NSUB_PROC_PAUSE_PICK`), and freezes every thread of that PID
+//! (including any thread it is in the middle of creating via `Op::Forked`) for a drawn length
+//! (`NSUB_PROC_PAUSE_LEN`), leaving peer processes runnable. A pause ends on `EVK_PROC_PAUSE_END`,
+//! on process exit/kill (`proc_pause_gone`), on machine crash (`pause_down`), or at `settle`
+//! (`pauses_done`).
 
 use super::link::{
     ev_key, EVK_PAUSE_END, EVK_PAUSE_START, EVK_PROC_PAUSE_END, EVK_PROC_PAUSE_START,

@@ -637,6 +637,8 @@ pub fn machine_scoped(k: &str) -> bool {
         || k.starts_with("fsync-")
         || k.starts_with("mem-")
         || k.starts_with("path-swap-")
+        || k.starts_with("ipc-delay-")
+        || k.starts_with("process-pause-")
         || k.starts_with("buggify:")
         || matches!(
             k,
@@ -1504,5 +1506,8 @@ mod tests {
         assert!(resolve(0, &[], &v(&["process-pause-ms=0..50"]), 0, 0, Points).is_err());
         assert!(resolve(0, &[], &v(&["process-pause-gap-ms=0..0"]), 0, 0, Points).is_err());
         assert!(resolve(0, &[], &v(&["ipc-delay-ms=50..10"]), 0, 0, Points).is_err());
+        assert!(machine_scoped("ipc-delay-ms"));
+        assert!(machine_scoped("process-pause-ms"));
+        assert!(machine_scoped("process-pause-gap-ms"));
     }
 }

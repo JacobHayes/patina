@@ -261,6 +261,7 @@ impl Faults {
             }
             if r.args[0] == proto::machine::INJ_MACHINE_KILL
                 || r.args[0] == proto::machine::INJ_MACHINE_PAUSE
+                || (r.args[0] == proto::machine::INJ_PROC_PAUSE && !self.machines.is_empty())
             {
                 let k = r.args[1] as usize;
                 e["machine"] = json!(self
