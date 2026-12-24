@@ -1927,9 +1927,9 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
                 Then::Go
             });
         }
-        // Re-run up to NO_FAULTS_SAMPLE failing seeds of each faulted finding group with
-        // `--faults none` (skipping groups where any failing run had zero faults fired, since
-        // that already proves faults are not required).
+        // Re-run up to `no_faults_needed(failing, total).min(NO_FAULTS_MAX)` seeds of each
+        // faulted finding group with `--faults none` (failing seeds first, then other sweep
+        // seeds), skipping groups where any failing run had zero faults fired.
         let mut by_group: std::collections::BTreeMap<(String, Option<String>), Vec<&report::Run>> =
             Default::default();
         for r in &runs {
@@ -1947,9 +1947,10 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             let gcase = report::group_case(&sig, r.case.as_deref());
             by_group.entry((sig, gcase)).or_default().push(r);
         }
-        let mut no_faults_jobs = vec![];
-        let mut no_faults_groups = 0usize;
-        for ((sig, _), mut g_runs) in by_group {
+        let mut sorted_all: Vec<&report::Run> = runs.iter().collect();
+        sorted_all.sort_by_key(|r| (r.seed, r.point.clone(), r.case_pos, r.dir.clone()));
+        let mut no_faults_groups: Vec<NoFaultsGroup> = vec![];
+        for ((sig, gcase), mut g_runs) in by_group {
             g_runs.sort_by_key(|r| (r.seed, r.point.clone(), r.case_pos, r.dir.clone()));
             if !g_runs.iter().any(|r| report::has_active_faults(&r.run)) {
                 continue;
@@ -1957,39 +1958,59 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
             if g_runs.iter().any(|r| !report::has_fired_faults(&r.result)) {
                 continue;
             }
+            let first_run = g_runs[0];
+            if first_run.dir.join(report::NO_FAULTS_FILE).is_file() {
+                continue;
+            }
+            let target_n = report::no_faults_needed(g_runs.len(), runs.len()).min(NO_FAULTS_MAX);
             let mut seen_seeds = std::collections::BTreeSet::new();
-            let mut group_added = false;
-            let mut sampled = 0usize;
-            for r in g_runs {
-                if !seen_seeds.insert((r.seed, r.case.clone())) {
-                    continue;
-                }
-                sampled += 1;
-                if !r.dir.join(report::NO_FAULTS_FILE).is_file() {
-                    let rel = r.dir.strip_prefix(&out).unwrap_or(&r.dir).to_path_buf();
-                    no_faults_jobs.push((
-                        r.dir.clone(),
-                        out.join(".no-faults").join(rel),
-                        report::run_label(r),
-                        r.seed,
-                        sig.clone(),
-                    ));
-                    group_added = true;
-                }
-                if sampled >= NO_FAULTS_SAMPLE {
-                    break;
+            let mut selected: Vec<(String, u64)> = vec![];
+            for r in &g_runs {
+                if seen_seeds.insert(r.seed) {
+                    selected.push((report::run_label(r), r.seed));
+                    if selected.len() >= target_n {
+                        break;
+                    }
                 }
             }
-            if group_added {
-                no_faults_groups += 1;
+            if selected.len() < target_n {
+                for r in &sorted_all {
+                    if r.result["outcome"] != "ok" {
+                        continue;
+                    }
+                    if let Some(ref c) = gcase {
+                        if r.case.as_deref() != Some(c.as_str()) {
+                            continue;
+                        }
+                    }
+                    if seen_seeds.insert(r.seed) {
+                        selected.push((report::run_label(r), r.seed));
+                        if selected.len() >= target_n {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !selected.is_empty() {
+                no_faults_groups.push(NoFaultsGroup {
+                    first_dir: first_run.dir.clone(),
+                    orig_sig: sig,
+                    seeds: selected,
+                });
             }
         }
-        if !no_faults_jobs.is_empty() && !INTERRUPTED.load(SeqCst) {
+        if !no_faults_groups.is_empty() && !INTERRUPTED.load(SeqCst) {
             st.say(&format!(
                 "sweep: checking {} with --faults none",
-                report::count(no_faults_groups, "finding")
+                report::count(no_faults_groups.len(), "finding")
             ));
-            run_no_faults_checks(no_faults_jobs, st.width, use_inproc, &shared_planners);
+            run_no_faults_checks(
+                no_faults_groups,
+                &out.join(".no-faults"),
+                st.width,
+                use_inproc,
+                &shared_planners,
+            );
             let _ = std::fs::remove_dir_all(out.join(".no-faults"));
         }
     }
@@ -2061,8 +2082,14 @@ fn replayed(d: Done) {
     }
 }
 
-/// Maximum failing seeds re-run with `--faults none` per finding group.
-const NO_FAULTS_SAMPLE: usize = 5;
+/// Maximum seeds re-run with `--faults none` per finding group.
+const NO_FAULTS_MAX: usize = 20;
+
+struct NoFaultsGroup {
+    first_dir: PathBuf,
+    orig_sig: String,
+    seeds: Vec<(String, u64)>,
+}
 
 fn log_policy_for_run(
     o: &crate::config::Opts,
@@ -2138,10 +2165,11 @@ fn no_faults_error(run_label: &str, seed: u64, message: String) -> serde_json::V
     })
 }
 
-/// Re-run sampled failing seeds of each faulted finding group with `--faults none`, writing
-/// `no-faults.json` beside each checked run's `result.json`.
+/// Re-run sampled seeds of each faulted finding group with `--faults none`, writing the group's
+/// results to `no-faults.json` beside the group's first failing run.
 fn run_no_faults_checks(
-    jobs: Vec<(PathBuf, PathBuf, String, u64, String)>,
+    groups: Vec<NoFaultsGroup>,
+    tmp_root: &Path,
     width: usize,
     use_inproc: bool,
     shared_planners: &std::collections::BTreeMap<
@@ -2149,12 +2177,27 @@ fn run_no_faults_checks(
         crate::rewrite::cache::Planner,
     >,
 ) {
-    let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
+    let mut flat: Vec<(usize, PathBuf, PathBuf, String, u64, String)> = vec![];
+    for (gi, g) in groups.iter().enumerate() {
+        for (si, (run_label, seed)) in g.seeds.iter().enumerate() {
+            flat.push((
+                gi,
+                g.first_dir.clone(),
+                tmp_root.join(format!("g{gi}-s{si}")),
+                run_label.clone(),
+                *seed,
+                g.orig_sig.clone(),
+            ));
+        }
+    }
+    let queue = Mutex::new(flat.into_iter().collect::<VecDeque<_>>());
+    let results: Mutex<Vec<Vec<(u64, serde_json::Value)>>> = Mutex::new(vec![vec![]; groups.len()]);
     let cpus = crate::launch::allowed_cpus();
     let workers = width.min(queue.lock().unwrap().len()).max(1);
     std::thread::scope(|sc| {
         for w in 0..workers {
             let queue = &queue;
+            let results = &results;
             let cpu = cpus[w * cpus.len() / workers];
             sc.spawn(move || {
                 let mut bw = use_inproc.then(crate::launch::BatchWorker::new);
@@ -2162,13 +2205,13 @@ fn run_no_faults_checks(
                     if INTERRUPTED.load(SeqCst) {
                         return;
                     }
-                    let Some((dir, nf_out, run_label, seed, orig_sig)) =
+                    let Some((gi, first_dir, nf_out, run_label, seed, orig_sig)) =
                         queue.lock().unwrap().pop_front()
                     else {
                         return;
                     };
                     let v = run_one_no_faults(
-                        &dir,
+                        &first_dir,
                         &nf_out,
                         &run_label,
                         seed,
@@ -2179,15 +2222,28 @@ fn run_no_faults_checks(
                     );
                     let _ = std::fs::remove_dir_all(&nf_out);
                     if !INTERRUPTED.load(SeqCst) {
-                        let path = dir.join(report::NO_FAULTS_FILE);
-                        if let Err(e) = write_json(&path, &v) {
-                            eprintln!("sweep: failed to write {}: {e}", path.display());
-                        }
+                        results.lock().unwrap()[gi].push((seed, v));
                     }
                 }
             });
         }
     });
+    if INTERRUPTED.load(SeqCst) {
+        return;
+    }
+    let mut all = results.into_inner().unwrap();
+    for (gi, g) in groups.into_iter().enumerate() {
+        let mut group_runs = std::mem::take(&mut all[gi]);
+        if group_runs.is_empty() {
+            continue;
+        }
+        group_runs.sort_by_key(|(s, _)| *s);
+        let runs_json: Vec<serde_json::Value> = group_runs.into_iter().map(|(_, v)| v).collect();
+        let path = g.first_dir.join(report::NO_FAULTS_FILE);
+        if let Err(e) = write_json(&path, &serde_json::json!({ "runs": runs_json })) {
+            eprintln!("sweep: failed to write {}: {e}", path.display());
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2208,6 +2264,7 @@ fn run_one_no_faults(
         Ok(x) => x,
         Err(e) => return no_faults_error(run_label, seed, e),
     };
+    cfg.seed = seed;
     cfg.fault_classes.clear();
     cfg.faults.clear();
     let o = match cfg.opts_with(program) {

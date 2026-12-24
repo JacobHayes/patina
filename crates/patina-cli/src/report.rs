@@ -727,11 +727,46 @@ fn buggify_fired_sites(result: &Value) -> Vec<(String, u64)> {
     by.into_iter().collect()
 }
 
+/// Significance level for concluding that `0 of n` clean `--faults none` runs are unlikely by
+/// chance given the sweep's failure rate `p = group_runs / total_runs`: `(1 - p)^n < 0.05`.
+pub const NO_FAULTS_ALPHA: f64 = 0.05;
+
+/// Number of clean `--faults none` runs needed to reach `(1 - p)^n < NO_FAULTS_ALPHA` for
+/// failure rate `p = failing / total`.
+pub fn no_faults_needed(failing: usize, total: usize) -> usize {
+    if failing == 0 || total == 0 {
+        return usize::MAX;
+    }
+    if failing >= total {
+        return 1;
+    }
+    let p = failing as f64 / total as f64;
+    let n = (NO_FAULTS_ALPHA.ln() / (1.0 - p).ln()).ceil();
+    if !n.is_finite() || n < 1.0 {
+        1
+    } else {
+        n as usize
+    }
+}
+
+/// Probability of observing 0 failures in `checked` independent `--faults none` runs if the true
+/// failure rate were `failing / total`.
+fn no_faults_chance(failing: usize, total: usize, checked: usize) -> f64 {
+    if checked == 0 || failing == 0 || total == 0 {
+        return 1.0;
+    }
+    if failing >= total {
+        return 0.0;
+    }
+    let p = failing as f64 / total as f64;
+    (1.0 - p).powi(checked.min(i32::MAX as usize) as i32)
+}
+
 /// Structured attribution for a finding group: which `buggify!` sites fired on the first failing
 /// run (all sites with counts, recent firings shortly before failure, and sites that fired in
-/// every failing run of the group) and whether re-running failing seeds with `--faults none`
+/// every failing run of the group) and whether re-running sampled seeds with `--faults none`
 /// still reproduces the failure.
-fn group_attribution(g: &Group, first: &Run) -> Value {
+fn group_attribution(g: &Group, first: &Run, total_runs: usize) -> Value {
     let fired = buggify_fired_sites(&first.result);
     let recent: Vec<Value> = first.result["faults"]["buggify_recent"]
         .as_array()
@@ -759,7 +794,16 @@ fn group_attribution(g: &Group, first: &Run) -> Value {
         .iter()
         .find(|r| !has_fired_faults(&r.result))
         .map(|r| run_label(r));
-    let nf_runs: Vec<Value> = g.runs.iter().filter_map(|r| r.no_faults.clone()).collect();
+    let mut nf_runs: Vec<Value> = vec![];
+    for r in &g.runs {
+        if let Some(nf) = &r.no_faults {
+            if let Some(arr) = nf["runs"].as_array() {
+                nf_runs.extend(arr.iter().cloned());
+            } else {
+                nf_runs.push(nf.clone());
+            }
+        }
+    }
     let (checked, reproduced, other_failure, passed, errors) = if nf_runs.is_empty() {
         (0usize, 0usize, 0usize, 0usize, 0usize)
     } else {
@@ -781,6 +825,13 @@ fn group_attribution(g: &Group, first: &Run) -> Value {
         }
         (nf_runs.len(), rep, other, ok, err)
     };
+    let chance = no_faults_chance(g.runs.len(), total_runs, checked);
+    let conclusive_pass = checked > 0
+        && reproduced == 0
+        && other_failure == 0
+        && passed > 0
+        && errors == 0
+        && chance < NO_FAULTS_ALPHA;
     let no_faults = if nf_runs.is_empty() {
         Value::Null
     } else {
@@ -790,6 +841,7 @@ fn group_attribution(g: &Group, first: &Run) -> Value {
             "other_failure": other_failure,
             "passed": passed,
             "errors": errors,
+            "p_chance": (chance * 10000.0).round() / 10000.0,
             "runs": nf_runs,
         })
     };
@@ -805,7 +857,7 @@ fn group_attribution(g: &Group, first: &Run) -> Value {
             "not-fault-dependent"
         } else if other_failure > 0 {
             "fault-affected"
-        } else if passed > 0 && errors == 0 {
+        } else if conclusive_pass {
             if any_buggify_fired && !non_buggify_fired {
                 "buggify"
             } else {
@@ -1584,7 +1636,7 @@ pub fn build(
                 "example": example(&g.signature, &first.result, &first.dir),
                 "replay": replay,
                 "faults": {"every": every, "none": none},
-                "attribution": group_attribution(g, first),
+                "attribution": group_attribution(g, first, runs.len()),
                 "machines": machine_causes(&g.runs),
                 "rerun": rerun_command(&first.run, first.seed, &first.dir),
                 "replay_command": format!("patina replay {}", quote(&first.dir.display().to_string())),
@@ -2038,12 +2090,19 @@ fn group_text(g: &Value, runs: u64, faulted: bool) -> String {
                     "  attribution: fault-affected ({other_failure} of {checked} failed differently with --faults none)\n"
                 )
             } else if passed == checked && checked > 0 {
-                let active = if cause == "buggify" {
-                    "buggify active"
+                if cause == "unknown" {
+                    let count = g["count"].as_u64().unwrap_or(0);
+                    format!(
+                        "  attribution: inconclusive (0 of {checked} fail with --faults none; {count} of {runs} failed with faults)\n"
+                    )
                 } else {
-                    "faults active"
-                };
-                format!("  attribution: 0 of {checked} fail with --faults none ({active})\n")
+                    let active = if cause == "buggify" {
+                        "buggify active"
+                    } else {
+                        "faults active"
+                    };
+                    format!("  attribution: 0 of {checked} fail with --faults none ({active})\n")
+                }
             } else if errors > 0 {
                 format!(
                     "  attribution: unknown ({errors} of {checked} --faults none checks errored)\n"
@@ -3236,12 +3295,15 @@ mod tests {
             }),
         );
         r1.run["faults"] = json!({"buggify": "all"});
+        // 2 of 4 runs failed (p=0.5); 5 clean --faults none runs gives (1-0.5)^5 = 0.03125 < 0.05.
         r1.no_faults = Some(json!({
-            "seed": 2,
-            "reproduces": false,
-            "same_signature": false,
-            "outcome": "ok",
-            "signature": null,
+            "runs": [
+                {"run": "seed 2", "seed": 2, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 5", "seed": 5, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 7", "seed": 7, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 8", "seed": 8, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 9", "seed": 9, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+            ]
         }));
 
         let mut r2 = run(
@@ -3325,8 +3387,8 @@ mod tests {
             .find(|g| g["signature"] == "violation always: corrupt")
             .unwrap();
         assert_eq!(bg["attribution"]["cause"], json!("buggify"));
-        assert_eq!(bg["attribution"]["no_faults"]["checked"], json!(1));
-        assert_eq!(bg["attribution"]["no_faults"]["passed"], json!(1));
+        assert_eq!(bg["attribution"]["no_faults"]["checked"], json!(5));
+        assert_eq!(bg["attribution"]["no_faults"]["passed"], json!(5));
         assert_eq!(bg["attribution"]["no_faults"]["reproduced"], json!(0));
         assert_eq!(bg["attribution"]["buggify"]["every"], json!(["drop-msg"]));
         assert_eq!(
@@ -3365,7 +3427,7 @@ mod tests {
         assert_eq!(dg["attribution"]["no_faults"]["other_failure"], json!(1));
 
         assert!(
-            text.contains("attribution: 0 of 1 fail with --faults none (buggify active)"),
+            text.contains("attribution: 0 of 5 fail with --faults none (buggify active)"),
             "{text}"
         );
         assert!(
@@ -3391,6 +3453,53 @@ mod tests {
                 "attribution: fault-affected (1 of 1 failed differently with --faults none)"
             ),
             "{text}"
+        );
+
+        // Rare failure (1 of 40) with 20 passing --faults none runs: (1 - 1/40)^20 ≈ 0.60 >= 0.05
+        // -> inconclusive ("unknown"), never falsely blamed on buggify.
+        let mut rare_runs = Vec::with_capacity(40);
+        let mut r_rare = run(
+            1,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: rare-race",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "harmless", "evaluated": 5, "held": 2},
+                    ]
+                },
+                "faults": {"counts": {}}
+            }),
+        );
+        r_rare.run["faults"] = json!({"buggify": "all"});
+        r_rare.no_faults = Some(json!({
+            "runs": (1u64..=20).map(|s| json!({
+                "run": format!("seed {s}"), "seed": s,
+                "reproduces": false, "same_signature": false,
+                "outcome": "ok", "signature": null,
+            })).collect::<Vec<_>>(),
+        }));
+        rare_runs.push(r_rare);
+        for s in 2u64..=40 {
+            let mut ok = run(
+                s,
+                json!({"fault-classes": ["buggify"]}),
+                json!({"outcome": "ok", "sdk": {"sites": []}, "faults": {"counts": {}}}),
+            );
+            ok.run["faults"] = json!({"buggify": "all"});
+            rare_runs.push(ok);
+        }
+        let (vr, text_r) = build(&rare_runs, &empty, None, None, "");
+        let rg = &vr["groups"][0];
+        assert_eq!(rg["attribution"]["cause"], json!("unknown"));
+        assert_eq!(rg["attribution"]["no_faults"]["checked"], json!(20));
+        assert_eq!(rg["attribution"]["no_faults"]["passed"], json!(20));
+        assert!(
+            text_r.contains(
+                "attribution: inconclusive (0 of 20 fail with --faults none; 1 of 40 failed with faults)"
+            ),
+            "{text_r}"
         );
     }
 }

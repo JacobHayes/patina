@@ -152,3 +152,15 @@ if nf.get("checked", 0) < 1 or nf.get("passed") != nf.get("checked"):
 if "fail with --faults none (faults active)" not in so:
     die(f"disk-fault: missing fault attribution text in stdout:\n{so}")
 print("8. disk-fault failure attributed to faults (0 of N fail with --faults none)")
+
+# 9. Rare race with 40 harmless buggify sites must NEVER be falsely attributed to buggify/fault
+st, rep, so, se, out = sweep("rare-many", "--seeds", "1..100", "--faults", "buggify", "--", GUEST, "rare-many")
+if st != 1:
+    die(f"rare-many: expected exit 1, got {st}\n{so}\n{se}")
+g = find_group(rep, "no-lost-update")
+attr = g.get("attribution") or {}
+if attr.get("cause") not in ("not-fault-dependent", "unknown"):
+    die(f"rare-many: rare race falsely attributed to {attr.get('cause')!r}: {attr}")
+if attr.get("cause") == "unknown" and "attribution: inconclusive" not in so:
+    die(f"rare-many: expected inconclusive text when cause='unknown':\n{so}")
+print(f"9. rare race with 40 harmless buggify sites -> cause={attr.get('cause')} (never buggify/fault)")

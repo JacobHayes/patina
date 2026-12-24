@@ -108,7 +108,7 @@ check: judged 95 of 100 runs: 74 passed, 21 failed; 5 not judged (clean-failure 
 violation check: wrong-output: Files want/out.txt and got/out.txt differ
   21 of 100 runs   first: seed 2   replayed: identical
   faults in every failing run: fs-short      in none: fs-error, fsync-error
-  attribution: 0 of 5 fail with --faults none (faults active)
+  attribution: 0 of 13 fail with --faults none (faults active)
   rerun:  patina run --seed 2 --faults disk --check 'examples/checks/same-tree patina-out/ref' --ok-exit 1 -- /tmp/upcase/upcase
   replay: patina replay /tmp/upcase/patina-out/sweep/seed-2
   explain: patina inspect story /tmp/upcase/patina-out/sweep/seed-2

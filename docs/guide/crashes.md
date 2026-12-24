@@ -39,7 +39,7 @@ violation check: acked-record-lost: acknowledged N, N stored after the crash
   7 of 30 runs   first: seed 5   replayed: identical
   example: acked-record-lost: acknowledged 7, 6 stored after the crash
   faults in every failing run: crash      in none: -
-  attribution: 0 of 5 fail with --faults none (faults active)
+  attribution: 0 of 12 fail with --faults none (faults active)
   rerun:  patina run --seed 5 --fault crash-permille=10 --check examples/checks/acked-kept -- /tmp/kvlog/kvlog
   replay: patina replay /tmp/kvlog/patina-out/sweep/seed-5
   explain: patina inspect story /tmp/kvlog/patina-out/sweep/seed-5

@@ -82,7 +82,7 @@ violation always: acked-records-kept: N acknowledged, N stored
   5 of 20 runs   first: seed 2   replayed: identical
   example: acked-records-kept: 7 acknowledged, 0 stored
   faults in every failing run: crash      in none: -
-  attribution: 0 of 5 fail with --faults none (faults active)
+  attribution: 0 of 11 fail with --faults none (faults active)
   rerun:  patina run --seed 2 --faults crash -- /tmp/app/app
   replay: patina replay /tmp/app/patina-out/sweep/seed-2
   explain: patina inspect story /tmp/app/patina-out/sweep/seed-2
