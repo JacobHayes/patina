@@ -1515,6 +1515,16 @@ impl ImageReport {
                 n("found"),
             )
             .into();
+            if self.get("go-anchors") != 0 {
+                v["go_anchors"] = self.get("go-anchors").into();
+            }
+            if let Some(msg) = self
+                .counts
+                .iter()
+                .find_map(|(k, val)| super::elf::GoWarning::from_count(k, *val))
+            {
+                v["go_pclntab_warning"] = msg.into();
+            }
             v["cpuid_patched"] = self.get("cpuid-patched").into();
             v["cpuid_unpatched"] = self.get("cpuid-unpatched").into();
             let cb_anchors = self.get("callback-anchors");

@@ -88,3 +88,45 @@ jobs:
           name: nightly-areas-${{ matrix.runner }}
           path: ${{ env.PATINA_CHECK_DIR }}/runs
           retention-days: 7
+
+  # Multi-Go-version check for stripped .gopclntab function-start recovery (Issue #29).
+  # Catches Go .gopclntab / moduledata layout drift across releases instead of failing silently.
+  go-pclntab-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        go-version: ["1.23", "1.24", "1.25", "1.26"]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/check-host
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: false
+      - name: Build patina
+        run: mise exec -- cargo build --release --quiet -p patina-cli
+      - name: Verify stripped Go CGO_ENABLED=0 and CGO_ENABLED=1
+        run: |
+          set -euo pipefail
+          go version
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          (cd tests/guests/rewrite/go && CGO_ENABLED=0 go build -o "$work/nocgo" .)
+          strip --strip-all -o "$work/nocgo-stripped" "$work/nocgo"
+          (cd tests/guests/rewrite/go && CGO_ENABLED=1 CGO_CFLAGS=-O0 go build -ldflags=-linkmode=external -o "$work/cgo" .)
+          strip --strip-all -o "$work/cgo-stripped" "$work/cgo"
+          for bin in nocgo-stripped cgo-stripped; do
+            target/release/patina run --config /dev/null --seed 1 --out "$work/out-$bin" -- "$work/$bin"
+            jq -e --arg b "/$bin" '
+              .outcome == "ok" and
+              any(.rewrite.images[];
+                (.path | endswith($b)) and
+                .go_anchors > 0 and
+                .dark_pct < 5.0 and
+                .cpuid_unpatched == 0 and
+                (has("go_pclntab_warning") | not))
+            ' "$work/out-$bin/result.json" >/dev/null
+          done
