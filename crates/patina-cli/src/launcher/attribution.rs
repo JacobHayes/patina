@@ -133,6 +133,7 @@ pub fn class_of_key(k: &str) -> Option<&'static str> {
 #[derive(Default)]
 pub struct Faults {
     recent: VecDeque<Value>,
+    recent_buggify: VecDeque<Value>,
     by_class: BTreeMap<&'static str, u64>,
     eligible: [u64; NKIND],
     crash_points: u64,
@@ -171,6 +172,13 @@ impl Faults {
             self.recent.pop_front();
         }
         self.recent.push_back(v);
+    }
+
+    fn push_buggify(&mut self, v: Value) {
+        if self.recent_buggify.len() == RECENT {
+            self.recent_buggify.pop_front();
+        }
+        self.recent_buggify.push_back(v);
     }
 
     /// Fold boot `k`: its counters and the `Injected` records of its boundary log on disk.
@@ -217,6 +225,43 @@ impl Faults {
                     }
                 }
                 last_preempt = Some((r.slot, rip));
+                continue;
+            }
+            if r.kind == RecKind::Trap as u8
+                && r.nr as u64 == proto::sdk::SYSCALL
+                && r.args[0] == proto::sdk::OP_BUGGIFY
+                && r.ret == 1
+            {
+                let mut label: Option<crate::log::Str> = None;
+                let mut j = i + 1;
+                while let Some(n) = rec(j) {
+                    if n.kind != RecKind::Str as u8 || n.seq != r.seq || n.slot != r.slot {
+                        break;
+                    }
+                    if let Some(s) = label.as_mut().filter(|s| !s.whole()) {
+                        if s.push(&n) {
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    if label.is_none() {
+                        if let Some(s) =
+                            crate::log::Str::start(&n).filter(|s| s.which == proto::rec::STR_LABEL)
+                        {
+                            label = Some(s);
+                        }
+                    }
+                    j += 1;
+                }
+                if let Some(s) = label.filter(crate::log::Str::whole) {
+                    let lbl = crate::signature::checkout_free(&String::from_utf8_lossy(&s.bytes));
+                    self.push_buggify(json!({
+                        "label": lbl,
+                        "boot": k + 1,
+                        "seq": r.seq,
+                        "vtime_ms": r.vclock_ns / 1_000_000,
+                    }));
+                }
                 continue;
             }
             if r.kind != RecKind::Injected as u8 {
@@ -385,6 +430,9 @@ impl Faults {
             "injected": injected,
             "recent": self.recent,
         });
+        if !self.recent_buggify.is_empty() {
+            v["buggify_recent"] = json!(self.recent_buggify);
+        }
         if !plan.on.is_empty() || plan.none_on {
             v["on"] = json!(plan.on);
         }

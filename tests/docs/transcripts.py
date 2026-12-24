@@ -295,6 +295,13 @@ def norm(lines, structure):
                 line = re.sub(r"\b[0-9a-f]{16}\b", "H", line)
                 line = re.sub(r"\d+", "N", line)
                 line = re.sub(r"\bN (\w+?)s\b", r"N \1", line)
+                # Host-dependent failure counts (e.g. 2/20 vs 5/20) can move a 0-of-N
+                # --faults none check across the binomial significance threshold.
+                line = re.sub(
+                    r"^(\s*attribution: )(?:inconclusive \(N of N fail with --faults none; N of N failed with faults\)|N of N fail with --faults none \((?:faults|buggify) active\))$",
+                    r"\1N of N fail with --faults none",
+                    line,
+                )
         out.append(line)
     return out
 

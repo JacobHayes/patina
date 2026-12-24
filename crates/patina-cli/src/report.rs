@@ -24,6 +24,9 @@ const REASONS_SHOWN: usize = 3;
 /// Seeds the text lists with their crash points tried, when a branch sweep stopped early.
 const SEEDS_SHOWN: usize = 8;
 
+/// `no-faults.json`, written by a sweep that re-ran a faulted finding with `--faults none`.
+pub const NO_FAULTS_FILE: &str = "no-faults.json";
+
 /// One finished run found under the report's directories.
 pub struct Run {
     pub dir: PathBuf,
@@ -38,6 +41,8 @@ pub struct Run {
     pub run: Value,
     /// `replay.json`, written by a sweep that replayed this run.
     pub replay: Option<Value>,
+    /// `no-faults.json`, written by a sweep that re-ran this finding with `--faults none`.
+    pub no_faults: Option<Value>,
     /// In a `--crash-points` sweep: where it crashes (`Point`).
     pub point: Option<Point>,
 }
@@ -295,6 +300,7 @@ pub fn collect(dirs: &[PathBuf]) -> Res<Vec<Run>> {
                     .then(Point::default),
             );
         let replay = read_json(&dir.join("replay.json")).ok();
+        let no_faults = read_json(&dir.join(NO_FAULTS_FILE)).ok();
         let case_pos = case
             .as_ref()
             .and_then(|_| name(&dir)?.split_once('-')?.0.parse::<usize>().ok());
@@ -310,6 +316,7 @@ pub fn collect(dirs: &[PathBuf]) -> Res<Vec<Run>> {
             result,
             run,
             replay,
+            no_faults,
             point,
         });
     }
@@ -669,6 +676,215 @@ fn matched_text(pattern: &str, case: Option<&str>, signature: &str, fired: &[Str
         t.push_str(&format!(" {{faults: {f}}}"));
     }
     t
+}
+
+/// Whether a run had any fault injection active (`run.json`'s resolved `faults` plan).
+pub fn has_active_faults(run: &Value) -> bool {
+    run["faults"]
+        .as_object()
+        .is_some_and(|m| m.values().any(|v| v != "off" && v.as_u64() != Some(0)))
+}
+
+/// Whether any fault or SDK fault point (`buggify` / `delay`) actually fired in a run.
+pub fn has_fired_faults(result: &Value) -> bool {
+    if !fault_classes(result).1.is_empty() {
+        return true;
+    }
+    if result["faults"]["injected"].as_u64().unwrap_or(0) > 0 {
+        return true;
+    }
+    result["sdk"]["sites"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            matches!(s["kind"].as_str(), Some("buggify" | "delay"))
+                && s["held"].as_u64().unwrap_or(0) > 0
+        })
+}
+
+/// Human-readable run label (`seed 1`, or `seed-1@6` for a `--crash-points` child).
+pub fn run_label(r: &Run) -> String {
+    match &r.point {
+        Some(p) if p.n > 0 => format!("seed-{}@{}", r.seed, p.label()),
+        _ => format!("seed {}", r.seed),
+    }
+}
+
+/// The `buggify!` sites that fired in a run (`sdk.sites` with `kind == "buggify"` and `held > 0`),
+/// as `(checkout-free label, count)`, sorted by label.
+fn buggify_fired_sites(result: &Value) -> Vec<(String, u64)> {
+    let mut by: BTreeMap<String, u64> = BTreeMap::new();
+    for s in result["sdk"]["sites"].as_array().into_iter().flatten() {
+        if s["kind"] == "buggify" {
+            let held = s["held"].as_u64().unwrap_or(0);
+            if held > 0 {
+                let lbl = crate::signature::checkout_free(s["label"].as_str().unwrap_or(""));
+                *by.entry(lbl).or_default() += held;
+            }
+        }
+    }
+    by.into_iter().collect()
+}
+
+/// Significance level for concluding that `0 of n` clean `--faults none` runs are unlikely by
+/// chance given the sweep's failure rate `p = group_runs / total_runs`: `(1 - p)^n < 0.05`.
+pub const NO_FAULTS_ALPHA: f64 = 0.05;
+
+/// Number of clean `--faults none` runs needed to reach `(1 - p)^n < NO_FAULTS_ALPHA` for
+/// failure rate `p = failing / total`.
+pub fn no_faults_needed(failing: usize, total: usize) -> usize {
+    if failing == 0 || total == 0 {
+        return usize::MAX;
+    }
+    if failing >= total {
+        return 1;
+    }
+    let p = failing as f64 / total as f64;
+    let n = (NO_FAULTS_ALPHA.ln() / (1.0 - p).ln()).ceil();
+    if !n.is_finite() || n < 1.0 {
+        1
+    } else {
+        n as usize
+    }
+}
+
+/// Probability of observing 0 failures in `checked` independent `--faults none` runs if the true
+/// failure rate were `failing / total`.
+fn no_faults_chance(failing: usize, total: usize, checked: usize) -> f64 {
+    if checked == 0 || failing == 0 || total == 0 {
+        return 1.0;
+    }
+    if failing >= total {
+        return 0.0;
+    }
+    let p = failing as f64 / total as f64;
+    (1.0 - p).powi(checked.min(i32::MAX as usize) as i32)
+}
+
+/// Structured attribution for a finding group: which `buggify!` sites fired on the first failing
+/// run (all sites with counts, recent firings shortly before failure, and sites that fired in
+/// every failing run of the group) and whether re-running sampled seeds with `--faults none`
+/// still reproduces the failure.
+fn group_attribution(g: &Group, first: &Run, total_runs: usize) -> Value {
+    let fired = buggify_fired_sites(&first.result);
+    let recent: Vec<Value> = first.result["faults"]["buggify_recent"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let per_run: Vec<BTreeSet<String>> = g
+        .runs
+        .iter()
+        .map(|r| {
+            buggify_fired_sites(&r.result)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect()
+        })
+        .collect();
+    let every: Vec<String> = per_run
+        .iter()
+        .skip(1)
+        .fold(per_run[0].clone(), |a, b| &a & b)
+        .into_iter()
+        .collect();
+    let active_faults = g.runs.iter().any(|r| has_active_faults(&r.run));
+    let unfaulted_run = g
+        .runs
+        .iter()
+        .find(|r| !has_fired_faults(&r.result))
+        .map(|r| run_label(r));
+    let mut nf_runs: Vec<Value> = vec![];
+    for r in &g.runs {
+        if let Some(nf) = &r.no_faults {
+            if let Some(arr) = nf["runs"].as_array() {
+                nf_runs.extend(arr.iter().cloned());
+            } else {
+                nf_runs.push(nf.clone());
+            }
+        }
+    }
+    let (checked, reproduced, other_failure, passed, errors) = if nf_runs.is_empty() {
+        (0usize, 0usize, 0usize, 0usize, 0usize)
+    } else {
+        let mut rep = 0usize;
+        let mut other = 0usize;
+        let mut ok = 0usize;
+        let mut err = 0usize;
+        for nf in &nf_runs {
+            let outcome = nf["outcome"].as_str().unwrap_or("");
+            if nf["reproduces"] == true {
+                rep += 1;
+            } else if is_finding(outcome) {
+                other += 1;
+            } else if outcome == "ok" {
+                ok += 1;
+            } else {
+                err += 1;
+            }
+        }
+        (nf_runs.len(), rep, other, ok, err)
+    };
+    let chance = no_faults_chance(g.runs.len(), total_runs, checked);
+    let conclusive_pass = checked > 0
+        && reproduced == 0
+        && other_failure == 0
+        && passed > 0
+        && errors == 0
+        && chance < NO_FAULTS_ALPHA;
+    let no_faults = if nf_runs.is_empty() {
+        Value::Null
+    } else {
+        json!({
+            "checked": checked,
+            "reproduced": reproduced,
+            "other_failure": other_failure,
+            "passed": passed,
+            "errors": errors,
+            "p_chance": (chance * 10000.0).round() / 10000.0,
+            "runs": nf_runs,
+        })
+    };
+    let non_buggify_fired = g
+        .runs
+        .iter()
+        .any(|r| !fault_classes(&r.result).1.is_empty());
+    let any_buggify_fired = !fired.is_empty() || per_run.iter().any(|s| !s.is_empty());
+    let cause = if !active_faults || unfaulted_run.is_some() {
+        "not-fault-dependent"
+    } else if checked > 0 {
+        if reproduced > 0 {
+            "not-fault-dependent"
+        } else if other_failure > 0 {
+            "fault-affected"
+        } else if conclusive_pass {
+            if any_buggify_fired && !non_buggify_fired {
+                "buggify"
+            } else {
+                "fault"
+            }
+        } else {
+            "unknown"
+        }
+    } else {
+        "unknown"
+    };
+    let mut out = json!({
+        "cause": cause,
+        "first_run": run_label(first),
+        "buggify": {
+            "fired": fired.iter().map(|(l, c)| json!({"label": l, "count": c})).collect::<Vec<_>>(),
+            "recent": recent,
+            "every": every,
+        },
+        "no_faults": no_faults,
+    });
+    if active_faults {
+        if let Some(lbl) = unfaulted_run {
+            out["no_faults_fired_run"] = json!(lbl);
+        }
+    }
+    out
 }
 
 /// The faults that fired in a run, sorted: each fault class that injected (`faults.counts`),
@@ -1420,6 +1636,7 @@ pub fn build(
                 "example": example(&g.signature, &first.result, &first.dir),
                 "replay": replay,
                 "faults": {"every": every, "none": none},
+                "attribution": group_attribution(g, first, runs.len()),
                 "machines": machine_causes(&g.runs),
                 "rerun": rerun_command(&first.run, first.seed, &first.dir),
                 "replay_command": format!("patina replay {}", quote(&first.dir.display().to_string())),
@@ -1848,6 +2065,108 @@ fn group_text(g: &Value, runs: u64, faulted: bool) -> String {
             list("every"),
             list("none")
         ));
+    }
+    if let Some(attr) = g.get("attribution") {
+        if let Some(lbl) = attr["no_faults_fired_run"].as_str() {
+            s.push_str(&format!(
+                "  attribution: not fault-dependent (no faults fired on {lbl})\n"
+            ));
+        } else if let Some(nf) = attr["no_faults"].as_object() {
+            let checked = nf.get("checked").and_then(|v| v.as_u64()).unwrap_or(0);
+            let reproduced = nf.get("reproduced").and_then(|v| v.as_u64()).unwrap_or(0);
+            let other_failure = nf
+                .get("other_failure")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let passed = nf.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+            let errors = nf.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cause = attr["cause"].as_str().unwrap_or("unknown");
+            let line = if reproduced > 0 {
+                format!(
+                    "  attribution: not fault-dependent ({reproduced} of {checked} still fail with --faults none)\n"
+                )
+            } else if other_failure > 0 {
+                format!(
+                    "  attribution: fault-affected ({other_failure} of {checked} failed differently with --faults none)\n"
+                )
+            } else if passed == checked && checked > 0 {
+                if cause == "unknown" {
+                    let count = g["count"].as_u64().unwrap_or(0);
+                    format!(
+                        "  attribution: inconclusive (0 of {checked} fail with --faults none; {count} of {runs} failed with faults)\n"
+                    )
+                } else {
+                    let active = if cause == "buggify" {
+                        "buggify active"
+                    } else {
+                        "faults active"
+                    };
+                    format!("  attribution: 0 of {checked} fail with --faults none ({active})\n")
+                }
+            } else if errors > 0 {
+                format!(
+                    "  attribution: unknown ({errors} of {checked} --faults none checks errored)\n"
+                )
+            } else {
+                String::new()
+            };
+            s.push_str(&line);
+        }
+        let fired = attr["buggify"]["fired"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !fired.is_empty() {
+            let run_lbl = attr["first_run"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("seed {}", g["first"]["seed"].as_u64().unwrap_or(0)));
+            let sites: Vec<String> = fired
+                .iter()
+                .take(LABELS_SHOWN)
+                .map(|x| {
+                    format!(
+                        "{} ({}x)",
+                        x["label"].as_str().unwrap_or(""),
+                        x["count"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect();
+            let more = fired.len().saturating_sub(LABELS_SHOWN);
+            let mut line = format!("  buggify fired ({run_lbl}): {}", sites.join(", "));
+            if more > 0 {
+                line.push_str(&format!(", and {more} more"));
+            }
+            let recent = attr["buggify"]["recent"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(last) = recent.last() {
+                let lbl = last["label"].as_str().unwrap_or("");
+                let seq = last["seq"].as_u64().unwrap_or(0);
+                line.push_str(&format!("; last before failure: {lbl} (seq {seq})"));
+            }
+            line.push('\n');
+            s.push_str(&line);
+        }
+        let every = attr["buggify"]["every"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if g["count"].as_u64().unwrap_or(0) > 1 && !every.is_empty() {
+            let labels: Vec<&str> = every
+                .iter()
+                .take(LABELS_SHOWN)
+                .filter_map(|x| x.as_str())
+                .collect();
+            let more = every.len().saturating_sub(LABELS_SHOWN);
+            let mut line = format!("  buggify in every failing run: {}", labels.join(", "));
+            if more > 0 {
+                line.push_str(&format!(", and {more} more"));
+            }
+            line.push('\n');
+            s.push_str(&line);
+        }
     }
     if let Some(l) = machine_causes_line(g) {
         s.push_str(&l);
@@ -2651,6 +2970,7 @@ mod tests {
             result: r,
             run: json!({"config": config, "faults": {}}),
             replay: None,
+            no_faults: None,
             point: None,
         }
     }
@@ -2949,5 +3269,237 @@ mod tests {
         assert_eq!(v3["sdk"]["sometimes_never_held"], json!([]));
         assert_eq!(v3["sdk"]["reachable_never_hit"], json!(["sandbox-seccomp"]));
         assert_eq!(v3["out_of_scope_unmet"], json!(["service-leader"]));
+    }
+
+    #[test]
+    fn group_attribution_distinguishes_buggify_from_scheduling() {
+        let mut r1 = run(
+            2,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: corrupt",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "drop-msg", "evaluated": 5, "held": 2},
+                        {"kind": "buggify", "label": "noise", "evaluated": 3, "held": 1},
+                    ]
+                },
+                "faults": {
+                    "counts": {},
+                    "buggify_recent": [
+                        {"label": "noise", "boot": 1, "seq": 10, "vtime_ms": 1},
+                        {"label": "drop-msg", "boot": 1, "seq": 42, "vtime_ms": 5},
+                    ]
+                }
+            }),
+        );
+        r1.run["faults"] = json!({"buggify": "all"});
+        // 2 of 4 runs failed (p=0.5); 5 clean --faults none runs gives (1-0.5)^5 = 0.03125 < 0.05.
+        r1.no_faults = Some(json!({
+            "runs": [
+                {"run": "seed 2", "seed": 2, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 5", "seed": 5, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 7", "seed": 7, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 8", "seed": 8, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+                {"run": "seed 9", "seed": 9, "reproduces": false, "same_signature": false, "outcome": "ok", "signature": null},
+            ]
+        }));
+
+        let mut r2 = run(
+            5,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: corrupt",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "drop-msg", "evaluated": 4, "held": 1},
+                    ]
+                },
+                "faults": {"counts": {}}
+            }),
+        );
+        r2.run["faults"] = json!({"buggify": "all"});
+
+        let mut r_sched = run(
+            3,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: race",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "harmless", "evaluated": 2, "held": 1},
+                    ]
+                },
+                "faults": {"counts": {}}
+            }),
+        );
+        r_sched.run["faults"] = json!({"buggify": "all"});
+        r_sched.no_faults = Some(json!({
+            "run": "seed 3",
+            "seed": 3,
+            "reproduces": true,
+            "same_signature": true,
+            "outcome": "violation",
+            "signature": "violation always: race",
+        }));
+
+        let mut r_zero = run(
+            4,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "failure",
+                "signature": "failure exit: exit 1",
+                "sdk": {"sites": []},
+                "faults": {"counts": {}, "injected": 0}
+            }),
+        );
+        r_zero.run["faults"] = json!({"buggify": "all"});
+
+        let mut r_diff = run(
+            6,
+            json!({"fault-classes": ["disk"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: disk-bug",
+                "sdk": {"sites": []},
+                "faults": {"counts": {"fs-short": {"eligible": 2, "injected": 1}}, "injected": 1}
+            }),
+        );
+        r_diff.run["faults"] = json!({"fs-short-permille": 100});
+        r_diff.no_faults = Some(json!({
+            "run": "seed 6",
+            "seed": 6,
+            "reproduces": false,
+            "same_signature": false,
+            "outcome": "violation",
+            "signature": "violation always: other-bug",
+        }));
+
+        let empty = crate::config::SweepScope::default();
+        let (v, text) = build(&[r1, r2, r_sched, r_diff], &empty, None, None, "");
+        let (vz, text_z) = build(&[r_zero], &empty, None, None, "");
+        let groups = v["groups"].as_array().unwrap();
+        let bg = groups
+            .iter()
+            .find(|g| g["signature"] == "violation always: corrupt")
+            .unwrap();
+        assert_eq!(bg["attribution"]["cause"], json!("buggify"));
+        assert_eq!(bg["attribution"]["no_faults"]["checked"], json!(5));
+        assert_eq!(bg["attribution"]["no_faults"]["passed"], json!(5));
+        assert_eq!(bg["attribution"]["no_faults"]["reproduced"], json!(0));
+        assert_eq!(bg["attribution"]["buggify"]["every"], json!(["drop-msg"]));
+        assert_eq!(
+            bg["attribution"]["buggify"]["fired"],
+            json!([
+                {"label": "drop-msg", "count": 2},
+                {"label": "noise", "count": 1},
+            ])
+        );
+        assert_eq!(
+            bg["attribution"]["buggify"]["recent"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["label"],
+            json!("drop-msg")
+        );
+
+        let sg = groups
+            .iter()
+            .find(|g| g["signature"] == "violation always: race")
+            .unwrap();
+        assert_eq!(sg["attribution"]["cause"], json!("not-fault-dependent"));
+        assert_eq!(sg["attribution"]["no_faults"]["reproduced"], json!(1));
+
+        let zg = &vz["groups"][0];
+        assert_eq!(zg["attribution"]["cause"], json!("not-fault-dependent"));
+        assert_eq!(zg["attribution"]["no_faults"], json!(null));
+        assert_eq!(zg["attribution"]["no_faults_fired_run"], json!("seed 4"));
+
+        let dg = groups
+            .iter()
+            .find(|g| g["signature"] == "violation always: disk-bug")
+            .unwrap();
+        assert_eq!(dg["attribution"]["cause"], json!("fault-affected"));
+        assert_eq!(dg["attribution"]["no_faults"]["other_failure"], json!(1));
+
+        assert!(
+            text.contains("attribution: 0 of 5 fail with --faults none (buggify active)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("buggify fired (seed 2): drop-msg (2x), noise (1x); last before failure: drop-msg (seq 42)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("buggify in every failing run: drop-msg"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "attribution: not fault-dependent (1 of 1 still fail with --faults none)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text_z.contains("attribution: not fault-dependent (no faults fired on seed 4)"),
+            "{text_z}"
+        );
+        assert!(
+            text.contains(
+                "attribution: fault-affected (1 of 1 failed differently with --faults none)"
+            ),
+            "{text}"
+        );
+
+        // Rare failure (1 of 40) with 20 passing --faults none runs: (1 - 1/40)^20 ≈ 0.60 >= 0.05
+        // -> inconclusive ("unknown"), never falsely blamed on buggify.
+        let mut rare_runs = Vec::with_capacity(40);
+        let mut r_rare = run(
+            1,
+            json!({"fault-classes": ["buggify"]}),
+            json!({
+                "outcome": "violation",
+                "signature": "violation always: rare-race",
+                "sdk": {
+                    "sites": [
+                        {"kind": "buggify", "label": "harmless", "evaluated": 5, "held": 2},
+                    ]
+                },
+                "faults": {"counts": {}}
+            }),
+        );
+        r_rare.run["faults"] = json!({"buggify": "all"});
+        r_rare.no_faults = Some(json!({
+            "runs": (1u64..=20).map(|s| json!({
+                "run": format!("seed {s}"), "seed": s,
+                "reproduces": false, "same_signature": false,
+                "outcome": "ok", "signature": null,
+            })).collect::<Vec<_>>(),
+        }));
+        rare_runs.push(r_rare);
+        for s in 2u64..=40 {
+            let mut ok = run(
+                s,
+                json!({"fault-classes": ["buggify"]}),
+                json!({"outcome": "ok", "sdk": {"sites": []}, "faults": {"counts": {}}}),
+            );
+            ok.run["faults"] = json!({"buggify": "all"});
+            rare_runs.push(ok);
+        }
+        let (vr, text_r) = build(&rare_runs, &empty, None, None, "");
+        let rg = &vr["groups"][0];
+        assert_eq!(rg["attribution"]["cause"], json!("unknown"));
+        assert_eq!(rg["attribution"]["no_faults"]["checked"], json!(20));
+        assert_eq!(rg["attribution"]["no_faults"]["passed"], json!(20));
+        assert!(
+            text_r.contains(
+                "attribution: inconclusive (0 of 20 fail with --faults none; 1 of 40 failed with faults)"
+            ),
+            "{text_r}"
+        );
     }
 }

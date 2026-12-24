@@ -432,12 +432,15 @@ pub fn machine_class(class: &str) -> bool {
 
 /// The keys of class `c`.
 pub fn class_keys(c: &str) -> Res<&'static [(&'static str, &'static str)]> {
+    if c == "none" {
+        return Ok(&[]);
+    }
     CLASSES
         .iter()
         .find(|x| x.0 == c)
         .map(|x| x.1)
         .ok_or_else(|| {
-            let names: Vec<&str> = CLASSES.iter().map(|x| x.0).chain(["all"]).collect();
+            let names: Vec<&str> = CLASSES.iter().map(|x| x.0).chain(["all", "none"]).collect();
             format!("--faults: unknown class {c} ({})", names.join(", "))
         })
 }
@@ -446,8 +449,19 @@ pub fn class_keys(c: &str) -> Res<&'static [(&'static str, &'static str)]> {
 /// `machines` machines of which `faultable` the link faults act on: a class that needs machines is
 /// left out of `all` when it has nothing to act on, and refused when named. Each class once.
 pub fn classes(list: &str, machines: usize, faultable: usize) -> Res<Vec<&'static str>> {
+    let items: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    if items.contains(&"none") {
+        if items.len() > 1 {
+            return Err("--faults: 'none' cannot be combined with other classes".into());
+        }
+        return Ok(vec![]);
+    }
     let mut out: Vec<&'static str> = vec![];
-    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+    for name in items {
         let names: Vec<&'static str> = if name == "all" {
             ALL.iter()
                 .copied()
@@ -1509,5 +1523,17 @@ mod tests {
         assert!(machine_scoped("ipc-delay-ms"));
         assert!(machine_scoped("process-pause-ms"));
         assert!(machine_scoped("process-pause-gap-ms"));
+    }
+
+    #[test]
+    fn faults_none_class_resolves_empty() {
+        assert_eq!(classes("none", 0, 0).unwrap(), Vec::<&str>::new());
+        assert!(classes("none,buggify", 0, 0).is_err());
+        assert!(classes("buggify,none", 0, 0).is_err());
+        let p = resolve(1, &["none"], &[], 0, 0, Points).unwrap();
+        assert!(p.resolved.is_empty());
+        assert_eq!(p.sdk.buggify, proto::sdk::BUGGIFY_OFF);
+        assert!(resolve(1, &["none,buggify"], &[], 0, 0, Points).is_err());
+        assert!(resolve(1, &["buggify,none"], &[], 0, 0, Points).is_err());
     }
 }

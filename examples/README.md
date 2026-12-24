@@ -63,6 +63,9 @@ outcomes: ok 16, violation 4
 violation always: ledger-sorted: after N
   4 of 20 runs   first: seed 1   replayed: identical
   example: ledger-sorted: after 2
+  attribution: 0 of 14 fail with --faults none (buggify active)
+  buggify fired (seed 1): batch-commit (4x); last before failure: batch-commit (seq 80)
+  buggify in every failing run: batch-commit
   rerun:  patina run --seed 1 --faults buggify -- /tmp/patina/examples/ledger/target/release/ledger
   replay: patina replay /tmp/patina/patina-out/ledger/seed-1
   explain: patina inspect story /tmp/patina/patina-out/ledger/seed-1
@@ -91,6 +94,7 @@ violation always: journal-intact: N bytes
   14 of 20 runs   first: seed 2   replayed: identical
   example: journal-intact: 6999 bytes
   faults in every failing run: fs-short      in none: fs-error, fsync-error
+  attribution: 0 of 3 fail with --faults none (faults active)
   rerun:  patina run --seed 2 --env PYTHONPATH=/sdk --mount /tmp/patina/examples/journal-py:/guest --mount /tmp/patina/sdk/python:/sdk --faults disk -- python3 /guest/journal.py
   replay: patina replay /tmp/patina/patina-out/journal-py/seed-2
   explain: patina inspect story /tmp/patina/patina-out/journal-py/seed-2
@@ -118,6 +122,7 @@ violation always: acked-records-kept: N acknowledged, N stored
   5 of 20 runs   first: seed 2   replayed: identical
   example: acked-records-kept: 7 acknowledged, 0 stored
   faults in every failing run: crash      in none: -
+  attribution: 0 of 11 fail with --faults none (faults active)
   rerun:  patina run --seed 2 --faults crash -- /tmp/patina/acklog
   replay: patina replay /tmp/patina/patina-out/acklog/seed-2
   explain: patina inspect story /tmp/patina/patina-out/acklog/seed-2
@@ -148,6 +153,7 @@ violation check: acked-record-lost: acknowledged N, N stored after the crash
   7 of 30 runs   first: seed 5   replayed: identical
   example: acked-record-lost: acknowledged 7, 6 stored after the crash
   faults in every failing run: crash      in none: -
+  attribution: 0 of 12 fail with --faults none (faults active)
   rerun:  patina run --seed 5 --fault crash-permille=10 --check examples/checks/acked-kept -- /tmp/patina/kvlog
   replay: patina replay /tmp/patina/patina-out/kvlog/seed-5
   explain: patina inspect story /tmp/patina/patina-out/kvlog/seed-5
@@ -186,6 +192,7 @@ check: judged 95 of 100 runs: 74 passed, 21 failed; 5 not judged (clean-failure 
 violation check: wrong-output: Files want/out.txt and got/out.txt differ
   21 of 100 runs   first: seed 2   replayed: identical
   faults in every failing run: fs-short      in none: fs-error, fsync-error
+  attribution: 0 of 13 fail with --faults none (faults active)
   rerun:  patina run --seed 2 --faults disk --check 'examples/checks/same-tree patina-out/upcase-ref' --ok-exit 1 -- /tmp/patina/upcase
   replay: patina replay /tmp/patina/patina-out/upcase/seed-2
   explain: patina inspect story /tmp/patina/patina-out/upcase/seed-2
@@ -219,6 +226,7 @@ violation always: balance-matches-deposits: balance N, deposits N
   13 of 20 runs   first: seed 4   replayed: identical
   example: balance-matches-deposits: balance 21, deposits 20
   faults in every failing run: net-reset      in none: -
+  attribution: 0 of 3 fail with --faults none (faults active)
   rerun:  patina run --seed 4 --fault net-reset-permille=1000 -- /tmp/patina/bank
   replay: patina replay /tmp/patina/patina-out/bank/seed-4
   explain: patina inspect story /tmp/patina/patina-out/bank/seed-4
@@ -280,6 +288,7 @@ violation always: served-only-public: N bytes
   5 of 20 runs   first: seed 3   replayed: identical
   example: served-only-public: 66 bytes
   faults in every failing run: path-swap      in none: -
+  attribution: 0 of 11 fail with --faults none (faults active)
   rerun:  patina run --seed 3 --fault path-swap-permille=300 -- /tmp/patina/serve
   replay: patina replay /tmp/patina/patina-out/serve/seed-3
   explain: patina inspect story /tmp/patina/patina-out/serve/seed-3
