@@ -16,6 +16,11 @@
 //!
 //! Runs inside `Elf::parse_hashed`, so both the rewriter and the independent verifier see the
 //! exact same anchors.
+//!
+//! Known limitations: callbacks stored in a struct (e.g., `sigaction`) and glibc's statically
+//! linked `atexit` wrapper (which tail-calls `__cxa_atexit` and leaves no `atexit` symbol or
+//! relocation in a stripped binary) are not recovered. Musl, dynamic, or unstripped `atexit`
+//! calls and direct `__cxa_atexit` calls are recovered.
 
 use super::{in_ranges, u16_at, u32_at, u64_at, Elf, Section, EM_AARCH64, EM_X86_64};
 use std::collections::HashMap;
@@ -191,12 +196,18 @@ fn resolve_callback_tables(elf: &Elf, secs: &[Section]) -> CallbackTables {
                         let pc = s.addr + i as u64;
                         let got_va = (pc + 6).wrapping_add(disp as i64 as u64);
                         if let Some(&args) = got.get(&got_va) {
-                            let entry = if i >= 4 && bytes[i - 4..i] == [0xf3, 0x0f, 0x1e, 0xfa] {
-                                pc - 4
-                            } else {
-                                pc
-                            };
-                            direct.insert(entry, args);
+                            // Step back over an optional `bnd` prefix (`0xf2`) and `endbr64`
+                            // (`f3 0f 1e fa`) used in IBT/CET `.plt.sec` stubs.
+                            let mut entry_off = i;
+                            if entry_off >= 1 && bytes[entry_off - 1] == 0xf2 {
+                                entry_off -= 1;
+                            }
+                            if entry_off >= 4
+                                && bytes[entry_off - 4..entry_off] == [0xf3, 0x0f, 0x1e, 0xfa]
+                            {
+                                entry_off -= 4;
+                            }
+                            direct.insert(s.addr + entry_off as u64, args);
                             i += 6;
                             continue;
                         }
@@ -249,28 +260,32 @@ fn discover_a64(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
         let o = a.wrapping_sub(t.addr);
         ((o / 4) < (t.len / 4) as u64).then_some((i, (o / 4) as usize))
     };
-    let word_at = |i: usize, k: usize| -> u32 {
-        let b = &elf.bytes(&elf.text[i])[4 * k..4 * k + 4];
-        u32::from_le_bytes(b.try_into().unwrap())
+    let has_asm_data = !elf.asm_data.is_empty();
+    let valid_target = |a: u64| -> bool {
+        a.is_multiple_of(4) && elf.in_text(a) && (!has_asm_data || !in_ranges(&elf.asm_data, a))
     };
-    let valid_target =
-        |a: u64| -> bool { a.is_multiple_of(4) && elf.in_text(a) && !in_ranges(&elf.asm_data, a) };
 
     let mut work: Vec<u64> = seed_anchors.to_vec();
     let mut callback_anchors: Vec<u64> = vec![];
 
     while let Some(mut a) = work.pop() {
+        let Some((i, mut k)) = find(a) else {
+            continue;
+        };
+        let nwords = visited[i].len();
+        let bytes = elf.bytes(&elf.text[i]);
+        let vis = &mut visited[i];
         let mut regs: [Option<A64Val>; 31] = [None; 31];
-        while let Some((i, k)) = find(a) {
-            if visited[i][k] || in_ranges(&elf.asm_data, a) {
+        while k < nwords {
+            if vis[k] || (has_asm_data && in_ranges(&elf.asm_data, a)) {
                 break;
             }
-            let w = word_at(i, k);
+            let w = u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());
             let fl = insn::flow(a, w);
             if fl == Flow::Refused {
                 break;
             }
-            visited[i][k] = true;
+            vis[k] = true;
 
             match fl {
                 Flow::Direct { target, link } => {
@@ -349,6 +364,7 @@ fn discover_a64(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
                     update_a64_regs(a, w, &mut regs);
                 }
             }
+            k += 1;
             a += 4;
         }
     }
@@ -467,6 +483,13 @@ fn update_a64_regs(pc: u64, w: u32, regs: &mut [Option<A64Val>; 31]) {
         }
         return;
     }
+    // Any other instruction in the A64 Loads & Stores group (`op0 = x1x0`: pre/post-indexed
+    // `ldr`, `ldxp`, `stxr`, LSE atomics, etc.) may write a base, second-target, or status
+    // register outside `w & 0x1f`; conservatively drop all tracked registers.
+    if (w >> 25) & 0b0101 == 0b0100 {
+        regs.fill(None);
+        return;
+    }
     // Conservative fallback: any other instruction clears its `rd` field (`w & 0x1f`).
     let rd = (w & 0x1f) as usize;
     if rd < 31 {
@@ -542,21 +565,27 @@ fn discover_x86(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
     };
 
     while let Some(mut a) = work.pop() {
+        let Some((i, mut o)) = find(a) else {
+            continue;
+        };
+        let sec_len = elf.text[i].len;
+        let vis = &mut visited[i];
+        let d = &mut decoders[i];
+        if d.set_position(o).is_err() {
+            continue;
+        }
+        d.set_ip(a);
         let mut regs: [Option<u64>; 16] = [None; 16];
-        while let Some((i, o)) = find(a) {
-            if visited[i][o] {
+        while o < sec_len {
+            if vis[o] {
                 break;
             }
-            let d = &mut decoders[i];
-            if d.set_position(o).is_err() {
-                break;
-            }
-            d.set_ip(a);
             let ins: Instruction = d.decode();
-            if ins.is_invalid() || o + ins.len() > elf.text[i].len {
+            let ilen = ins.len();
+            if ins.is_invalid() || o + ilen > sec_len {
                 break;
             }
-            visited[i][o] = true;
+            vis[o] = true;
 
             match ins.flow_control() {
                 FlowControl::Call => {
@@ -688,7 +717,8 @@ fn discover_x86(elf: &Elf, seed_anchors: &[u64], tables: &CallbackTables) -> Vec
                     }
                 }
             }
-            a += ins.len() as u64;
+            o += ilen;
+            a += ilen as u64;
         }
     }
 
@@ -922,6 +952,104 @@ mod tests {
             "ind recovered via adrp+add+blr"
         );
         assert_eq!(elf.callback_anchors, 3);
+    }
+
+    #[test]
+    fn a64_unhandled_load_store_clears_stale_registers() {
+        use crate::rewrite::a64::insn;
+        let plt_va = 0x40_1000u64;
+        let text_va = 0x40_1100u64;
+        let plt = vec![0u8; 0x10];
+        let start_va = text_va;
+        let fake1_va = text_va + 0x40;
+        let fake2_va = text_va + 0x80;
+
+        let mut text = vec![0u8; 0xc0];
+        let put_w =
+            |b: &mut [u8], off: usize, w: u32| b[off..off + 4].copy_from_slice(&w.to_le_bytes());
+
+        // Block 1: load fake1_va into x2, then post-indexed `ldr x1, [x2], #8` mutates x2,
+        // then `blr x2`. Must NOT promote fake1_va.
+        put_w(&mut text, 0x00, insn::adrp(2, start_va, fake1_va).unwrap());
+        put_w(&mut text, 0x04, insn::add_lo12(2, 2, fake1_va));
+        put_w(&mut text, 0x08, 0xf840_8441); // ldr x1, [x2], #8
+        put_w(&mut text, 0x0c, 0xd63f_0040); // blr x2
+
+        // Block 2: load fake2_va into x2, then `stxr w2, x1, [x3]` writes status into x2
+        // (Rs in bits 20:16, not Rt in bits 4:0), then `blr x2`. Must NOT promote fake2_va.
+        put_w(
+            &mut text,
+            0x10,
+            insn::adrp(2, start_va + 0x10, fake2_va).unwrap(),
+        );
+        put_w(&mut text, 0x14, insn::add_lo12(2, 2, fake2_va));
+        put_w(&mut text, 0x18, 0xc802_7c61); // stxr w2, x1, [x3]
+        put_w(&mut text, 0x1c, 0xd63f_0040); // blr x2
+        put_w(&mut text, 0x20, 0xd65f_03c0); // ret
+
+        put_w(&mut text, 0x40, 0xd65f_03c0);
+        put_w(&mut text, 0x80, 0xd65f_03c0);
+
+        let img = build_cb_elf(EM_AARCH64, start_va, plt_va, &plt, text_va, &text, &[]);
+        let elf = Elf::parse(&img).expect("parse synthetic arm64 stale-reg ELF");
+        assert!(
+            !elf.anchors.contains(&fake1_va),
+            "post-indexed ldr must clear base register x2"
+        );
+        assert!(
+            !elf.anchors.contains(&fake2_va),
+            "stxr must clear status register x2"
+        );
+        assert_eq!(elf.callback_anchors, 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_recovers_pthread_create_via_endbr64_bnd_plt_stub() {
+        let plt_va = 0x40_1000u64;
+        let text_va = 0x40_1100u64;
+        let got_pth = 0x41_0000u64;
+
+        // IBT/CET `.plt.sec`-style stub: `endbr64; bnd jmp qword ptr [rip + disp32]`
+        // `f3 0f 1e fa f2 ff 25 <disp32>` (11 bytes, next RIP = plt_va + 11).
+        let mut plt = vec![0x90u8; 0x10];
+        plt[0..4].copy_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa]);
+        plt[4] = 0xf2;
+        plt[5] = 0xff;
+        plt[6] = 0x25;
+        let plt_disp = (got_pth as i64 - (plt_va + 11) as i64) as i32;
+        plt[7..11].copy_from_slice(&plt_disp.to_le_bytes());
+
+        let start_va = text_va;
+        let thr_va = text_va + 0x40;
+        let mut text = vec![0x90u8; 0x80];
+        // _start:
+        //   ba <thr_va as u32>           ; mov edx, thr_va (arg2 for pthread_create)
+        //   e8 <plt_va - (start_va+10)>  ; call pthread_create@plt
+        //   c3                           ; ret
+        text[0] = 0xba;
+        text[1..5].copy_from_slice(&(thr_va as u32).to_le_bytes());
+        text[5] = 0xe8;
+        let call_rel = (plt_va as i64 - (start_va + 10) as i64) as i32;
+        text[6..10].copy_from_slice(&call_rel.to_le_bytes());
+        text[10] = 0xc3;
+        text[0x40] = 0xc3; // thr: ret
+
+        let img = build_cb_elf(
+            EM_X86_64,
+            start_va,
+            plt_va,
+            &plt,
+            text_va,
+            &text,
+            &[("pthread_create@GLIBC_2.34", got_pth, 7)], // R_X86_64_JUMP_SLOT
+        );
+        let elf = Elf::parse(&img).expect("parse synthetic x86_64 bnd-PLT ELF");
+        assert!(
+            elf.anchors.contains(&thr_va),
+            "thr recovered via endbr64+bnd pthread_create@plt"
+        );
+        assert_eq!(elf.callback_anchors, 1);
     }
 
     #[cfg(target_arch = "x86_64")]

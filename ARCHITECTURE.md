@@ -915,15 +915,19 @@ traps run's digest is the one the same seed had before points were the default. 
 reachable through the hidden `patina __rewrite`); the runtime side is `crates/patina-rt/src/plans.rs`,
 which decodes no instruction.
 
-- **What is code** (`code.rs`): *proven* code is what control flow reaches from function starts
+- **What is code** (`code.rs`, `elf/callbacks.rs`): *proven* code is what control flow reaches from function starts
   (the entry, function symbols, unwind entries, relocated pointers into text unless the file
-  has no section headers, direct call targets); *extent* code is the rest of an unwind entry's
+  has no section headers, direct call targets, and — via a basic-block constant-address pass —
+  callback ABI arguments to known C/POSIX registrars like `__libc_start_main` or `pthread_create`
+  and same-block constant indirect calls); *extent* code is the rest of an unwind entry's
   or sized symbol's range, decoded linearly up to any byte code reads or takes the address of
   (RIP-relative, or in a non-PIE file also an absolute operand or immediate). A refusal (an undecodable or
   privileged instruction, two decodes that overlap, an extent branch that misses an
   instruction, code that reads instruction bytes) taints the span between the neighbouring
   function starts. `int3` (`cd 03`, Go's breakpoint) is not a refusal: it traps as natively. Everything else is *dark*: counted, never patched. Jump tables are not
-  followed and data is not scanned for code pointers: both found code that was not.
+  followed and data is not scanned for code pointers: both found code that was not. Callbacks
+  passed through a struct (`sigaction`) or through glibc's statically linked `atexit` wrapper
+  (which leaves no `atexit` symbol or relocation in a stripped binary) are still missed.
 - **Sites and counts** (`points.rs`, `flags.rs`): backward branches, backward calls, indirect
   jumps and atomic instructions. Each patch replaces one whole instruction of 5 bytes or more,
   so no address but its first byte changes meaning: `call f` becomes `call T` (the return
