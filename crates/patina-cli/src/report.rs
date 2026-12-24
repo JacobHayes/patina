@@ -1431,22 +1431,158 @@ pub fn build(
             k.sort_by_key(|x| crate::result::kind_rank(x));
         }
     }
-    // Load-time points (load-time points): the points taken, and each file a run asked a plan
-    // for, with whether it had one.
-    let mut planned: BTreeMap<String, bool> = BTreeMap::new();
+    // Load-time points: the points taken, and each file a run asked a plan for, with whether
+    // every run that saw it had a plan (a gap in even one seed is surfaced).
+    #[derive(Default)]
+    struct SweepImg {
+        ever_planned: bool,
+        ever_unplanned: bool,
+        max_dark_bytes: u64,
+        max_dark_pct: f64,
+        max_cpuid_unpatched: u64,
+    }
+    let mut planned: BTreeMap<String, SweepImg> = BTreeMap::new();
     let (mut with_plans, mut taken) = (0, 0);
+    let mut runs_with_unplanned_images: usize = 0;
+    let mut runs_with_unplanned_mappings: usize = 0;
+    let mut max_unplanned_mappings: u64 = 0;
+    let mut runs_with_dropped_plans: usize = 0;
+    let mut runs_with_restored_plans: usize = 0;
+    let mut runs_with_dark_code: usize = 0;
+    let mut max_dark_bytes: u64 = 0;
+    let mut max_dark_pct: f64 = 0.0;
+    let mut runs_with_cpuid_unpatched: usize = 0;
+    let mut max_cpuid_unpatched: u64 = 0;
+    let mut runs_with_unscanned_exec: usize = 0;
+    let mut max_unscanned_exec: u64 = 0;
+    let mut runs_with_rwx_exec: usize = 0;
+    let mut max_rwx_exec: u64 = 0;
+    let mut runs_with_rejected_insn: usize = 0;
+    let mut runs_with_insn_table_full: usize = 0;
+    let mut runs_with_counted_insn: usize = 0;
+    let mut max_counted_insn: u64 = 0;
+    let mut runs_with_host_ro_opens: usize = 0;
+    let mut max_host_ro_opens: u64 = 0;
+    let mut runs_with_refused: usize = 0;
+    let mut suggested_checks: Vec<String> = vec![];
+
     for r in runs {
         let w = &r.result["rewrite"];
-        let Some(l) = w["images"].as_array() else {
-            continue;
-        };
-        with_plans += 1;
-        taken += w["points"].as_u64().unwrap_or(0);
-        // A file of data alone holds no code to rewrite: not counted among the files.
-        for i in l.iter().filter(|i| i["status"] != "data") {
-            *planned
-                .entry(i["path"].as_str().unwrap_or("").to_string())
-                .or_default() |= i["status"] == "planned";
+        if let Some(l) = w["images"].as_array() {
+            with_plans += 1;
+            taken += w["points"].as_u64().unwrap_or(0);
+            let mut run_unplanned = false;
+            let mut run_dark = false;
+            let mut run_cu: u64 = 0;
+            // A file of data alone holds no code to rewrite: not counted among the files.
+            for i in l.iter().filter(|i| i["status"] != "data") {
+                let path = i["path"].as_str().unwrap_or("").to_string();
+                let e = planned.entry(path).or_default();
+                if i["status"] == "planned" {
+                    e.ever_planned = true;
+                    let db = i["dark_bytes"].as_u64().unwrap_or(0)
+                        + i["tainted_bytes"].as_u64().unwrap_or(0);
+                    let dp = i["dark_pct"].as_f64().unwrap_or(0.0);
+                    let cu = i["cpuid_unpatched"].as_u64().unwrap_or(0);
+                    e.max_dark_bytes = e.max_dark_bytes.max(db);
+                    e.max_dark_pct = e.max_dark_pct.max(dp);
+                    e.max_cpuid_unpatched = e.max_cpuid_unpatched.max(cu);
+                    run_cu += cu;
+                    if crate::result::image_dark_notable(i) {
+                        run_dark = true;
+                    }
+                } else {
+                    e.ever_unplanned = true;
+                    run_unplanned = true;
+                }
+            }
+            if run_unplanned {
+                runs_with_unplanned_images += 1;
+            }
+            if run_dark {
+                runs_with_dark_code += 1;
+            }
+            if run_cu > 0 {
+                runs_with_cpuid_unpatched += 1;
+                max_cpuid_unpatched = max_cpuid_unpatched.max(run_cu);
+            }
+            let unp = w["unplanned"].as_u64().unwrap_or(0);
+            if unp > 0 {
+                runs_with_unplanned_mappings += 1;
+                max_unplanned_mappings = max_unplanned_mappings.max(unp);
+            }
+            if w["dropped"].as_u64().unwrap_or(0) > 0 {
+                runs_with_dropped_plans += 1;
+            }
+            if w["restored"].as_u64().unwrap_or(0) > 0 {
+                runs_with_restored_plans += 1;
+            }
+        }
+        let inst = &r.result["instrumentation"];
+        let sc = &inst["scheduling"];
+        if sc.is_object() {
+            max_dark_bytes = max_dark_bytes.max(sc["dark_bytes"].as_u64().unwrap_or(0));
+            max_dark_pct = max_dark_pct.max(sc["dark_pct"].as_f64().unwrap_or(0.0));
+        }
+        let hd = &inst["host_dependence"];
+        let unscanned = hd["unscanned_exec_mappings"]
+            .as_u64()
+            .or_else(|| r.result["labels"]["unscanned_exec_mappings"].as_u64())
+            .unwrap_or(0);
+        if unscanned > 0 {
+            runs_with_unscanned_exec += 1;
+            max_unscanned_exec = max_unscanned_exec.max(unscanned);
+        }
+        let rwx = hd["rwx_exec_mappings"]
+            .as_u64()
+            .or_else(|| r.result["counters"]["insn"]["scan"]["rwx_exec_mappings"].as_u64())
+            .unwrap_or(0);
+        if rwx > 0 {
+            runs_with_rwx_exec += 1;
+            max_rwx_exec = max_rwx_exec.max(rwx);
+        }
+        let rej = hd["rejected_insn_sites"]
+            .as_u64()
+            .or_else(|| r.result["counters"]["insn"]["scan"]["rejected_sites"].as_u64())
+            .unwrap_or(0);
+        if rej > 0 {
+            runs_with_rejected_insn += 1;
+        }
+        let full = hd["insn_table_full"]
+            .as_u64()
+            .or_else(|| r.result["counters"]["insn"]["scan"]["table_full"].as_u64())
+            .unwrap_or(0);
+        if full > 0 {
+            runs_with_insn_table_full += 1;
+        }
+        let counted = hd["rdpid_sites"]
+            .as_u64()
+            .or_else(|| hd["pacga_sites"].as_u64())
+            .unwrap_or(0);
+        if counted > 0 {
+            runs_with_counted_insn += 1;
+            max_counted_insn = max_counted_insn.max(counted);
+        }
+        let hro = hd["host_ro_opens"].as_u64().unwrap_or(0);
+        if hro > 0 {
+            runs_with_host_ro_opens += 1;
+            max_host_ro_opens = max_host_ro_opens.max(hro);
+        }
+        if r.result["refused"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            runs_with_refused += 1;
+        }
+        for chk in hd["suggested_checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+        {
+            if !suggested_checks.iter().any(|s| s == chk) {
+                suggested_checks.push(chk.to_string());
+            }
         }
     }
     let mut limits: BTreeMap<String, usize> = BTreeMap::new();
@@ -1801,7 +1937,50 @@ pub fn build(
         v["rewrite"] = json!({
             "runs": with_plans,
             "points": taken,
-            "images": planned.iter().map(|(p, k)| json!({"path": p, "planned": k})).collect::<Vec<_>>(),
+            "images": planned.iter().map(|(p, k)| json!({
+                "path": p,
+                "planned": k.ever_planned && !k.ever_unplanned,
+                "max_dark_bytes": k.max_dark_bytes,
+                "max_dark_pct": k.max_dark_pct,
+                "max_cpuid_unpatched": k.max_cpuid_unpatched,
+            })).collect::<Vec<_>>(),
+        });
+    }
+    if !runs.is_empty() {
+        let counted_key = if cfg!(target_arch = "aarch64") {
+            "max_pacga_sites"
+        } else {
+            "max_rdpid_sites"
+        };
+        let mut hd = json!({
+            "runs_with_cpuid_unpatched": runs_with_cpuid_unpatched,
+            "max_cpuid_unpatched": max_cpuid_unpatched,
+            "runs_with_unscanned_exec": runs_with_unscanned_exec,
+            "max_unscanned_exec": max_unscanned_exec,
+            "runs_with_rwx_exec": runs_with_rwx_exec,
+            "max_rwx_exec": max_rwx_exec,
+            "runs_with_rejected_insn": runs_with_rejected_insn,
+            "runs_with_insn_table_full": runs_with_insn_table_full,
+            "runs_with_counted_insn": runs_with_counted_insn,
+            "runs_with_host_ro_opens": runs_with_host_ro_opens,
+            "max_host_ro_opens": max_host_ro_opens,
+            "runs_with_refused": runs_with_refused,
+            "suggested_checks": suggested_checks,
+        });
+        hd[counted_key] = json!(max_counted_insn);
+        v["instrumentation"] = json!({
+            "scheduling": {
+                "runs_with_plans": with_plans,
+                "runs_with_unplanned_images": runs_with_unplanned_images,
+                "runs_with_unplanned_mappings": runs_with_unplanned_mappings,
+                "max_unplanned_mappings": max_unplanned_mappings,
+                "runs_with_dropped_plans": runs_with_dropped_plans,
+                "runs_with_restored_plans": runs_with_restored_plans,
+                "runs_with_dark_code": runs_with_dark_code,
+                "max_dark_bytes": max_dark_bytes,
+                "max_dark_pct": max_dark_pct,
+            },
+            "host_dependence": hd,
         });
     }
     // Runs with machines: their names, and what the scripted network did over them.
@@ -2450,12 +2629,22 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
             }
         ));
     }
-    // Load-time points are the default: their line only when a file went without a plan.
-    if let Some(w) = v.get("rewrite").filter(|w| {
+    // Load-time points are the default: their line when any seed had an unplanned file,
+    // unplanned mapping, dropped/restored plan, or notable dark code.
+    let inst_sc = &v["instrumentation"]["scheduling"];
+    let sweep_rewrite_notable = |w: &Value| {
         w["images"]
             .as_array()
             .is_some_and(|a| a.iter().any(|i| i["planned"] != true))
-    }) {
+            || inst_sc["runs_with_unplanned_mappings"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+            || inst_sc["runs_with_dropped_plans"].as_u64().unwrap_or(0) > 0
+            || inst_sc["runs_with_restored_plans"].as_u64().unwrap_or(0) > 0
+            || inst_sc["runs_with_dark_code"].as_u64().unwrap_or(0) > 0
+    };
+    if let Some(w) = v.get("rewrite").filter(|w| sweep_rewrite_notable(w)) {
         let images = w["images"].as_array().map_or(&[][..], |a| &a[..]);
         let planned = images.iter().filter(|i| i["planned"] == true).count();
         s.push_str(&format!(
@@ -2483,7 +2672,92 @@ fn render(v: &Value, finding_groups: usize, head: Option<&SweepHead>, again: &st
                 }
             ));
         }
+        let dark_runs = inst_sc["runs_with_dark_code"].as_u64().unwrap_or(0);
+        if dark_runs > 0 {
+            s.push_str(&format!(
+                "; unreached .text up to {:.1}% dark in {} of {} runs",
+                inst_sc["max_dark_pct"].as_f64().unwrap_or(0.0),
+                dark_runs,
+                n("runs")
+            ));
+        }
+        let unp_runs = inst_sc["runs_with_unplanned_mappings"]
+            .as_u64()
+            .unwrap_or(0);
+        if unp_runs > 0 {
+            s.push_str(&format!(
+                "; unpatched executable mappings in {unp_runs} of {} runs",
+                n("runs")
+            ));
+        }
         s.push('\n');
+    }
+    if let Some(hd) = v
+        .get("instrumentation")
+        .and_then(|i| i.get("host_dependence"))
+    {
+        let mut hparts: Vec<String> = vec![];
+        let cu_runs = hd["runs_with_cpuid_unpatched"].as_u64().unwrap_or(0);
+        if cu_runs > 0 {
+            hparts.push(format!(
+                "up to {} unpatched cpuid candidates (upper bound) in {cu_runs} of {} runs",
+                hd["max_cpuid_unpatched"].as_u64().unwrap_or(0),
+                n("runs")
+            ));
+        }
+        let un_runs = hd["runs_with_unscanned_exec"].as_u64().unwrap_or(0);
+        if un_runs > 0 {
+            hparts.push(format!(
+                "unscanned executable mappings (JIT/shared) in {un_runs} of {} runs",
+                n("runs")
+            ));
+        }
+        let rwx_runs = hd["runs_with_rwx_exec"].as_u64().unwrap_or(0);
+        if rwx_runs > 0 {
+            hparts.push(format!(
+                "RWX executable mappings in {rwx_runs} of {} runs",
+                n("runs")
+            ));
+        }
+        let rej_runs = hd["runs_with_rejected_insn"].as_u64().unwrap_or(0);
+        if rej_runs > 0 {
+            hparts.push(format!(
+                "rejected instruction-scanner sites in {rej_runs} of {} runs",
+                n("runs")
+            ));
+        }
+        let full_runs = hd["runs_with_insn_table_full"].as_u64().unwrap_or(0);
+        if full_runs > 0 {
+            hparts.push(format!(
+                "instruction patch table full in {full_runs} of {} runs",
+                n("runs")
+            ));
+        }
+        let cnt_runs = hd["runs_with_counted_insn"].as_u64().unwrap_or(0);
+        if cnt_runs > 0 {
+            let label = if cfg!(target_arch = "aarch64") {
+                "pacga"
+            } else {
+                "rdpid"
+            };
+            hparts.push(format!(
+                "unpatched {label} sites in {cnt_runs} of {} runs",
+                n("runs")
+            ));
+        }
+        if !hparts.is_empty() {
+            s.push_str(&format!("host-dependence: {}", hparts.join("; ")));
+            let checks: Vec<&str> = hd["suggested_checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str())
+                .collect();
+            if !checks.is_empty() {
+                s.push_str(&format!("; check: {}", checks.join(" or ")));
+            }
+            s.push('\n');
+        }
     }
     if let Some(w) = v.get("machines") {
         let names: Vec<&str> = w["names"]
@@ -3501,5 +3775,101 @@ mod tests {
             ),
             "{text_r}"
         );
+    }
+
+    #[test]
+    fn sweep_surfaces_single_seed_instrumentation_and_host_dependence_gaps() {
+        let mut r1 = run(1, json!({}), json!({}));
+        r1.result = json!({
+            "outcome": "ok",
+            "stop": "exit",
+            "rewrite": {
+                "points": 100,
+                "unplanned": 0,
+                "dropped": 0,
+                "restored": 0,
+                "images": [{
+                    "path": "/guest/app",
+                    "status": "planned",
+                    "text_bytes": 100_000,
+                    "dark_bytes": 1_000,
+                    "tainted_bytes": 0,
+                    "dark_pct": 1.0,
+                    "cpuid_unpatched": 0,
+                }]
+            },
+            "instrumentation": {
+                "scheduling": { "dark_bytes": 1_000, "dark_pct": 1.0 },
+                "host_dependence": {
+                    "cpuid_unpatched": 0,
+                    "unscanned_exec_mappings": 0,
+                    "rwx_exec_mappings": 0,
+                    "host_ro_opens": 2,
+                    "suggested_checks": [],
+                }
+            }
+        });
+        let mut r2 = run(2, json!({}), json!({}));
+        r2.result = json!({
+            "outcome": "ok",
+            "stop": "exit",
+            "rewrite": {
+                "points": 80,
+                "unplanned": 1,
+                "dropped": 0,
+                "restored": 0,
+                "images": [{
+                    "path": "/guest/app",
+                    "status": "planned",
+                    "text_bytes": 100_000,
+                    "dark_bytes": 40_000,
+                    "tainted_bytes": 0,
+                    "dark_pct": 40.0,
+                    "cpuid_unpatched": 2,
+                }]
+            },
+            "instrumentation": {
+                "scheduling": { "dark_bytes": 40_000, "dark_pct": 40.0 },
+                "host_dependence": {
+                    "cpuid_unpatched": 2,
+                    "unscanned_exec_mappings": 1,
+                    "rwx_exec_mappings": 1,
+                    "host_ro_opens": 3,
+                    "suggested_checks": ["patina verify --vary cpu", "patina verify --vary cpu,aslr"],
+                }
+            }
+        });
+        let runs = [r1, r2];
+        let (v, _) = build(&runs, &crate::config::SweepScope::default(), None, None, "");
+        assert_eq!(v["instrumentation"]["scheduling"]["runs_with_dark_code"], 1);
+        assert_eq!(
+            v["instrumentation"]["scheduling"]["runs_with_unplanned_mappings"],
+            1
+        );
+        assert_eq!(
+            v["instrumentation"]["host_dependence"]["runs_with_cpuid_unpatched"],
+            1
+        );
+        assert_eq!(
+            v["instrumentation"]["host_dependence"]["max_cpuid_unpatched"],
+            2
+        );
+        assert_eq!(
+            v["instrumentation"]["host_dependence"]["runs_with_unscanned_exec"],
+            1
+        );
+        assert_eq!(
+            v["instrumentation"]["host_dependence"]["runs_with_rwx_exec"],
+            1
+        );
+        let text = render(&v, 0, None, "");
+        assert!(text.contains("load-time points:"), "{text}");
+        assert!(text.contains("40.0% dark in 1 of 2 runs"), "{text}");
+        assert!(text.contains("host-dependence:"), "{text}");
+        assert!(
+            text.contains("up to 2 unpatched cpuid candidates (upper bound) in 1 of 2 runs"),
+            "{text}"
+        );
+        assert!(text.contains("patina verify --vary cpu"), "{text}");
     }
 }

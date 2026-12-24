@@ -3,8 +3,9 @@
 
 use crate::cli::Res;
 use crate::config::Opts;
-use crate::launch::{allowed_cpus, default_cpu, run_one};
+use crate::launch::{allowed_cpus, default_cpu, run_one, run_one_with_batch_worker, BatchWorker};
 use crate::outcome::{Classified, Outcome};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -185,6 +186,63 @@ fn env_restore(st: EnvState) {
     let _ = std::env::set_current_dir(&st.cwd);
 }
 
+/// `path`: vary host paths visible to the launcher (`cwd`, `HOME`, `TMPDIR`, `PATH`) on odd runs
+/// using a nested temporary directory, checking that no host path string leaks into the guest.
+struct PathState {
+    cwd: PathBuf,
+    home: Option<OsString>,
+    tmpdir: Option<OsString>,
+    path: Option<OsString>,
+    root: PathBuf,
+}
+
+fn path_perturb(out: &Path, k: usize) -> PathState {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let home = std::env::var_os("HOME");
+    let tmpdir = std::env::var_os("TMPDIR");
+    let path = std::env::var_os("PATH");
+    let root = out.join(".path-vary");
+    let deep = root.join(format!("nested/host-path-variation/run-{k}-dir"));
+    let _ = std::fs::create_dir_all(&deep);
+    unsafe {
+        std::env::set_var("HOME", &deep);
+        std::env::set_var("TMPDIR", &deep);
+        let mut new_path = OsString::from(&deep);
+        if let Some(p) = &path {
+            new_path.push(":");
+            new_path.push(p);
+        }
+        std::env::set_var("PATH", &new_path);
+    }
+    let _ = std::env::set_current_dir(&deep);
+    PathState {
+        cwd,
+        home,
+        tmpdir,
+        path,
+        root,
+    }
+}
+
+fn path_restore(st: PathState) {
+    let _ = std::env::set_current_dir(&st.cwd);
+    unsafe {
+        match st.home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match st.tmpdir {
+            Some(v) => std::env::set_var("TMPDIR", v),
+            None => std::env::remove_var("TMPDIR"),
+        }
+        match st.path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&st.root);
+}
+
 struct RunResult {
     oc: crate::result::RunEnd,
     stdout: Vec<u8>,
@@ -192,8 +250,17 @@ struct RunResult {
     dir: PathBuf,
 }
 
-fn one(o: &Opts, dir: PathBuf, cpu: usize, no_pers: bool) -> Res<RunResult> {
-    let (oc, _) = run_one(o, &dir, cpu, no_pers)?;
+fn one(
+    o: &Opts,
+    dir: PathBuf,
+    cpu: usize,
+    no_pers: bool,
+    bw: Option<&mut BatchWorker>,
+) -> Res<RunResult> {
+    let (oc, _) = match bw {
+        Some(w) => run_one_with_batch_worker(o, &dir, cpu, no_pers, None, w, None, true)?,
+        None => run_one(o, &dir, cpu, no_pers)?,
+    };
     // Every boot's output, in order.
     let bdirs = crate::durability::check::boots(&dir);
     let stdout: Vec<u8> = bdirs.iter().flat_map(|d| read(&d.join("stdout"))).collect();
@@ -219,6 +286,7 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
     let cpu_off = std::process::id() as usize % cpus.len();
     let vary = |k: &str| vary.iter().any(|v| v == k);
     let mut reference: Option<RunResult> = None;
+    let mut batch_worker: Option<BatchWorker> = None;
     let _load = if vary("load") {
         Some(Load::start())
     } else {
@@ -257,6 +325,11 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
         } else {
             None
         };
+        let path_state = if vary("path") && i % 2 == 1 {
+            Some(path_perturb(&out, i))
+        } else {
+            None
+        };
         let mut jobs = vec![];
         for j in 0..batch {
             let k = i + j;
@@ -268,37 +341,66 @@ pub fn verify(o: &Opts, out: &Path, runs: usize, vary: &[String]) -> Res<(Classi
                 base_cpu
             };
             let no_pers = vary("aslr") && k % 2 == 1;
-            jobs.push((k, cpu, no_pers, out.join(format!("run-{k}"))));
+            let use_zygote = vary("zygote") && k % 2 == 1;
+            jobs.push((k, cpu, no_pers, use_zygote, out.join(format!("run-{k}"))));
         }
-        let results: Vec<(usize, usize, bool, Res<RunResult>)> = if batch == 1 {
-            let (k, cpu, np, d) = jobs.pop().unwrap();
-            vec![(k, cpu, np, one(o, d, cpu, np))]
+        let results: Vec<(usize, usize, bool, bool, Res<RunResult>)> = if batch == 1 {
+            let (k, cpu, np, uz, d) = jobs.pop().unwrap();
+            let bw = uz.then(|| batch_worker.get_or_insert_with(BatchWorker::new));
+            vec![(k, cpu, np, uz, one(o, d, cpu, np, bw))]
         } else {
             std::thread::scope(|sc| {
                 let hs: Vec<_> = jobs
                     .into_iter()
-                    .map(|(k, cpu, np, d)| (k, cpu, np, sc.spawn(move || one(o, d, cpu, np))))
-                    .collect();
-                hs.into_iter()
-                    .map(|(k, cpu, np, h)| {
+                    .map(|(k, cpu, np, uz, d)| {
                         (
                             k,
                             cpu,
                             np,
+                            uz,
+                            sc.spawn(move || {
+                                let mut local_bw = uz.then(BatchWorker::new);
+                                one(o, d, cpu, np, local_bw.as_mut())
+                            }),
+                        )
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|(k, cpu, np, uz, h)| {
+                        (
+                            k,
+                            cpu,
+                            np,
+                            uz,
                             h.join().unwrap_or_else(|_| Err("run panicked".into())),
                         )
                     })
                     .collect()
             })
         };
+        let path_changed = path_state.is_some();
+        if let Some(st) = path_state {
+            path_restore(st);
+        }
         let env_changed = env_state.is_some();
         if let Some(st) = env_state {
             env_restore(st);
         }
-        for (k, cpu, no_pers, res) in results {
+        for (k, cpu, no_pers, use_zygote, res) in results {
             let rr = res?;
+            let mut extra = String::new();
+            if vary("zygote") {
+                extra.push_str(if use_zygote { " zygote" } else { " cold" });
+            }
+            if vary("path") {
+                extra.push_str(if path_changed {
+                    " path varied"
+                } else {
+                    " path base"
+                });
+            }
             println!(
-                "run {k}: cpu {cpu} aslr {} load {} env {} {} {} switches {}",
+                "run {k}: cpu {cpu} aslr {} load {} env {}{extra} {} {} switches {}",
                 if no_pers { "on" } else { "off" },
                 if vary("load") { "on" } else { "off" },
                 if env_changed { "changed" } else { "base" },

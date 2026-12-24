@@ -515,6 +515,14 @@ fn open(call: &mut dyn Call) -> i64 {
         }
         proc().clear_fd_meta(r);
         let work = path::is_work(s.dev());
+        if s.mode() & S_IFMT == S_IFREG
+            && path::mount_of(s.dev()).is_some_and(|m| m.class == path::MountClass::HostRo)
+        {
+            crate::state::ctl()
+                .insn
+                .host_ro_opens
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         let vk = vkey(s);
         proc().cache_fd_stat(r, s, work, vk);
     }

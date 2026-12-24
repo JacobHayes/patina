@@ -491,6 +491,11 @@ pub struct InsnCtl {
     pub reused_mappings: AtomicU64,
     /// Sites that could not be recorded because the side table was full (also rejected).
     pub table_full: AtomicU64,
+    /// Executable mappings created or changed with both `PROT_WRITE` and `PROT_EXEC` (RWX / JIT).
+    pub rwx_exec_mappings: AtomicU64,
+    /// Regular files opened on read-only host mounts (`/usr`, `--mount` without `:copy`):
+    /// passthrough host reads whose contents belong to the host filesystem.
+    pub host_ro_opens: AtomicU64,
 }
 
 /// Indexes of `InsnCtl::emulated`, and their names in `result.json`.

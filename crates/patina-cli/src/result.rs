@@ -522,6 +522,8 @@ pub struct InsnCounts {
     pub scanned_bytes: u64,
     pub reused_mappings: u64,
     pub table_full: u64,
+    pub rwx_exec_mappings: u64,
+    pub host_ro_opens: u64,
 }
 
 impl InsnCounts {
@@ -541,6 +543,8 @@ impl InsnCounts {
         o.scanned_bytes = c.scanned_bytes.load(Relaxed);
         o.reused_mappings = c.reused_mappings.load(Relaxed);
         o.table_full = c.table_full.load(Relaxed);
+        o.rwx_exec_mappings = c.rwx_exec_mappings.load(Relaxed);
+        o.host_ro_opens = c.host_ro_opens.load(Relaxed);
         o
     }
     pub fn add(&mut self, b: &InsnCounts) {
@@ -557,6 +561,8 @@ impl InsnCounts {
         self.scanned_bytes += b.scanned_bytes;
         self.reused_mappings += b.reused_mappings;
         self.table_full += b.table_full;
+        self.rwx_exec_mappings += b.rwx_exec_mappings;
+        self.host_ro_opens += b.host_ro_opens;
     }
     fn json(&self) -> Value {
         let em: serde_json::Map<String, Value> = proto::ctl::INSN_NAMES
@@ -580,6 +586,7 @@ impl InsnCounts {
                 "rejected_sites": self.rejected_sites,
                 counted: self.counted_sites,
                 "table_full": self.table_full,
+                "rwx_exec_mappings": self.rwx_exec_mappings,
             },
         })
     }
@@ -704,7 +711,128 @@ pub fn result_json(e: &RunEnd, c: &Classified) -> Value {
     if cfg!(target_arch = "aarch64") {
         r["labels"]["pacga_sites"] = json!(e.insn.counted_sites);
     }
+    r["instrumentation"] = instrumentation_json(e, &r);
     r
+}
+
+/// Minimum dark percentage and byte count for a planned image's unreached `.text` to be
+/// surfaced as a notable scheduling-coverage gap on stdout.
+pub const DARK_WARN_PCT: f64 = 25.0;
+pub const DARK_WARN_BYTES: u64 = 4096;
+
+/// Machine-readable instrumentation coverage and remaining host-dependence summary for
+/// `result.json` (`"instrumentation"`). Answers separately: where Patina could switch threads,
+/// what could still depend on the host (potential gaps, distinct from refused operations and
+/// observed divergences), and what level of verification was performed.
+pub fn instrumentation_json(e: &RunEnd, r: &Value) -> Value {
+    let pct = |a: u64, b: u64| {
+        if b == 0 {
+            0.0
+        } else {
+            (1000.0 * a as f64 / b as f64).round() / 10.0
+        }
+    };
+    let w = &r["rewrite"];
+    let images = w["images"].as_array().map_or(&[][..], |a| a.as_slice());
+    let mut planned_images: u64 = 0;
+    let mut unplanned_images: Vec<Value> = vec![];
+    let mut text_bytes: u64 = 0;
+    let mut dark_bytes: u64 = 0;
+    let mut tainted_bytes: u64 = 0;
+    let mut cpuid_patched: u64 = 0;
+    let mut cpuid_unpatched: u64 = 0;
+    let mut cpuid_unpatched_images: Vec<Value> = vec![];
+
+    for img in images {
+        let status = img["status"].as_str().unwrap_or("");
+        if status == "planned" {
+            planned_images += 1;
+            let tb = img["text_bytes"].as_u64().unwrap_or(0);
+            let db = img["dark_bytes"].as_u64().unwrap_or(0);
+            let tnb = img["tainted_bytes"].as_u64().unwrap_or(0);
+            let cp = img["cpuid_patched"].as_u64().unwrap_or(0);
+            let cu = img["cpuid_unpatched"].as_u64().unwrap_or(0);
+            text_bytes += tb;
+            dark_bytes += db;
+            tainted_bytes += tnb;
+            cpuid_patched += cp;
+            cpuid_unpatched += cu;
+            if cu > 0 {
+                cpuid_unpatched_images.push(json!({
+                    "path": img["path"],
+                    "cpuid_unpatched": cu,
+                    "dark_bytes": db + tnb,
+                    "dark_pct": img["dark_pct"],
+                }));
+            }
+        } else if status != "data" {
+            let mut u = json!({
+                "path": img["path"],
+                "status": status,
+            });
+            if let Some(why) = img["why"].as_str().filter(|s| !s.is_empty()) {
+                u["why"] = json!(why);
+            }
+            unplanned_images.push(u);
+        }
+    }
+
+    let total_dark = dark_bytes + tainted_bytes;
+    let rebuilt_images = e.compute.images.images.len() as u64;
+    let tsc_emulated = e.insn.emulated[0] + e.insn.emulated[1];
+    let counted_key = if cfg!(target_arch = "aarch64") {
+        "pacga_sites"
+    } else {
+        "rdpid_sites"
+    };
+
+    let mut suggested_checks: Vec<&'static str> = vec![];
+    if cpuid_unpatched > 0 || (cfg!(target_arch = "x86_64") && e.insn.counted_sites > 0) {
+        suggested_checks.push("patina verify --vary cpu");
+    }
+    if e.insn.unscanned_exec_mappings > 0 || e.insn.rwx_exec_mappings > 0 {
+        suggested_checks.push("patina verify --vary cpu,aslr");
+    }
+    if cfg!(target_arch = "aarch64") && e.insn.counted_sites > 0 {
+        suggested_checks.push("patina verify --vary repeat");
+    }
+
+    let mut host_dep = json!({
+        "tsc_trapped": true,
+        "tsc_emulated": tsc_emulated,
+        "cpuid_patched": cpuid_patched,
+        "cpuid_unpatched": cpuid_unpatched,
+        "cpuid_unpatched_images": cpuid_unpatched_images,
+        "unscanned_exec_mappings": e.insn.unscanned_exec_mappings,
+        "rwx_exec_mappings": e.insn.rwx_exec_mappings,
+        "rejected_insn_sites": e.insn.rejected_sites,
+        "insn_table_full": e.insn.table_full,
+        "host_ro_opens": e.insn.host_ro_opens,
+        "refused_count": e.refused.len(),
+        "suggested_checks": suggested_checks,
+    });
+    host_dep[counted_key] = json!(e.insn.counted_sites);
+
+    json!({
+        "scheduling": {
+            "mode": if e.rewrite.is_some() { "points" } else { "traps" },
+            "rebuilt_images": rebuilt_images,
+            "planned_images": planned_images,
+            "unplanned_images": unplanned_images,
+            "text_bytes": text_bytes,
+            "dark_bytes": total_dark,
+            "tainted_bytes": tainted_bytes,
+            "dark_pct": pct(total_dark, text_bytes),
+            "unplanned_mappings": w["unplanned"].as_u64().unwrap_or(0),
+            "dropped_plans": w["dropped"].as_u64().unwrap_or(0),
+            "restored_plans": w["restored"].as_u64().unwrap_or(0),
+            "fallback": "syscalls, spin hints, spin probes",
+        },
+        "host_dependence": host_dep,
+        "verification": {
+            "level": "run",
+        },
+    })
 }
 
 /// Did the run's operation-log self-check fail (`result.json`'s `self_check`)?
@@ -1015,10 +1143,14 @@ pub fn print_human(r: &Value, dir: &Path) {
         println!("{l}");
     }
     // Load-time points are the default: their line only when a file or mapping went without
-    // them (result.json's `rewrite` has the counts of every run).
+    // them, or left substantial dark code (result.json's `rewrite` and `instrumentation` have
+    // the counts of every run).
     if let Some(l) =
         rewrite_line(&r["rewrite"], &r["compute"]).filter(|_| rewrite_notable(&r["rewrite"]))
     {
+        println!("{l}");
+    }
+    if let Some(l) = host_dependence_line(r) {
         println!("{l}");
     }
     if let (Some(seq), Some(ns)) = (
@@ -1333,11 +1465,21 @@ pub fn machines_line(n: &Value) -> Option<String> {
 /// Whether a run's load-time points left something without them: a file without a plan, an
 /// executable mapping left unpatched, a plan dropped or put back in part, or an interpreter's
 /// line points taking over.
+/// Whether a planned image left substantial executable `.text` dark or tainted.
+pub fn image_dark_notable(i: &Value) -> bool {
+    if i["status"] != "planned" {
+        return false;
+    }
+    let dark = i["dark_bytes"].as_u64().unwrap_or(0) + i["tainted_bytes"].as_u64().unwrap_or(0);
+    let pct = i["dark_pct"].as_f64().unwrap_or(0.0);
+    pct >= DARK_WARN_PCT && dark >= DARK_WARN_BYTES
+}
+
 pub fn rewrite_notable(w: &Value) -> bool {
     let n = |k: &str| w[k].as_u64().unwrap_or(0);
     w["images"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|i| !image_covered(i)))
+        .is_some_and(|a| a.iter().any(|i| !image_covered(i) || image_dark_notable(i)))
         || ["unplanned", "dropped", "restored", "lines"]
             .iter()
             .any(|k| n(k) > 0)
@@ -1390,6 +1532,34 @@ pub fn rewrite_line(w: &Value, compute: &Value) -> Option<String> {
             s.push_str(&format!(" and {} more in result.json", none.len() - shown));
         }
     }
+    let dark_imgs: Vec<String> = images
+        .iter()
+        .filter(|i| image_dark_notable(i))
+        .map(|i| {
+            let name = i["path"].as_str().unwrap_or("");
+            let base = name.rsplit('/').next().unwrap_or(name);
+            let bytes =
+                i["dark_bytes"].as_u64().unwrap_or(0) + i["tainted_bytes"].as_u64().unwrap_or(0);
+            format!(
+                "{base} ({:.1}%, {} B dark)",
+                i["dark_pct"].as_f64().unwrap_or(0.0),
+                commas(bytes)
+            )
+        })
+        .collect();
+    if !dark_imgs.is_empty() {
+        let shown = dark_imgs.len().min(IMAGES_SHOWN);
+        s.push_str(&format!(
+            "; unreached .text (switching only at system calls/spin hints): {}",
+            dark_imgs[..shown].join(", ")
+        ));
+        if dark_imgs.len() > shown {
+            s.push_str(&format!(
+                " and {} more in result.json",
+                dark_imgs.len() - shown
+            ));
+        }
+    }
     if n("unplanned") > 0 {
         s.push_str(&format!(
             "; {} unpatched (JIT, shared or unplanned memory: no points there)",
@@ -1421,6 +1591,95 @@ pub fn rewrite_line(w: &Value, compute: &Value) -> Option<String> {
         ));
     }
     Some(s)
+}
+
+/// One concise line naming potential remaining host-dependence gaps observed in a run, or
+/// nothing when none were seen. Distinguishes uncertain byte-pattern upper bounds (such as
+/// `cpuid_unpatched`) from observed divergences and refused syscalls.
+pub fn host_dependence_line(r: &Value) -> Option<String> {
+    let hd = &r["instrumentation"]["host_dependence"];
+    if !hd.is_object() {
+        return None;
+    }
+    let n = |k: &str| hd[k].as_u64().unwrap_or(0);
+    let mut parts: Vec<String> = vec![];
+
+    let cu = n("cpuid_unpatched");
+    if cu > 0 {
+        let imgs: Vec<String> = hd["cpuid_unpatched_images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(IMAGES_SHOWN)
+            .map(|i| {
+                let p = i["path"].as_str().unwrap_or("");
+                let base = p.rsplit('/').next().unwrap_or(p);
+                format!(
+                    "{base} ({}, {:.1}% dark)",
+                    i["cpuid_unpatched"].as_u64().unwrap_or(0),
+                    i["dark_pct"].as_f64().unwrap_or(0.0)
+                )
+            })
+            .collect();
+        let detail = if imgs.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", imgs.join(", "))
+        };
+        parts.push(format!(
+            "{} (upper bound in dark/tainted code{detail})",
+            plural(cu, "unpatched cpuid candidate")
+        ));
+    }
+
+    let unscanned = n("unscanned_exec_mappings");
+    if unscanned > 0 {
+        parts.push(format!(
+            "{} (JIT/shared; host instructions unpatched there)",
+            plural(unscanned, "unscanned executable mapping")
+        ));
+    }
+
+    let rwx = n("rwx_exec_mappings");
+    if rwx > 0 {
+        parts.push(plural(rwx, "RWX executable mapping"));
+    }
+
+    let rej = n("rejected_insn_sites");
+    if rej > 0 {
+        parts.push(plural(rej, "rejected instruction-scanner site"));
+    }
+    let full = n("insn_table_full");
+    if full > 0 {
+        parts.push(format!(
+            "{} dropped (instruction patch table full)",
+            plural(full, "site")
+        ));
+    }
+    let rdpid = n("rdpid_sites");
+    if rdpid > 0 {
+        parts.push(plural(rdpid, "unpatched rdpid site"));
+    }
+    let pacga = n("pacga_sites");
+    if pacga > 0 {
+        parts.push(plural(pacga, "unpatched pacga site"));
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    let mut line = format!("host-dependence: {}", parts.join("; "));
+    let checks: Vec<&str> = hd["suggested_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if !checks.is_empty() {
+        line.push_str(&format!("; check: {}", checks.join(" or ")));
+    }
+    Some(line)
 }
 
 fn plural(n: u64, word: &str) -> String {
@@ -1757,5 +2016,111 @@ mod tests {
         assert_eq!(c.outcome, Outcome::Crash);
         assert_eq!(end.sdk.violations, 1);
         assert!(end.sdk.violation.is_some());
+    }
+
+    #[test]
+    fn instrumentation_surfaces_stripped_vs_unstripped_and_rwx_gaps() {
+        let ok = Verdict {
+            class: "ok".into(),
+            exit_status: Some(0),
+            signal: None,
+            detail: String::new(),
+        };
+        // Unstripped binary: low dark %, 0 unpatched cpuid, 0 unscanned/RWX -> clean CLI output.
+        let mut clean_end = stub_run_end(ok.clone(), SdkReport::default());
+        clean_end.insn.host_ro_opens = 4;
+        clean_end.insn.emulated[0] = 12;
+        clean_end.rewrite = Some(RewriteReport {
+            images: vec![json!({
+                "path": "/guest/symbols",
+                "status": "planned",
+                "text_bytes": 100_000,
+                "dark_bytes": 2_000,
+                "tainted_bytes": 0,
+                "dark_pct": 2.0,
+                "cpuid_patched": 3,
+                "cpuid_unpatched": 0,
+            })],
+            plans: [0; proto::ctl::PLAN_FIELDS],
+            walk: 64,
+        });
+        let clean_r = result_json(&clean_end, &classified(&clean_end));
+        assert_eq!(
+            clean_r["instrumentation"]["scheduling"]["dark_bytes"],
+            2_000
+        );
+        assert_eq!(clean_r["instrumentation"]["scheduling"]["dark_pct"], 2.0);
+        assert_eq!(
+            clean_r["instrumentation"]["host_dependence"]["tsc_trapped"],
+            true
+        );
+        assert_eq!(
+            clean_r["instrumentation"]["host_dependence"]["tsc_emulated"],
+            12
+        );
+        assert_eq!(
+            clean_r["instrumentation"]["host_dependence"]["cpuid_unpatched"],
+            0
+        );
+        assert_eq!(
+            clean_r["instrumentation"]["host_dependence"]["host_ro_opens"],
+            4
+        );
+        assert_eq!(clean_r["instrumentation"]["verification"]["level"], "run");
+        assert!(!rewrite_notable(&clean_r["rewrite"]));
+        assert!(host_dependence_line(&clean_r).is_none());
+
+        // Stripped binary (#29 acceptance case): high dark %, 3 unpatched cpuid candidates,
+        // plus an unscanned RWX/JIT mapping -> surfaced in JSON and CLI with targeted checks.
+        let mut gap_end = stub_run_end(ok, SdkReport::default());
+        gap_end.insn.unscanned_exec_mappings = 1;
+        gap_end.insn.rwx_exec_mappings = 1;
+        gap_end.refused = vec!["io_uring_setup".into()];
+        gap_end.rewrite = Some(RewriteReport {
+            images: vec![json!({
+                "path": "/guest/stripped",
+                "status": "planned",
+                "text_bytes": 100_000,
+                "dark_bytes": 52_000,
+                "tainted_bytes": 100,
+                "dark_pct": 52.1,
+                "cpuid_patched": 0,
+                "cpuid_unpatched": 3,
+            })],
+            plans: [0; proto::ctl::PLAN_FIELDS],
+            walk: 64,
+        });
+        let gap_r = result_json(&gap_end, &classified(&gap_end));
+        assert_eq!(gap_r["instrumentation"]["scheduling"]["dark_bytes"], 52_100);
+        assert_eq!(gap_r["instrumentation"]["scheduling"]["tainted_bytes"], 100);
+        assert_eq!(
+            gap_r["instrumentation"]["host_dependence"]["cpuid_unpatched"],
+            3
+        );
+        assert_eq!(
+            gap_r["instrumentation"]["host_dependence"]["refused_count"],
+            1
+        );
+        assert!(rewrite_notable(&gap_r["rewrite"]));
+        let rw_line = rewrite_line(&gap_r["rewrite"], &gap_r["compute"]).unwrap();
+        assert!(
+            rw_line.contains("stripped (52.1%, 52,100 B dark)"),
+            "{rw_line}"
+        );
+        let hd_line = host_dependence_line(&gap_r).unwrap();
+        assert!(
+            hd_line.contains("3 unpatched cpuid candidates"),
+            "{hd_line}"
+        );
+        assert!(
+            hd_line.contains("1 unscanned executable mapping"),
+            "{hd_line}"
+        );
+        assert!(hd_line.contains("1 RWX executable mapping"), "{hd_line}");
+        assert!(hd_line.contains("patina verify --vary cpu"), "{hd_line}");
+        assert!(
+            hd_line.contains("patina verify --vary cpu,aslr"),
+            "{hd_line}"
+        );
     }
 }

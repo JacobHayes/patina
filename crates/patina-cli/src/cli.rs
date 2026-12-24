@@ -574,7 +574,7 @@ pub const FLAGS: &[Flag] = &[
         "--vary",
         "LIST",
         "cpu,load,aslr,sandbox,repeat",
-        "varied; also parallel,env,time",
+        "+parallel,env,time,zygote,path",
         &[Cmd::Verify],
     ),
     flag(

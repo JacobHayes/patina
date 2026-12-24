@@ -86,6 +86,8 @@ struct ZygoteDeltas {
     insn_scanned_bytes: u64,
     insn_reused_mappings: u64,
     insn_table_full: u64,
+    insn_rwx_exec: u64,
+    insn_host_ro_opens: u64,
     /// Pointer in `RT_PRIV` holding `sdk_nsites` copied `Site` records (0 if none).
     sdk_sites_ptr: u64,
     sdk_nsites: usize,
@@ -176,6 +178,8 @@ impl ZygoteDeltas {
             insn_scanned_bytes: c.insn.scanned_bytes.load(Relaxed),
             insn_reused_mappings: c.insn.reused_mappings.load(Relaxed),
             insn_table_full: c.insn.table_full.load(Relaxed),
+            insn_rwx_exec: c.insn.rwx_exec_mappings.load(Relaxed),
+            insn_host_ro_opens: c.insn.host_ro_opens.load(Relaxed),
             sdk_sites_ptr,
             sdk_nsites,
             scan_tab_ptr,
@@ -206,6 +210,8 @@ impl ZygoteDeltas {
         add(&c.insn.scanned_bytes, self.insn_scanned_bytes);
         add(&c.insn.reused_mappings, self.insn_reused_mappings);
         add(&c.insn.table_full, self.insn_table_full);
+        add(&c.insn.rwx_exec_mappings, self.insn_rwx_exec);
+        add(&c.insn.host_ro_opens, self.insn_host_ro_opens);
 
         if self.sdk_sites_ptr != 0 && self.sdk_nsites > 0 {
             let sites = unsafe {

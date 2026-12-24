@@ -86,7 +86,8 @@ debug` to freeze the world at the exact failing assertion instead of at exit.
 `nondeterministic` and the first differing record, which is a Patina bug unless the host's files
 changed. It refuses a rebuilt program and a run of another Patina build. `patina verify` runs one
 seed several times, moving it across CPUs, under load, with address randomization and in another
-sandbox, and checks the runs are identical:
+sandbox, and checks the runs are identical (`--vary` also accepts `parallel`, `env`, `time`,
+`zygote` for cold vs post-loader zygote runs, and `path` for host path variation):
 
 <!-- transcript verify
 dir: /tmp/acklog

@@ -1505,8 +1505,12 @@ impl ImageReport {
         }
         if self.status == "planned" {
             let text = self.get("text-bytes");
+            let dark = self.get("dark-bytes");
+            let tainted = self.get("tainted-bytes");
             v["text_bytes"] = text.into();
-            v["dark_pct"] = pct(self.get("dark-bytes") + self.get("tainted-bytes"), text).into();
+            v["dark_bytes"] = dark.into();
+            v["tainted_bytes"] = tainted.into();
+            v["dark_pct"] = pct(dark + tainted, text).into();
             v["sites"] = found.into();
             v["patches"] = self.get("patches").into();
             v["covered_pct"] = pct(covered, found).into();

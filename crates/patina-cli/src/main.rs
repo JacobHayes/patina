@@ -261,15 +261,14 @@ fn verify(a: &Args) -> Result<ExitCode, Fail> {
     let v = a.last("--vary").unwrap_or("cpu,load,aslr,sandbox,repeat");
     for k in v.split(',').filter(|k| !k.is_empty()) {
         match k {
-            "cpu" | "aslr" | "sandbox" | "load" | "repeat" | "parallel" | "env" | "time" => {
-                vary.push(k.to_string())
-            }
+            "cpu" | "aslr" | "sandbox" | "load" | "repeat" | "parallel" | "env" | "time"
+            | "zygote" | "path" => vary.push(k.to_string()),
             _ => return Err(error(format!("--vary: unknown variant {k}"))),
         }
     }
     let (c, code) = verify::verify(&o, &out, runs, &vary).map_err(internal)?;
     if a.json() {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "schema": result::RESULT_SCHEMA,
             "outcome": c.outcome.name(),
             "stop": c.stop,
@@ -277,8 +276,20 @@ fn verify(a: &Args) -> Result<ExitCode, Fail> {
             "exit": c.outcome.exit(),
             "seed": cfg.seed,
             "runs": runs,
+            "varied": vary,
             "dir": out,
         });
+        if let Ok(r0) = result::read_json(&out.join("run-0").join("result.json")) {
+            if let Some(mut inst) = r0.get("instrumentation").cloned() {
+                inst["verification"] = serde_json::json!({
+                    "level": "verify",
+                    "runs": runs,
+                    "varied": vary,
+                    "matched": c.outcome != Outcome::Nondeterministic,
+                });
+                v["instrumentation"] = inst;
+            }
+        }
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
         println!("{} ({}): {}", c.outcome.name(), c.stop, c.message);
