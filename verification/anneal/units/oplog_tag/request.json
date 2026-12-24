@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../../crates/patina-proto/src",
+    "crate_root": "lib.rs",
+    "crate_name": "proto",
+    "overflow_checks": true,
+    "edition": "2021",
+    "target": "x86_64-unknown-linux-gnu",
+    "source_files": [
+      "abi.rs",
+      "compute.rs",
+      "ctl.rs",
+      "draw.rs",
+      "exec.rs",
+      "faults.rs",
+      "guest_profile.rs",
+      "hwcap.rs",
+      "insn/aarch64.rs",
+      "insn/mod.rs",
+      "insn/x86_64.rs",
+      "layout.rs",
+      "lib.rs",
+      "machine.rs",
+      "nr/aarch64.rs",
+      "nr/aarch64_table.rs",
+      "nr/mod.rs",
+      "nr/x86_64.rs",
+      "oplog.rs",
+      "plan.rs",
+      "profile.rs",
+      "rec.rs",
+      "sdk.rs",
+      "sigrec.rs",
+      "spin.rs",
+      "spin/tests.rs",
+      "step.rs",
+      "step/tests.rs",
+      "swap.rs",
+      "table/cmds.rs",
+      "table/fd.rs",
+      "table/fs.rs",
+      "table/mem.rs",
+      "table/misc.rs",
+      "table/mod.rs",
+      "table/nargs.rs",
+      "table/net.rs",
+      "table/proc.rs",
+      "table/sched.rs",
+      "table/sig.rs",
+      "table/time.rs",
+      "vfs.rs",
+      "wire.rs",
+      "zygote.rs"
+    ]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "oplog::tag_kind",
+      "oplog::kind_machine",
+      "oplog::machine_key"
+    ]
+  },
+  "proof": {
+    "source_root": "../..",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "units/oplog_tag/Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "PatinaStepLemmas",
+        "path": "PatinaStepLemmas.lean",
+        "role": "proof"
+      },
+      {
+        "module": "Proof",
+        "path": "units/oplog_tag/Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

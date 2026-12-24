@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "units": [
+    {
+      "id": "wire_syn_retry",
+      "request": "units/wire_syn_retry/request.json"
+    },
+    {
+      "id": "compute_budget",
+      "request": "units/compute_budget/request.json"
+    },
+    {
+      "id": "compute_arm",
+      "request": "units/compute_arm/request.json"
+    },
+    {
+      "id": "plan_shown",
+      "request": "units/plan_shown/request.json"
+    },
+    {
+      "id": "plan_shown_a64",
+      "request": "units/plan_shown_a64/request.json"
+    },
+    {
+      "id": "oplog_tag",
+      "request": "units/oplog_tag/request.json"
+    },
+    {
+      "id": "wire_inj_link",
+      "request": "units/wire_inj_link/request.json"
+    },
+    {
+      "id": "step_exclusive",
+      "request": "units/step_exclusive/request.json"
+    }
+  ]
+}
