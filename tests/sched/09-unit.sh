@@ -4,5 +4,5 @@
 #@ tier=quick budget=30 slots=1.5
 . "$(dirname "$0")/lib.inc"
 cd "$HERE/../.."
-cargo test --release --quiet --lib --bins --tests -p patina-proto -p patina-cli -p patina-dst 2>&1
+PATINA_BIN="$PATINA" cargo test --release --quiet --lib --bins --tests -p patina-proto -p patina-cli -p patina-dst -p patina-batch-proto -p ephyra-patina 2>&1
 cargo test --release --quiet --lib --tests -p patina-dst --features enforce 2>&1

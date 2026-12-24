@@ -143,7 +143,7 @@ else
     esac
 fi
 if [ "$need_unit" = 1 ]; then
-    cargo test --release --quiet --no-run -p patina-proto -p patina-cli --message-format=json-render-diagnostics >"$msgs" ||
+    cargo test --release --quiet --no-run -p patina-proto -p patina-cli -p patina-dst -p patina-batch-proto -p ephyra-patina --message-format=json-render-diagnostics >"$msgs" ||
         { echo "check: the patina build failed; no script was run" >&2; exit 1; }
 else
     cargo build --release --quiet -p patina-cli --message-format=json-render-diagnostics >"$msgs" ||

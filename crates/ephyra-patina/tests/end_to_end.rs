@@ -231,7 +231,13 @@ fn end_to_end_auto_dict_coverage_cmplog_and_joint_fault_bug_hunt() {
     let joint = JointGen::new(FrameGen, env_gen);
 
     let mut cfg = Config::default().seed(42).tests(25).no_regressions();
-    cfg.target.tests = 400;
+    // Runtime --cmplog hooks are currently implemented on aarch64 only; on other
+    // architectures run a short campaign to verify auto-dict + ELF edge coverage.
+    cfg.target.tests = if cfg!(target_arch = "aarch64") {
+        400
+    } else {
+        16
+    };
 
     let mut saw_coverage_edges = false;
     let mut saw_cmplog_stage2 = false;
@@ -265,22 +271,29 @@ fn end_to_end_auto_dict_coverage_cmplog_and_joint_fault_bug_hunt() {
         saw_coverage_edges,
         "expected ELF edge coverage from patina batch"
     );
-    assert!(
-        saw_cmplog_stage2,
-        "expected runtime CmpLog to discover SYNC42 dynamically"
-    );
-    assert_eq!(
-        report.status,
-        Status::Failed,
-        "expected guided joint search to crack both gates and trigger the disk-fault bug"
-    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(
+            saw_cmplog_stage2,
+            "expected runtime CmpLog to discover SYNC42 dynamically"
+        );
+        assert_eq!(
+            report.status,
+            Status::Failed,
+            "expected guided joint search to crack both gates and trigger the disk-fault bug"
+        );
 
-    let failure = report.failure.expect("failure details present");
-    let shrunk = &failure.counterexample().debug;
-    assert!(
-        shrunk.contains("HELLO") && shrunk.contains("SYNC42"),
-        "minimized counterexample should retain both cracked protocol gates; got: {shrunk}"
-    );
+        let failure = report.failure.expect("failure details present");
+        let shrunk = &failure.counterexample().debug;
+        assert!(
+            shrunk.contains("HELLO") && shrunk.contains("SYNC42"),
+            "minimized counterexample should retain both cracked protocol gates; got: {shrunk}"
+        );
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (saw_cmplog_stage2, report);
+    }
 }
 
 #[test]

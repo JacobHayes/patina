@@ -553,15 +553,51 @@ pub struct PatinaEnv {
 
 impl PatinaEnv {
     /// Convert this environment + workload CLI `args` into a `BatchRequest`.
+    ///
+    /// Valid entries are normalized (e.g., millisecond range keys formatted as `A..B`,
+    /// `net-chunk-max=0` omitted, domains clamped). Unknown/misspelled fault classes,
+    /// unknown/non-scalar fault keys, and invalid buggify labels are passed through rather
+    /// than silently dropped so `patina batch` fails closed on misconfigured manual inputs.
     pub fn to_batch_request(&self, args: Vec<String>) -> BatchRequest {
+        let mut invalid_classes: Vec<String> = Vec::new();
+        for entry in &self.fault_classes {
+            for tok in expand_fault_class_entry(entry) {
+                let cls = base_class_name(&tok);
+                if !VALID_FAULT_CLASSES.contains(&cls) && !invalid_classes.contains(&tok) {
+                    invalid_classes.push(tok);
+                }
+            }
+        }
+        let invalid_faults: Vec<String> = self
+            .fault_rates
+            .iter()
+            .filter(|(k, _)| lookup_fault_key(k).is_none())
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let invalid_buggify: Vec<(String, u32)> = self
+            .buggify
+            .iter()
+            .filter(|(label, _)| !is_valid_buggify_label(label))
+            .map(|(label, &v)| (label.clone(), v))
+            .collect();
+
         let mut normalized = self.clone();
         normalize_env(&mut normalized, None, None, None);
 
-        let faults = normalized
+        let mut fault_classes = normalized.fault_classes;
+        fault_classes.extend(invalid_classes);
+
+        let mut faults: Vec<String> = normalized
             .fault_rates
             .iter()
             .filter_map(|(k, &v)| format_fault_setting(k, v))
             .collect();
+        faults.extend(invalid_faults);
+
+        let mut buggify = normalized.buggify;
+        for (label, v) in invalid_buggify {
+            buggify.insert(label, v);
+        }
 
         BatchRequest {
             id: None,
@@ -569,9 +605,9 @@ impl PatinaEnv {
             args,
             out: None,
             coverage: None,
-            fault_classes: normalized.fault_classes,
+            fault_classes,
             faults,
-            buggify: normalized.buggify,
+            buggify,
             lean_log: normalized.lean_log,
             no_mark_virgin: false,
         }
@@ -1360,14 +1396,19 @@ mod tests {
 
         let env = PatinaEnv {
             env_seed: 0,
-            fault_classes: vec!["crash@a".into(), "kill@b".into(), "crash,kill".into()],
+            fault_classes: vec![
+                "crash@a".into(),
+                "kill@b".into(),
+                "crash,kill".into(),
+                "dsk".into(),
+            ],
             fault_rates: rates,
             buggify,
             lean_log: Some(true),
         };
         let req = env.to_batch_request(vec!["arg".into()]);
         assert_eq!(req.seed, Some(0));
-        assert_eq!(req.fault_classes, vec!["crash@a", "crash"]);
+        assert_eq!(req.fault_classes, vec!["crash@a", "crash", "dsk"]);
         assert!(req.faults.contains(&"net-delay-ms=0..0".to_string()));
         assert!(req.faults.contains(&"down-ms=0..1".to_string()));
         assert!(req.faults.contains(&"pause-ms=1..1".to_string()));
@@ -1380,7 +1421,7 @@ mod tests {
         assert!(req.faults.contains(&"fs-error-permille=1000".to_string()));
         assert!(req.faults.contains(&"crash-permille=50".to_string()));
         assert!(!req.faults.iter().any(|f| f.starts_with("crash-at=")));
-        assert!(!req.faults.iter().any(|f| f.starts_with("unknown-key=")));
+        assert!(req.faults.contains(&"unknown-key=99".to_string()));
         assert_eq!(req.buggify.get("label-a"), Some(&1000));
     }
 
@@ -1558,11 +1599,19 @@ mod tests {
             buggify,
             lean_log: None,
         };
+        // `normalize_env` (used by `PatinaEnvGen`) filters invalid labels and caps at 32 points.
+        let mut norm = env.clone();
+        normalize_env(&mut norm, None, None, None);
+        assert!(norm.fault_rates.is_empty());
+        assert!(!norm.buggify.contains_key(""));
+        assert!(!norm.buggify.contains_key("bad=label"));
+        assert_eq!(norm.buggify.len(), MAX_BUGGIFY_POINTS);
+
+        // `to_batch_request` passes invalid manual labels through so `patina batch` fails closed.
         let req = env.to_batch_request(vec![]);
-        assert!(req.faults.is_empty());
-        assert!(!req.buggify.contains_key(""));
-        assert!(!req.buggify.contains_key("bad=label"));
-        assert_eq!(req.buggify.len(), MAX_BUGGIFY_POINTS);
+        assert!(req.faults.contains(&"buggify:a=b=10".to_string()));
+        assert!(req.buggify.contains_key(""));
+        assert!(req.buggify.contains_key("bad=label"));
     }
 
     #[test]

@@ -55,7 +55,7 @@ dependencies = [
 [[package]]
 name = "ephyra"
 version = "0.0.1"
-source = "git+https://github.com/JacobHayes/ephyra?branch=feat%2Fpatina-integration#94d583ec5051e31b4075ebd987abb1f841cbf9d6"
+source = "git+https://github.com/JacobHayes/ephyra?rev=94d583ec5051e31b4075ebd987abb1f841cbf9d6#94d583ec5051e31b4075ebd987abb1f841cbf9d6"
 dependencies = [
  "ephyra-macros",
  "rand_chacha",
@@ -68,7 +68,7 @@ dependencies = [
 [[package]]
 name = "ephyra-macros"
 version = "0.0.1"
-source = "git+https://github.com/JacobHayes/ephyra?branch=feat%2Fpatina-integration#94d583ec5051e31b4075ebd987abb1f841cbf9d6"
+source = "git+https://github.com/JacobHayes/ephyra?rev=94d583ec5051e31b4075ebd987abb1f841cbf9d6#94d583ec5051e31b4075ebd987abb1f841cbf9d6"
 dependencies = [
  "proc-macro2",
  "quote",

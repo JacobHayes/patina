@@ -8,7 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-ephyra = { git = "https://github.com/JacobHayes/ephyra", branch = "feat/patina-integration" }
+ephyra = { git = "https://github.com/JacobHayes/ephyra", rev = "94d583ec5051e31b4075ebd987abb1f841cbf9d6" }
 patina-batch-proto = { path = "../patina-batch-proto" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

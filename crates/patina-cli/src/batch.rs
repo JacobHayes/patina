@@ -167,11 +167,6 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     let t0 = crate::profile::stamp();
     let cfg = crate::config::resolve(a).map_err(error)?;
     let default_cov_mode = resolve_coverage_mode(a).map_err(error)?;
-    if a.has("--shared-virgin") && a.has("--no-shared-virgin") {
-        return Err(error(
-            "--shared-virgin and --no-shared-virgin cannot be combined".into(),
-        ));
-    }
     let ipc_endpoint = resolve_ipc_endpoint(a).map_err(error)?;
     let wire_format = resolve_wire_format(a).map_err(error)?;
     let base_opts = Arc::new(cfg.opts().map_err(error)?);

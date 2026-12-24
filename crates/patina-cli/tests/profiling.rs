@@ -508,8 +508,8 @@ fn profiling_suite_end_to_end() {
         nosv_emitted += v["coverage"]["edge_hashes"].as_array().unwrap().len();
     }
     assert!(
-        nosv_emitted >= expected_unique,
-        "--no-shared-virgin must still report at least one copy of all unique edges"
+        nosv_emitted > expected_unique,
+        "--no-shared-virgin must opt out of cross-worker dedup (got {nosv_emitted} vs {expected_unique})"
     );
 
     // ------------------------------------------------------------------------

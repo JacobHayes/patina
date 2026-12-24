@@ -156,7 +156,7 @@ impl PatinaDriver {
     pub fn spawn(cfg: BatchPoolConfig) -> io::Result<Self> {
         let base_config = BaseFaultConfig::from_batch_args(&cfg.batch_args);
         let mut pool = BatchPool::spawn(&cfg)?;
-        let dictionary = pool.fetch_dict().unwrap_or_default();
+        let dictionary = pool.fetch_dict()?;
         Ok(Self {
             pool,
             weights: FeedbackWeights::default(),
@@ -166,14 +166,14 @@ impl PatinaDriver {
     }
 
     /// Wrap an already-connected [`BatchPool`] and fetch its static auto-dictionary tokens.
-    pub fn from_pool(mut pool: BatchPool) -> Self {
-        let dictionary = pool.fetch_dict().unwrap_or_default();
-        Self {
+    pub fn from_pool(mut pool: BatchPool) -> io::Result<Self> {
+        let dictionary = pool.fetch_dict()?;
+        Ok(Self {
             pool,
             weights: FeedbackWeights::default(),
             dictionary,
             base_config: None,
-        }
+        })
     }
 
     /// Base fault configuration parsed from `BatchPoolConfig::batch_args`, if spawned via
@@ -601,7 +601,7 @@ mod tests {
         });
 
         let pool = BatchPool::connect_unix(&sock, WireFormat::Binary).unwrap();
-        let mut driver = PatinaDriver::from_pool(pool);
+        let mut driver = PatinaDriver::from_pool(pool).expect("from_pool");
         assert_eq!(driver.dictionary(), &[b"MAGIC".to_vec(), b"TOKEN".to_vec()]);
 
         // Generator that pulls a token from the attached auto-dictionary via Source::token().
@@ -715,7 +715,7 @@ mod tests {
         });
 
         let pool = BatchPool::connect_unix(&sock, WireFormat::Binary).unwrap();
-        let mut driver = PatinaDriver::from_pool(pool);
+        let mut driver = PatinaDriver::from_pool(pool).expect("from_pool");
         assert!(driver.dictionary().is_empty());
 
         let w_gen = |g: &mut Source| -> String {
@@ -753,16 +753,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn live_patina_batch_binary_stdio_and_unix_when_patina_bin_set() {
-        let Ok(bin) = std::env::var("PATINA_BIN") else {
-            return;
-        };
+    fn live_patina_batch_binary_stdio_and_unix() {
         use patina_batch_proto::WireFormat;
         use std::path::PathBuf;
 
+        let bin = if let Ok(p) = std::env::var("PATINA_BIN") {
+            PathBuf::from(p)
+        } else {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let release = root.join("target/release/patina");
+            let debug = root.join("target/debug/patina");
+            if release.exists() {
+                release
+            } else if debug.exists() {
+                debug
+            } else {
+                panic!("patina binary not found; set PATINA_BIN or build patina-cli first");
+            }
+        };
+
         // 1. Binary stdio with --coverage=new, --lean-log, --sdk-always=record + fetch_dict + per-request overrides.
         let cfg_stdio = BatchPoolConfig {
-            patina_bin: PathBuf::from(&bin),
+            patina_bin: bin.clone(),
             jobs: 2,
             format: WireFormat::Binary,
             unix_socket: None,
@@ -811,7 +828,7 @@ mod tests {
                 .as_nanos()
         ));
         let cfg_unix = BatchPoolConfig {
-            patina_bin: PathBuf::from(&bin),
+            patina_bin: bin.clone(),
             jobs: 1,
             format: WireFormat::Binary,
             unix_socket: Some(sock.clone()),
@@ -844,7 +861,7 @@ mod tests {
 
         // 3. `-j 4 --shared-virgin` (shared virgin map): cross-worker dedup + `no_mark_virgin: true`.
         let cfg_sv = BatchPoolConfig {
-            patina_bin: PathBuf::from(&bin),
+            patina_bin: bin,
             jobs: 4,
             format: WireFormat::Binary,
             unix_socket: None,
@@ -961,7 +978,7 @@ mod tests {
         });
 
         let pool = BatchPool::connect_unix(&sock, WireFormat::Binary).unwrap();
-        let mut driver = PatinaDriver::from_pool(pool);
+        let mut driver = PatinaDriver::from_pool(pool).expect("from_pool");
         let joint = JointGen::new(
             gens::int(0u8..=10),
             PatinaEnvSpec::default().with_fault_class("disk").into_gen(),

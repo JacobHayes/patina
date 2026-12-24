@@ -12,7 +12,7 @@ Ephyra-to-Patina bridge for coverage-guided, fault-aware joint workload and envi
   - ELF edge coverage (`--coverage=new`) -> `Lane::Code` (`DOMAIN_CODE`)
   - Patina SDK sites/failures, injected-fault keys, and preemption interleaving keys -> `Lane::Frontier` (`DOMAIN_SDK_SITE`, `DOMAIN_SDK_FAIL`, `DOMAIN_FAULT_KEY`, `DOMAIN_INTERLEAVING_KEY`)
 - **Static auto-dictionary + live runtime CmpLog feedback** — attaches Patina's static ELF auto-dictionary tokens (`BatchPool::fetch_dict`) to Ephyra's `Config` before run #1, and ingests runtime comparison operands (`--cmplog` -> `resp.cmplog_tokens`) live via `Run::add_dictionary_tokens` so runtime-derived tokens immediately flow into `Source::token()`.
-- **Parallel workers with `--shared-virgin`** — `BatchPoolConfig { jobs: N, shared_virgin: true, .. }` shares a single atomic virgin map across `-j N` workers so each novel ELF edge is reported once across the entire pool, while `BatchRequest::no_mark_virgin` allows read-only probing.
+- **Parallel workers with `--shared-virgin`** — `BatchPoolConfig { jobs: N, shared_virgin: true, .. }` (default `true`) shares a single atomic virgin map across `-j N` workers so each novel ELF edge is reported once across the entire pool, while `BatchRequest::no_mark_virgin` allows read-only probing (`run_batch` fans out across `-j N` workers; `check_joint` evaluates one candidate at a time).
 
 ## Quickstart
 
