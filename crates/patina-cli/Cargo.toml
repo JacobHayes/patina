@@ -28,6 +28,9 @@ sha2 = "0.11.1"
 ruzstd = "0.9.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4.46", default-features = false }
+# DWARF `.debug_line` / `DW_AT_comp_dir` decoding for `patina inspect coverage`
+# (pure Rust, static-release friendly).
+gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
 
 # The load-time rewriter (`patina __rewrite`, src/rewrite/): x86_64 only, host side only. Decoding
 # and the instruction facts it needs (flow control, flags read and written); no encoder,

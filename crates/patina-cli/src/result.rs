@@ -79,12 +79,28 @@ pub struct RunEnd {
     pub coverage: Option<CoverageReport>,
 }
 
-/// Black-box ELF edge-coverage summary collected from the 64 KiB bitmap (`--coverage`).
+/// Per-image relative coverage breakdown (`sites_hit / instrumented_sites`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageCoverageReport {
+    pub path: String,
+    pub sha256: String,
+    pub instrumented_sites: u64,
+    pub sites_hit: u64,
+    pub instrumented_edges: u64,
+    pub edges_hit: u64,
+}
+
+/// Black-box ELF edge-coverage summary collected from the 1 MiB bitmap (`--coverage`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoverageReport {
     pub edges_hit: u64,
     pub total_hits: u64,
     pub edge_hashes: Vec<u64>,
+    pub instrumented_sites: u64,
+    pub sites_hit: u64,
+    pub instrumented_edges: u64,
+    pub slot_collisions: u64,
+    pub images: Vec<ImageCoverageReport>,
 }
 
 /// `result.json`'s `ready`: each machine (main first) and the virtual time, in ms as the
@@ -675,11 +691,43 @@ pub fn result_json(e: &RunEnd, c: &Classified) -> Value {
         r["settle"] = json!({"seq": seq, "vclock_ns": ns});
     }
     if let Some(cov) = &e.coverage {
-        r["coverage"] = json!({
+        let pct = |hit: u64, total: u64| -> f64 {
+            if total == 0 {
+                0.0
+            } else {
+                ((hit as f64 / total as f64) * 10_000.0).round() / 100.0
+            }
+        };
+        let mut cov_obj = json!({
             "edges_hit": cov.edges_hit,
             "total_hits": cov.total_hits,
             "edge_hashes": cov.edge_hashes,
+            "map_size": proto::plan::COVERAGE_SIZE,
+            "instrumented_sites": cov.instrumented_sites,
+            "sites_hit": cov.sites_hit,
+            "instrumented_edges": cov.instrumented_edges,
+            "slot_collisions": cov.slot_collisions,
+            "site_coverage_pct": pct(cov.sites_hit, cov.instrumented_sites),
         });
+        if !cov.images.is_empty() {
+            let imgs: Vec<Value> = cov
+                .images
+                .iter()
+                .map(|img| {
+                    json!({
+                        "path": img.path,
+                        "sha256": img.sha256,
+                        "instrumented_sites": img.instrumented_sites,
+                        "sites_hit": img.sites_hit,
+                        "instrumented_edges": img.instrumented_edges,
+                        "edges_hit": img.edges_hit,
+                        "site_coverage_pct": pct(img.sites_hit, img.instrumented_sites),
+                    })
+                })
+                .collect();
+            cov_obj["images"] = Value::Array(imgs);
+        }
+        r["coverage"] = cov_obj;
     }
     if let Some(n) = &e.machines {
         r["machines"] = n.clone();

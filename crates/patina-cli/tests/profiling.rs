@@ -393,6 +393,23 @@ fn profiling_suite_end_to_end() {
         .as_array()
         .unwrap()
         .is_empty());
+    let inst_sites = ra1["coverage"]["instrumented_sites"].as_u64().unwrap();
+    let sites_hit = ra1["coverage"]["sites_hit"].as_u64().unwrap();
+    assert!(inst_sites > 0, "instrumented_sites denominator must be > 0");
+    assert!(
+        sites_hit > 0 && sites_hit <= inst_sites,
+        "sites_hit ({sites_hit}) must be in 1..={inst_sites}"
+    );
+    assert_eq!(ra1["coverage"]["map_size"].as_u64(), Some(1 << 20));
+    let cov_imgs = ra1["coverage"]["images"].as_array().unwrap();
+    assert!(
+        !cov_imgs.is_empty(),
+        "per-image coverage array must be non-empty"
+    );
+    assert!(
+        cov_a1.join("coverage.bin").is_file(),
+        "coverage.bin sidecar must be written to run dir"
+    );
     assert_eq!(
         ra1["coverage"], ra2["coverage"],
         "same seed + input must produce identical edge coverage"
@@ -400,6 +417,99 @@ fn profiling_suite_end_to_end() {
     assert_ne!(
         ra1["coverage"]["edge_hashes"], rb["coverage"]["edge_hashes"],
         "different guest branches must produce different edge coverage hashes"
+    );
+
+    // Offline `patina inspect coverage` (JSON + symbol/DWARF + diff-targeted filtering)
+    let ic_sym = run_patina(&[
+        "inspect",
+        "coverage",
+        cov_a1.to_str().unwrap(),
+        "--by",
+        "symbol",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_sym.status.success(),
+        "inspect coverage --by symbol failed: {}",
+        String::from_utf8_lossy(&ic_sym.stderr)
+    );
+    let ic_val: Value = serde_json::from_slice(&ic_sym.stdout).expect("inspect coverage json");
+    assert_eq!(ic_val["instrumented_sites"].as_u64(), Some(inst_sites));
+    assert_eq!(ic_val["sites_hit"].as_u64(), Some(sites_hit));
+    assert_eq!(ic_val["images"][0]["line_info"].as_str(), Some("ok"));
+    let syms = ic_val["symbols"].as_array().unwrap();
+    let alpha_sym = syms
+        .iter()
+        .find(|s| s["symbol"].as_str() == Some("branch_alpha"))
+        .expect("branch_alpha symbol in coverage breakdown");
+    assert!(
+        alpha_sym["sites_hit"].as_u64().unwrap() > 0,
+        "branch_alpha must have hit sites in alpha mode"
+    );
+    let beta_sym = syms
+        .iter()
+        .find(|s| s["symbol"].as_str() == Some("branch_beta"))
+        .expect("branch_beta symbol in coverage breakdown");
+    assert_eq!(
+        beta_sym["sites_hit"].as_u64(),
+        Some(0),
+        "branch_beta must have 0 hit sites in alpha mode"
+    );
+
+    let ic_file = run_patina(&[
+        "inspect",
+        "coverage",
+        cov_a1.to_str().unwrap(),
+        "--by",
+        "file",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_file.status.success(),
+        "inspect coverage --by file failed: {}",
+        String::from_utf8_lossy(&ic_file.stderr)
+    );
+    let ic_file_val: Value = serde_json::from_slice(&ic_file.stdout).expect("file json");
+    let files = ic_file_val["files"].as_array().unwrap();
+    assert!(
+        files.iter().any(|f| f["file"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("guest_prof.c"))
+            && f["sites_hit"].as_u64().unwrap() > 0),
+        "DWARF .debug_line breakdown must attribute hit sites to guest_prof.c"
+    );
+
+    // Diff-targeted coverage via `--diff`
+    let diff_file = root.join("change.diff");
+    std::fs::write(
+        &diff_file,
+        "diff --git a/guest_prof.c b/guest_prof.c\n--- a/guest_prof.c\n+++ b/guest_prof.c\n@@ -1 +1 @@\n+// change\n",
+    )
+    .unwrap();
+    let ic_diff = run_patina(&[
+        "inspect",
+        "coverage",
+        cov_a1.to_str().unwrap(),
+        "--format",
+        "json",
+        "--diff",
+        diff_file.to_str().unwrap(),
+    ]);
+    assert!(
+        ic_diff.status.success(),
+        "inspect coverage --diff failed: {}",
+        String::from_utf8_lossy(&ic_diff.stderr)
+    );
+    let ic_diff_val: Value = serde_json::from_slice(&ic_diff.stdout).expect("diff json");
+    assert!(
+        ic_diff_val["targeted_sites"].as_u64().unwrap() > 0,
+        "diff-targeted coverage must match guest_prof.c sites"
+    );
+    assert!(
+        ic_diff_val["targeted_sites_hit"].as_u64().unwrap() > 0,
+        "diff-targeted coverage must report hit sites in guest_prof.c"
     );
 
     // `patina batch --coverage` NDJSON response must include `coverage`
@@ -429,6 +539,14 @@ fn profiling_suite_end_to_end() {
     assert_eq!(
         b_val["coverage"]["edge_hashes"], ra1["coverage"]["edge_hashes"],
         "batch --coverage must report identical edge_hashes"
+    );
+    assert_eq!(
+        b_val["coverage"]["instrumented_sites"], ra1["coverage"]["instrumented_sites"],
+        "batch --coverage must report the same instrumented_sites denominator"
+    );
+    assert_eq!(
+        b_val["coverage"]["sites_hit"], ra1["coverage"]["sites_hit"],
+        "batch --coverage must report the same sites_hit count"
     );
 
     // `patina batch -j 4` defaults `--shared-virgin` to on when `--coverage=new`:
@@ -603,5 +721,591 @@ fn profiling_suite_end_to_end() {
 
     let _ = srv.kill();
     let _ = srv.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn relative_coverage_review_regressions() {
+    let root = std::env::temp_dir().join(format!("patina_relcov_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cc = ["cc", "gcc", "clang"]
+        .into_iter()
+        .find(|c| {
+            Command::new(c)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .expect("C compiler required for relative coverage tests");
+
+    // 1. Multi-TU static functions with the same name (`helper` in a.c and b.c) + `-gz=zlib` DWARF
+    let a_c = root.join("a.c");
+    let b_c = root.join("b.c");
+    let main_c = root.join("main.c");
+    std::fs::write(
+        &a_c,
+        r#"
+__attribute__((noinline)) static int helper(int x) {
+    int s = 0;
+    for (int i = 0; i < x; i++) { s += (i & 1) ? i : -i; }
+    return s;
+}
+int call_a(int x) { return helper(x); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &b_c,
+        r#"
+__attribute__((noinline)) static int helper(int x) {
+    int s = 1;
+    for (int i = 0; i < x; i++) { s ^= (i * 3); }
+    return s;
+}
+int call_b(int x) { return helper(x); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_c,
+        r#"
+#include <string.h>
+int call_a(int x);
+int call_b(int x);
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "b") == 0) return call_b(10) == 0;
+    return call_a(10) == 0;
+}
+"#,
+    )
+    .unwrap();
+    let multi_bin = root.join("multi_bin");
+    let st = Command::new(cc)
+        .args([
+            "-O0",
+            "-g",
+            "-gz=zlib",
+            "-fno-inline",
+            a_c.to_str().unwrap(),
+            b_c.to_str().unwrap(),
+            main_c.to_str().unwrap(),
+            "-o",
+            multi_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile multi_bin");
+    assert!(st.success(), "compile multi_bin with -gz=zlib failed");
+
+    let run_a = root.join("run_a");
+    let out = run_patina(&[
+        "run",
+        "--seed",
+        "1",
+        "--coverage",
+        "--out",
+        run_a.to_str().unwrap(),
+        "--",
+        multi_bin.to_str().unwrap(),
+        "a",
+    ]);
+    assert!(
+        out.status.success(),
+        "run multi_bin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify `-gz=zlib` DWARF decompression + same-named static functions stay distinct rows
+    let ic_sym = run_patina(&[
+        "inspect",
+        "coverage",
+        run_a.to_str().unwrap(),
+        "--by",
+        "symbol",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_sym.status.success(),
+        "inspect coverage --by symbol failed: {}",
+        String::from_utf8_lossy(&ic_sym.stderr)
+    );
+    let sym_val: Value = serde_json::from_slice(&ic_sym.stdout).expect("sym json");
+    assert_eq!(sym_val["images"][0]["line_info"].as_str(), Some("ok"));
+    let helpers: Vec<&Value> = sym_val["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["symbol"].as_str() == Some("helper"))
+        .collect();
+    assert_eq!(
+        helpers.len(),
+        2,
+        "same-named static `helper` in a.c and b.c must remain two distinct rows: {helpers:?}"
+    );
+    assert_ne!(helpers[0]["addr"], helpers[1]["addr"]);
+    assert!(helpers.iter().any(|h| h["sites_hit"].as_u64().unwrap() > 0));
+    assert!(helpers.iter().any(|h| h["sites_hit"].as_u64() == Some(0)));
+
+    // 2. Empty / deletion-only `--diff` must report 0 targeted sites and `n/a` (not whole program)
+    let del_diff = root.join("del.diff");
+    std::fs::write(
+        &del_diff,
+        "diff --git a/old.c b/old.c\n--- a/old.c\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+    )
+    .unwrap();
+    let ic_del = run_patina(&[
+        "inspect",
+        "coverage",
+        run_a.to_str().unwrap(),
+        "--diff",
+        del_diff.to_str().unwrap(),
+    ]);
+    assert!(ic_del.status.success());
+    let del_txt = String::from_utf8_lossy(&ic_del.stdout);
+    assert!(
+        del_txt.contains("targeted: 0 / 0 sites hit (n/a)"),
+        "deletion-only diff must report 0/0 (n/a), got:\n{del_txt}"
+    );
+
+    // 2b. `--diff -` must read unified diff from stdin
+    let mut diff_stdin = Command::new(patina_bin())
+        .args([
+            "inspect",
+            "coverage",
+            run_a.to_str().unwrap(),
+            "--diff",
+            "-",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn inspect coverage --diff -");
+    {
+        let mut stdin = diff_stdin.stdin.take().unwrap();
+        stdin
+            .write_all(b"diff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-x\n+y\n")
+            .unwrap();
+    }
+    let diff_out = diff_stdin.wait_with_output().expect("diff stdin output");
+    assert!(
+        diff_out.status.success(),
+        "inspect coverage --diff - failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_val: Value = serde_json::from_slice(&diff_out.stdout).expect("diff stdin json");
+    assert!(
+        diff_val["targeted_sites"].as_u64().unwrap() > 0,
+        "--diff - must target sites in a.c: {diff_val}"
+    );
+    assert!(
+        diff_val["targeted_sites_hit"].as_u64().unwrap() > 0,
+        "--diff - must report hit sites in a.c: {diff_val}"
+    );
+    assert!(
+        diff_val["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["file"].as_str().unwrap().ends_with("a.c")),
+        "--diff - must only include files from stdin diff: {diff_val}"
+    );
+
+    // 3. `--keep fail` sweep must prune per-seed coverage.bin and write one unioned SWEEP_DIR/coverage.bin,
+    //    and `sweep --cases` must be inspectable directly.
+    let sweep_dir = root.join("sweep_keep_fail");
+    let sw = run_patina(&[
+        "sweep",
+        "--seeds",
+        "1..4",
+        "--keep",
+        "fail",
+        "--out",
+        sweep_dir.to_str().unwrap(),
+        "--",
+        multi_bin.to_str().unwrap(),
+        "a",
+    ]);
+    assert!(
+        sw.status.success(),
+        "sweep --keep fail failed: {}",
+        String::from_utf8_lossy(&sw.stderr)
+    );
+    assert!(
+        sweep_dir.join("coverage.bin").is_file(),
+        "sweep must write one unioned SWEEP_DIR/coverage.bin"
+    );
+    assert!(
+        !sweep_dir.join("seed-1/coverage.bin").exists(),
+        "--keep fail must prune per-seed coverage.bin on passing runs"
+    );
+    let ic_sw = run_patina(&[
+        "inspect",
+        "coverage",
+        sweep_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(ic_sw.status.success());
+    let sw_val: Value = serde_json::from_slice(&ic_sw.stdout).expect("sweep cov json");
+    assert_eq!(sw_val["runs"].as_u64(), Some(4));
+    assert!(sw_val["sites_hit"].as_u64().unwrap() > 0);
+
+    let cases_file = root.join("cases.txt");
+    std::fs::write(&cases_file, "a\nb\n").unwrap();
+    let cases_sweep = root.join("sweep_cases");
+    let swc = run_patina(&[
+        "sweep",
+        "--seeds",
+        "1..2",
+        "--cases",
+        cases_file.to_str().unwrap(),
+        "--out",
+        cases_sweep.to_str().unwrap(),
+        "--",
+        multi_bin.to_str().unwrap(),
+        "{}",
+    ]);
+    assert!(
+        swc.status.success(),
+        "sweep --cases failed: {}",
+        String::from_utf8_lossy(&swc.stderr)
+    );
+    let ic_swc = run_patina(&[
+        "inspect",
+        "coverage",
+        cases_sweep.to_str().unwrap(),
+        "--by",
+        "symbol",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_swc.status.success(),
+        "inspect coverage on sweep --cases failed: {}",
+        String::from_utf8_lossy(&ic_swc.stderr)
+    );
+    let swc_val: Value = serde_json::from_slice(&ic_swc.stdout).expect("cases cov json");
+    assert_eq!(swc_val["runs"].as_u64(), Some(4));
+    // Union of case `a` and case `b` hits BOTH static `helper` functions!
+    let both_helpers_hit = swc_val["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["symbol"].as_str() == Some("helper"))
+        .all(|s| s["sites_hit"].as_u64().unwrap() > 0);
+    assert!(
+        both_helpers_hit,
+        "sweep --cases union must hit both a.c and b.c static helpers"
+    );
+
+    // 4. Stripped binary (no DWARF) must warn clearly on `--by file`
+    let stripped_bin = root.join("stripped_bin");
+    let st_s = Command::new(cc)
+        .args([
+            "-O0",
+            "-s",
+            a_c.to_str().unwrap(),
+            b_c.to_str().unwrap(),
+            main_c.to_str().unwrap(),
+            "-o",
+            stripped_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile stripped_bin");
+    assert!(st_s.success());
+    let run_s = root.join("run_stripped");
+    let os = run_patina(&[
+        "run",
+        "--seed",
+        "1",
+        "--coverage",
+        "--out",
+        run_s.to_str().unwrap(),
+        "--",
+        stripped_bin.to_str().unwrap(),
+        "a",
+    ]);
+    assert!(os.status.success());
+    let ic_s = run_patina(&[
+        "inspect",
+        "coverage",
+        run_s.to_str().unwrap(),
+        "--by",
+        "file",
+        "--format",
+        "json",
+    ]);
+    assert!(ic_s.status.success());
+    let s_val: Value = serde_json::from_slice(&ic_s.stdout).expect("stripped json");
+    assert_eq!(s_val["images"][0]["line_info"].as_str(), Some("missing"));
+    assert!(
+        s_val["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+        "missing DWARF must emit a warning"
+    );
+
+    // 5. Rebuilt / modified binary on disk must be refused via SHA-256 verification
+    let mut bytes = std::fs::read(&multi_bin).unwrap();
+    bytes.push(0);
+    std::fs::write(&multi_bin, bytes).unwrap();
+    let ic_mismatch = run_patina(&[
+        "inspect",
+        "coverage",
+        run_a.to_str().unwrap(),
+        "--by",
+        "symbol",
+    ]);
+    assert!(
+        !ic_mismatch.status.success(),
+        "inspect coverage must refuse attribution when binary sha256 mismatches"
+    );
+    assert!(
+        String::from_utf8_lossy(&ic_mismatch.stderr).contains("sha256 mismatch"),
+        "error message must mention sha256 mismatch, got: {}",
+        String::from_utf8_lossy(&ic_mismatch.stderr)
+    );
+
+    // 6. Zygote `batch --coverage -j 1` with >= 2 requests + `dlopen`: main binary must NOT disappear
+    //    on request 2, and counts must match `PATINA_NO_ZYGOTE=1`.
+    let lib_c = root.join("plug.c");
+    let dl_c = root.join("dlguest.c");
+    let lib_so = root.join("libplug.so");
+    let dl_bin = root.join("dlguest");
+    std::fs::write(
+        &lib_c,
+        r#"
+int plug_work(int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) { s += (i & 1) ? i : 1; }
+    return s;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &dl_c,
+        r#"
+#include <dlfcn.h>
+#include <stdio.h>
+__attribute__((noinline)) int main_work(int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) { s += (i * 7) ^ i; }
+    return s;
+}
+int main(int argc, char **argv) {
+    int x = main_work(12);
+    if (argc > 1) {
+        void *h = dlopen(argv[1], RTLD_NOW);
+        if (!h) return 2;
+        int (*fn)(int) = (int (*)(int))dlsym(h, "plug_work");
+        if (!fn) return 3;
+        x += fn(8);
+    }
+    return x == 0;
+}
+"#,
+    )
+    .unwrap();
+    assert!(Command::new(cc)
+        .args([
+            "-O0",
+            "-shared",
+            "-fPIC",
+            lib_c.to_str().unwrap(),
+            "-o",
+            lib_so.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(cc)
+        .args([
+            "-O0",
+            dl_c.to_str().unwrap(),
+            "-ldl",
+            "-o",
+            dl_bin.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let run_batch_2 = |no_zygote: bool| -> Vec<Value> {
+        let mut cmd = Command::new(patina_bin());
+        cmd.args([
+            "batch",
+            "--coverage=full",
+            "--coverage-filter=*",
+            "-j",
+            "1",
+            "--mount",
+            &format!("{}:/plug", root.display()),
+            "--",
+            dl_bin.to_str().unwrap(),
+            "/plug/libplug.so",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if no_zygote {
+            cmd.env("PATINA_NO_ZYGOTE", "1");
+        }
+        let mut child = cmd.spawn().expect("spawn batch dlopen");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, r#"{{"seed": 1}}"#).unwrap();
+            writeln!(stdin, r#"{{"seed": 1}}"#).unwrap();
+            writeln!(stdin, r#"{{"seed": 1}}"#).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "batch dlopen failed (no_zygote={no_zygote}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("batch ndjson line"))
+            .collect()
+    };
+
+    let zyg_resps = run_batch_2(false);
+    let cold_resps = run_batch_2(true);
+    assert_eq!(zyg_resps.len(), 3);
+    assert_eq!(cold_resps.len(), 3);
+    for i in 0..3 {
+        assert_eq!(
+            zyg_resps[i]["coverage"]["instrumented_sites"],
+            cold_resps[i]["coverage"]["instrumented_sites"],
+            "zygote run {i} instrumented_sites must match cold run"
+        );
+        assert_eq!(
+            zyg_resps[i]["coverage"]["sites_hit"], cold_resps[i]["coverage"]["sites_hit"],
+            "zygote run {i} sites_hit must match cold run"
+        );
+        assert_eq!(
+            zyg_resps[i]["coverage"]["images"].as_array().unwrap().len(),
+            cold_resps[i]["coverage"]["images"]
+                .as_array()
+                .unwrap()
+                .len(),
+            "zygote run {i} image count must match cold run (main binary must not disappear)"
+        );
+    }
+
+    // 6. SIGKILL mid-sweep + resume must never lose or double-count coverage under `--keep fail`
+    let sigkill_sweep = root.join("sweep_sigkill");
+    let mut sw_kill = Command::new(patina_bin())
+        .args([
+            "sweep",
+            "--seeds",
+            "1..50",
+            "--keep",
+            "fail",
+            "-j",
+            "1",
+            "--out",
+            sigkill_sweep.to_str().unwrap(),
+            "--",
+            multi_bin.to_str().unwrap(),
+            "a",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sweep for SIGKILL test");
+    let count_done = |dir: &Path| -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name().to_string_lossy().starts_with("seed-")
+                    && e.path().join("result.json").is_file()
+            })
+            .count()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if count_done(&sigkill_sweep) >= 34 || sw_kill.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = sw_kill.kill();
+    let _ = sw_kill.wait();
+    let done_before_resume = count_done(&sigkill_sweep);
+    assert!(
+        done_before_resume >= 1,
+        "expected at least 1 completed run before SIGKILL"
+    );
+
+    // Inspecting right after SIGKILL (before resume) must see every completed run.
+    let ic_mid = run_patina(&[
+        "inspect",
+        "coverage",
+        sigkill_sweep.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_mid.status.success(),
+        "inspect coverage after SIGKILL failed: {}",
+        String::from_utf8_lossy(&ic_mid.stderr)
+    );
+    let mid_val: Value = serde_json::from_slice(&ic_mid.stdout).expect("mid cov json");
+    assert_eq!(
+        mid_val["runs"].as_u64(),
+        Some(done_before_resume as u64),
+        "post-SIGKILL inspect must not lose any completed runs (done={done_before_resume}, got={mid_val})"
+    );
+
+    // Resume the sweep to completion and verify exact total run count with no double-counting.
+    let sw_resume = run_patina(&[
+        "sweep",
+        "--seeds",
+        "1..50",
+        "--keep",
+        "fail",
+        "-j",
+        "2",
+        "--out",
+        sigkill_sweep.to_str().unwrap(),
+        "--",
+        multi_bin.to_str().unwrap(),
+        "a",
+    ]);
+    assert!(
+        sw_resume.status.success(),
+        "resumed sweep failed: {}",
+        String::from_utf8_lossy(&sw_resume.stderr)
+    );
+    let ic_resumed = run_patina(&[
+        "inspect",
+        "coverage",
+        sigkill_sweep.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ic_resumed.status.success(),
+        "inspect coverage after resume failed: {}",
+        String::from_utf8_lossy(&ic_resumed.stderr)
+    );
+    let resumed_val: Value = serde_json::from_slice(&ic_resumed.stdout).expect("resumed cov json");
+    assert_eq!(
+        resumed_val["runs"].as_u64(),
+        Some(50),
+        "resumed sweep must report all 50 runs with zero loss or double-counting: {resumed_val}"
+    );
+    assert!(
+        !sigkill_sweep.join("seed-1/coverage.bin").exists(),
+        "resumed --keep fail sweep must prune per-seed coverage.bin after final checkpoint"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -33,6 +33,8 @@ pub(crate) mod elf;
 mod flags;
 pub mod par;
 mod plan;
+pub(crate) use plan::CovSite;
+pub(crate) use plan::NO_ALT_SLOT;
 #[cfg(target_arch = "x86_64")]
 mod points;
 mod scan;
@@ -479,6 +481,11 @@ mod x86 {
             ("refused-extent", f.extent),
             ("refused-read", f.read),
             ("patches", em.sites.len() as u64),
+            ("coverage-sites", em.cov_sites.len() as u64),
+            (
+                "coverage-edges",
+                em.cov_sites.iter().map(|c| c.edge_count()).sum::<u64>(),
+            ),
             (
                 "cov-only-sites",
                 em.sites
@@ -534,6 +541,7 @@ mod x86 {
             scans,
             counts,
             dict,
+            cov_sites: em.cov_sites,
         })
     }
 }

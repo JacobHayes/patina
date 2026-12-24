@@ -6,6 +6,7 @@ mod branch;
 mod check;
 mod cli;
 mod config;
+mod coverage;
 mod ctl;
 mod debug;
 mod doctor;
@@ -164,6 +165,7 @@ fn main() -> ExitCode {
         Cmd::Sweep => sweep::main(&a),
         Cmd::InspectSummary => report::main(&a).map_err(error),
         Cmd::InspectProfile => guest_profile::inspect_profile(&a).map_err(error),
+        Cmd::InspectCoverage => coverage::inspect_coverage(&a).map_err(error),
         Cmd::InspectServe => guest_profile::inspect_serve(&a).map_err(error),
         Cmd::InspectHtml => guest_profile::inspect_html(&a).map_err(error),
         Cmd::InspectStory => explain::main(&a),

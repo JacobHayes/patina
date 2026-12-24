@@ -141,9 +141,11 @@ const PATINA_OUTPUT: [&str; 5] = [
 ];
 
 /// Other names a run directory holds beside `PATINA_OUTPUT` and `boot-K`.
-const RUN_OUTPUT: [&str; 8] = [
+const RUN_OUTPUT: [&str; 10] = [
     "check.out",
     crate::branch::FILE,
+    crate::coverage::COVERAGE_BIN_NAME,
+    crate::coverage::COVERAGE_BIN_TMP_NAME,
     "replay",
     "replay.json",
     report::NO_FAULTS_FILE,
@@ -867,6 +869,10 @@ impl Drop for Held {
 
 /// Remove the logs (`boot-*`, and the machines' output in `machine/`) and the checker's output of a run
 /// directory, keeping `run.json` and `result.json`.
+///
+/// Per-run `coverage.bin` is intentionally NOT deleted here: `State::checkpoint_cov_union`
+/// removes pruned per-run `coverage.bin` files only after atomically persisting them into
+/// `SWEEP_DIR/coverage.bin`, so a `SIGKILL` mid-sweep never loses coverage.
 fn prune(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -886,11 +892,12 @@ fn prune(dir: &Path) {
 pub const KEEP_PER_GROUP: usize = 3;
 
 /// Prune every run of a group but its first `KEEP_PER_GROUP` (a run whose self-check failed
-/// keeps its logs: they show Patina's defect).
-fn thin(runs: &[report::Run], known: Option<&report::Known>) {
+/// keeps its logs: they show Patina's defect). Returns the directories that were pruned.
+fn thin(runs: &[report::Run], known: Option<&report::Known>) -> Vec<PathBuf> {
     let (v, _) = report::build(runs, &crate::config::SweepScope::default(), known, None, "");
     let by_dir: std::collections::HashMap<&Path, &report::Run> =
         runs.iter().map(|r| (r.dir.as_path(), r)).collect();
+    let mut pruned = Vec::new();
     for g in v["groups"].as_array().into_iter().flatten() {
         let mut members: Vec<&report::Run> = g["runs"]
             .as_array()
@@ -902,9 +909,11 @@ fn thin(runs: &[report::Run], known: Option<&report::Known>) {
         for r in members.into_iter().skip(KEEP_PER_GROUP) {
             if !crate::result::self_check_failed(&r.result) {
                 prune(&r.dir);
+                pruned.push(r.dir.clone());
             }
         }
     }
+    pruned
 }
 
 /// A kept run's log over `CUT_OVER` bytes keeps its first and last `CUT_KEEP` (whole records):
@@ -1551,7 +1560,29 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
         bases: Default::default(),
         branch: kind.is_some(),
         pairs,
+        cov_union: crate::coverage::SweepCoverageUnion::load_existing(&out).map_err(error)?,
+        pending_cov_prune: Vec::new(),
+        cov_dirty: 0,
+        cov_error: None,
     };
+    // When resuming an interrupted/SIGKILLed sweep (or extending one with new seeds), fold any
+    // completed runs already in `out` whose `coverage.bin` was not yet checkpointed into
+    // `out/coverage.bin`, then checkpoint and prune stale sidecars.
+    {
+        let existing = report::collect(std::slice::from_ref(&out)).map_err(error)?;
+        for r in &existing {
+            let outcome = r.result["outcome"].as_str().unwrap_or("internal");
+            let checked = keep == Keep::Fail
+                && r.result["check"]["verdict"]
+                    .as_str()
+                    .is_some_and(|v| v != "not-run");
+            let defect = crate::result::self_check_failed(&r.result);
+            let prune_cov =
+                keep == Keep::None || (outcome == "ok" && keep != Keep::All && !checked && !defect);
+            st.merge_run_coverage(&r.dir, prune_cov).map_err(error)?;
+        }
+        st.checkpoint_cov_union().map_err(error)?;
+    }
     if todo < total {
         st.say(&format!(
             "sweep: {} of {total} runs of this sweep already in {}; running {todo}",
@@ -2017,11 +2048,18 @@ pub fn main(a: &Args) -> Result<ExitCode, Fail> {
     if keep == Keep::None {
         for r in &runs {
             prune(&r.dir);
+            st.merge_run_coverage(&r.dir, true).map_err(error)?;
         }
     }
     // With a checker every run it read stays whole enough to judge again.
     if keep == Keep::Fail && !interrupted && cfg.check.is_none() {
-        thin(&runs, known.as_ref());
+        for dir in thin(&runs, known.as_ref()) {
+            st.merge_run_coverage(&dir, true).map_err(error)?;
+        }
+    }
+    st.checkpoint_cov_union().map_err(error)?;
+    if let Some(e) = st.cov_error.take() {
+        return Err(error(e));
     }
     let runs = report::collect(std::slice::from_ref(&out)).map_err(error)?;
     st.say(&format!(
@@ -2362,7 +2400,21 @@ struct State<'k> {
     /// `[sweep] crash-pairs = K`: each first crash's child that ended ok writes the next K points of
     /// each other machine after its crash (`branch::window`).
     pairs: Option<usize>,
+    /// Union of per-run `coverage.bin` site hits across the sweep, periodically checkpointed
+    /// atomically to `out/coverage.bin` before pruning per-run sidecars.
+    cov_union: crate::coverage::SweepCoverageUnion,
+    /// Run directories whose per-run `coverage.bin` may be removed once `cov_union` is
+    /// atomically checkpointed to `out/coverage.bin`.
+    pending_cov_prune: Vec<PathBuf>,
+    /// Number of newly merged runs since the last `out/coverage.bin` checkpoint.
+    cov_dirty: usize,
+    /// First coverage I/O or decode error encountered during the sweep.
+    cov_error: Option<String>,
 }
+
+/// Checkpoint `SWEEP_DIR/coverage.bin` every this many newly merged runs so a `SIGKILL` leaves
+/// at most this many un-pruned per-run `coverage.bin` files on disk and never loses coverage.
+const COV_CHECKPOINT_EVERY: usize = 32;
 
 /// A `--crash-points` base: its crash points per machine (`""`: the one machine) and its directory.
 type Base = (Vec<(String, u64)>, PathBuf);
@@ -2599,6 +2651,37 @@ impl State<'_> {
         }
     }
 
+    fn rel_run_id(&self, dir: &Path) -> String {
+        dir.strip_prefix(&self.out)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn merge_run_coverage(&mut self, dir: &Path, prune_after_checkpoint: bool) -> Res<()> {
+        let rel = self.rel_run_id(dir);
+        let merged = self.cov_union.merge_dir(dir, Some(&rel))?;
+        if merged {
+            self.cov_dirty += 1;
+        }
+        if prune_after_checkpoint && (merged || self.cov_union.contains_run(&rel)) {
+            self.pending_cov_prune.push(dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn checkpoint_cov_union(&mut self) -> Res<()> {
+        if self.cov_dirty == 0 && self.pending_cov_prune.is_empty() {
+            return Ok(());
+        }
+        self.cov_union.write_to(&self.out)?;
+        for dir in self.pending_cov_prune.drain(..) {
+            let _ = std::fs::remove_file(dir.join(crate::coverage::COVERAGE_BIN_NAME));
+        }
+        self.cov_dirty = 0;
+        Ok(())
+    }
+
     /// What a finished run (or one judged again) does to the sweep: its logs pruned or cut
     /// by `--keep`, a finding counted, grouped and announced, `--max-findings`.
     fn account(
@@ -2619,7 +2702,27 @@ impl State<'_> {
                 .is_some_and(|v| v != "not-run");
         // A run whose self-check failed keeps its logs: they show Patina's defect.
         let defect = crate::result::self_check_failed(r);
-        if outcome == "ok" && self.keep != Keep::All && !checked && !defect {
+        let will_prune = outcome == "ok" && self.keep != Keep::All && !checked && !defect;
+        if let Err(e) = self.merge_run_coverage(dir, will_prune) {
+            self.say(&format!("sweep: coverage error: {e}"));
+            if self.cov_error.is_none() {
+                self.cov_error = Some(e.clone());
+            }
+            if self.stopped.is_none() {
+                self.stopped = Some(format!("coverage error: {e}"));
+            }
+        } else if self.cov_dirty >= COV_CHECKPOINT_EVERY {
+            if let Err(e) = self.checkpoint_cov_union() {
+                self.say(&format!("sweep: coverage checkpoint error: {e}"));
+                if self.cov_error.is_none() {
+                    self.cov_error = Some(e.clone());
+                }
+                if self.stopped.is_none() {
+                    self.stopped = Some(format!("coverage checkpoint error: {e}"));
+                }
+            }
+        }
+        if will_prune {
             prune(dir);
         }
         if (outcome != "ok" || checked || defect) && self.keep != Keep::All {

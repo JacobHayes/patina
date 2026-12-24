@@ -521,12 +521,21 @@ fn run_chain_inner(
                 format!("{:016x}", proto::rec::hash_bytes(0x696e_6361_726e, &b))
             };
             let coverage = if o.cfg.coverage {
+                let cov_images = planner
+                    .as_deref()
+                    .map(|p| match bw.as_deref() {
+                        Some(w) => w.coverage_images(p),
+                        None => p.cov_reported(),
+                    })
+                    .unwrap_or_default();
                 if let Some(w) = bw.as_deref() {
                     let bytes = w.coverage_bytes();
-                    Some(match virgin.as_mut() {
+                    let mut rep = match virgin.as_mut() {
                         Some(v) => v.extract_slice(bytes, cov_mode, no_mark_virgin),
                         None => extract_coverage_with_seen(bytes, None),
-                    })
+                    };
+                    finalize_coverage(&mut rep, bytes, &cov_images, out)?;
+                    Some(rep)
                 } else {
                     owned_cov_fd
                         .as_ref()
@@ -536,6 +545,8 @@ fn run_chain_inner(
                                 cov_mode,
                                 virgin.as_mut(),
                                 no_mark_virgin,
+                                &cov_images,
+                                out,
                             )
                         })
                         .transpose()?
@@ -695,8 +706,8 @@ impl CoverageMode {
 ///
 /// Tracks which `(edge_idx, hit_bucket)` pairs (`bucket` in `1..=8`) have already been observed
 /// by this worker: bit `bucket - 1` of `seen[idx]` is set once `(idx, bucket)` is emitted.
-/// Also owns a reusable 64 KiB scratch buffer so `pread`-based extraction avoids a per-run
-/// 64 KiB heap allocation.
+/// Also owns a reusable 1 MiB scratch buffer so `pread`-based extraction avoids a per-run
+/// 1 MiB heap allocation.
 pub struct VirginMap {
     seen: Box<[u8; proto::plan::COVERAGE_SIZE as usize]>,
     scratch: Box<[u8; proto::plan::COVERAGE_SIZE as usize]>,
@@ -944,6 +955,13 @@ impl VirginState<'_> {
             VirginState::Shared { map, scratch } => map.read_fd(fd, scratch, mode, no_mark_virgin),
         }
     }
+
+    pub fn scratch_slice(&self) -> &[u8] {
+        match self {
+            VirginState::Local(v) => &*v.scratch,
+            VirginState::Shared { scratch, .. } => scratch.as_slice(),
+        }
+    }
 }
 
 /// Branchless lookup table mapping a raw hit count `0..=255` to its AFL bucket (`0..=8`).
@@ -1147,6 +1165,7 @@ pub fn extract_coverage_with_seen(
         edges_hit,
         total_hits,
         edge_hashes,
+        ..Default::default()
     }
 }
 
@@ -1211,6 +1230,7 @@ fn extract_coverage_readonly(buf: &[u8], seen: &[u8]) -> crate::result::Coverage
         edges_hit,
         total_hits,
         edge_hashes,
+        ..Default::default()
     }
 }
 
@@ -1315,7 +1335,32 @@ fn extract_coverage_atomic(
         edges_hit,
         total_hits,
         edge_hashes,
+        ..Default::default()
     }
+}
+
+/// Attach per-image relative site counts (`sites_hit / instrumented_sites`) to `rep` and,
+/// when the run writes to an output directory `out`, persist `coverage.bin` for offline
+/// `patina inspect coverage` symbol/DWARF resolution.
+fn finalize_coverage(
+    rep: &mut crate::result::CoverageReport,
+    buf: &[u8],
+    cov_images: &[crate::rewrite::cache::CoverageImage],
+    out: Option<&Path>,
+) -> Res<()> {
+    if cov_images.is_empty() {
+        return Ok(());
+    }
+    let stats = crate::coverage::compute_image_coverage(buf, cov_images);
+    rep.instrumented_sites = stats.total_sites;
+    rep.sites_hit = stats.total_sites_hit;
+    rep.instrumented_edges = stats.total_edges;
+    rep.slot_collisions = stats.slot_collisions;
+    rep.images = stats.images;
+    if let Some(dir) = out {
+        crate::coverage::write_coverage_bin(dir, buf, cov_images)?;
+    }
+    Ok(())
 }
 
 /// Parse a raw 64 KiB `CMPLOG_MAP` snapshot into deduplicated compact byte tokens
@@ -1337,13 +1382,19 @@ fn read_coverage_with_mode(
     mode: CoverageMode,
     virgin: Option<&mut VirginState<'_>>,
     no_mark_virgin: bool,
+    cov_images: &[crate::rewrite::cache::CoverageImage],
+    out: Option<&Path>,
 ) -> Res<crate::result::CoverageReport> {
     if let Some(v) = virgin {
-        return v.read_fd(fd, mode, no_mark_virgin);
+        let mut rep = v.read_fd(fd, mode, no_mark_virgin)?;
+        finalize_coverage(&mut rep, v.scratch_slice(), cov_images, out)?;
+        return Ok(rep);
     }
     let mut buf = vec![0u8; proto::plan::COVERAGE_SIZE as usize];
     pread_coverage(fd, &mut buf)?;
-    Ok(extract_coverage_with_seen(&buf, None))
+    let mut rep = extract_coverage_with_seen(&buf, None);
+    finalize_coverage(&mut rep, &buf, cov_images, out)?;
+    Ok(rep)
 }
 
 /// Warm a shared `Planner` once for reuse across many runs (e.g. `patina batch`).

@@ -512,6 +512,7 @@ mod tests {
                     edges_hit: 2,
                     total_hits: 4,
                     edge_hashes: vec![100 + x, 200],
+                    ..Default::default()
                 }),
                 sdk: Some(SdkPayload {
                     sites: vec![SdkSitePayload {
@@ -584,6 +585,7 @@ mod tests {
                                 edges_hit: if has_tok { 2 } else { 1 },
                                 total_hits: 2,
                                 edge_hashes: if has_tok { vec![1, 2] } else { vec![1] },
+                                ..Default::default()
                             }),
                             feedback: Some(FeedbackPayload {
                                 fault_keys: if req.fault_classes.is_empty() {
@@ -706,6 +708,7 @@ mod tests {
                                 edges_hit: 1,
                                 total_hits: 1,
                                 edge_hashes: vec![1],
+                                ..Default::default()
                             }),
                             cmplog_tokens: vec![b"RUNTIME_MAGIC_77".to_vec()],
                             ..Default::default()

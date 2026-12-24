@@ -375,6 +375,75 @@ impl<'a> Elf<'a> {
         Ok(out)
     }
 
+    /// Raw bytes of the section named `target` (e.g. `.debug_line`), transparently decompressing
+    /// `SHF_COMPRESSED` (`ELFCOMPRESS_ZLIB` / `ELFCOMPRESS_ZSTD`) sections.
+    pub fn section_data(&self, target: &str) -> Result<Option<std::borrow::Cow<'a, [u8]>>, String> {
+        let secs = match self.sections() {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let shstrndx = match u16_at(self.data, 0x3e) {
+            Ok(i) => i as usize,
+            Err(_) => return Ok(None),
+        };
+        let Some(strtab) = secs.get(shstrndx) else {
+            return Ok(None);
+        };
+        let Some(str_bytes) = self.data.get(strtab.off..strtab.off + strtab.size) else {
+            return Ok(None);
+        };
+        let target_b = target.as_bytes();
+        for s in &secs {
+            let start = s.name as usize;
+            let Some(raw) = str_bytes.get(start..) else {
+                continue;
+            };
+            let Some(end) = raw.iter().position(|&b| b == 0) else {
+                continue;
+            };
+            if &raw[..end] == target_b {
+                let Some(bytes) = self.data.get(s.off..s.off + s.size) else {
+                    return Err(format!("{target}: section data out of bounds"));
+                };
+                if s.flags & 0x800 != 0 {
+                    // ELF64_Chdr: ch_type (u32), ch_reserved (u32), ch_size (u64), ch_addralign (u64).
+                    if bytes.len() < 24 {
+                        return Err(format!("{target}: truncated SHF_COMPRESSED header"));
+                    }
+                    let ch_type = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let ch_size = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+                    let payload = &bytes[24..];
+                    let mut out = Vec::with_capacity(ch_size.min(64 << 20));
+                    match ch_type {
+                        1 => {
+                            // ELFCOMPRESS_ZLIB
+                            use std::io::Read;
+                            let mut dec = flate2::read::ZlibDecoder::new(payload);
+                            dec.read_to_end(&mut out)
+                                .map_err(|e| format!("{target}: zlib decompress failed: {e}"))?;
+                        }
+                        2 => {
+                            // ELFCOMPRESS_ZSTD
+                            use std::io::Read;
+                            let mut dec = ruzstd::decoding::StreamingDecoder::new(payload)
+                                .map_err(|e| format!("{target}: zstd header failed: {e}"))?;
+                            dec.read_to_end(&mut out)
+                                .map_err(|e| format!("{target}: zstd decompress failed: {e}"))?;
+                        }
+                        other => {
+                            return Err(format!(
+                                "{target}: unsupported ELF compression type {other}"
+                            ));
+                        }
+                    }
+                    return Ok(Some(std::borrow::Cow::Owned(out)));
+                }
+                return Ok(Some(std::borrow::Cow::Borrowed(bytes)));
+            }
+        }
+        Ok(None)
+    }
+
     /// The text range holding `a`.
     pub fn text_at(&self, a: u64) -> Option<&Text> {
         let i = self.text.partition_point(|t| t.addr <= a).checked_sub(1)?;

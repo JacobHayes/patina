@@ -42,7 +42,7 @@
 use super::code::{Code, ADDR, PAIR, PROVEN, RETRY, TAINT};
 use super::insn::{self, Flow, Ind, PcRel, X16};
 use crate::rewrite::elf;
-use crate::rewrite::plan::{Site, CELL, PAGE};
+use crate::rewrite::plan::{CovSite, Site, CELL, NO_ALT_SLOT, PAGE};
 use proto::plan::{
     coverage_slot, is_cmplog_kind, is_cov_only_kind, A64_CMPLOG_PREFIX, A64_CMPLOG_PREFIX_WORDS,
     A64_COND_FALL_COV, A64_COUNT, A64_COUNT_COV, A64_COV_ONLY, A64_TRAP, A64_TRAP_CMPLOG_MEMCMP,
@@ -273,6 +273,8 @@ pub struct Emitted {
     pub patched: Vec<(u64, [u8; 4])>,
     pub tramp_vaddr: u64,
     pub tramp: Vec<u8>,
+    /// Host-only coverage site table (populated when `cov_sha.is_some()`, sorted by `addr`).
+    pub cov_sites: Vec<CovSite>,
 }
 
 /// `far(site, target)`: whether a call or jump to `target` may go through `x16` (`KIND_FAR`)
@@ -384,7 +386,7 @@ pub fn emit_with_cmplog(
         ));
     }
     let split = place.before.map_or(0, |(_, s)| s);
-    let mut made: Vec<(u64, TrampBuf, Site, u32)> = Vec::with_capacity(todo.len());
+    let mut made: Vec<(u64, TrampBuf, Site, u32, Option<CovSite>)> = Vec::with_capacity(todo.len());
     let mut make = |at: &mut u64,
                     up: bool,
                     &(i, a, w, kind, target, taken_cov, fall_cov): &(
@@ -401,7 +403,7 @@ pub fn emit_with_cmplog(
             let t = if up { *at } else { at.wrapping_sub(n) };
             if let Some((buf, site, patch)) = trampoline_cmplog(a, w, target.unwrap() as u32, t) {
                 *at = if up { t + n } else { t };
-                made.push((t, buf, site, patch));
+                made.push((t, buf, site, patch, None));
             }
             return;
         }
@@ -439,7 +441,12 @@ pub fn emit_with_cmplog(
         match got {
             Some((t, n, (ws, site, patch))) => {
                 *at = if up { t + n } else { t };
-                made.push((t, ws, site, patch));
+                let cov_site = taken_cov.map(|tc| CovSite {
+                    addr: a,
+                    slot: (tc - COVERAGE_MAP) as u32,
+                    alt_slot: fall_cov.map_or(NO_ALT_SLOT, |fc| (fc - COVERAGE_MAP) as u32),
+                });
+                made.push((t, ws, site, patch, cov_site));
             }
             None => {
                 if i < choices.len() {
@@ -484,8 +491,9 @@ pub fn emit_with_cmplog(
         patched: Vec::with_capacity(n_made),
         tramp_vaddr: lo,
         tramp: vec![0; hi.wrapping_sub(lo) as usize],
+        cov_sites: Vec::with_capacity(if coverage { n_made } else { 0 }),
     };
-    for (t, ws, mut site, patch) in made {
+    for (t, ws, mut site, patch, cov_site) in made {
         let o = t.wrapping_sub(lo) as usize;
         for (k, &w) in ws.as_slice().iter().enumerate() {
             e.tramp[o + 4 * k..o + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
@@ -493,8 +501,12 @@ pub fn emit_with_cmplog(
         site.tramp = o as u32;
         e.patched.push((site.addr, patch.to_le_bytes()));
         e.sites.push(site);
+        if let Some(cs) = cov_site {
+            e.cov_sites.push(cs);
+        }
     }
     e.patched.sort_unstable_by_key(|p| p.0);
+    e.cov_sites.sort_unstable_by_key(|c| c.addr);
     e
 }
 
